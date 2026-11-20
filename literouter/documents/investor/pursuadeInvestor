@@ -1,0 +1,467 @@
+我认为，我们现在已经完成了相当一部分技术架构调研，但如果目标从「证明这个产品技术上可行」升级到「说服投资人相信这是一个值得投资的商业机会」，还缺少几块非常关键的证据。
+
+我先给一个比较坦率的判断：
+
+目前我们的材料更像一份质量不错的 Technical Product Proposal，还不是一份完整的 Investment Case。
+
+我们已经能够解释：
+- 要解决什么技术问题。
+- Gateway 应该如何设计。
+- Routing、Provider Adapter、Billing、Cache 如何协作。
+- 为什么长程 Coding Agent 需要 Task-aware Routing 和 Provider Affinity。
+- MVP 应该做什么，不应该做什么。
+但是投资人还会追问：
+1. 这个问题真的足够痛吗？
+2. 谁愿意为解决这个问题付钱？
+3. 为什么现有产品解决不了？
+4. 为什么市场需要一个新的 Gateway？
+5. 我们凭什么能赢？
+6. 这个业务能否形成有吸引力的收入和毛利？
+这六个问题，目前还没有得到充分验证。
+一、先盘点：我们已经完成了什么？
+结合之前的讨论，我会把现有成果分成三个部分。
+1. Product & Architecture
+已有较多成果
+
+- 产品定位：Coding-aware Intelligent LLM Gateway。
+- MVP 聚焦 Coding 场景，不建设 Agent Runtime。
+- Agent 负责 Task Lifecycle，Gateway 负责 Routing、Fallback 和 Billing。
+- 确定性 Routing：Hard Constraints → Scoring → Route Plan。
+- Provider Capability、Health、Retry、Fallback。
+- Request / Provider Attempt 分离。
+- Reservation、Usage、Pricing、Immutable Ledger。
+- Cache Observability 和未来 Provider Affinity。
+
+2. Market & Competitor Research
+初步完成
+
+- 已初步分析 OpenRouter。
+- 已讨论 Cursor、Copilot、Devin 的接入动机。
+- 已注意到 Cline 已支持 OpenRouter。
+- 初步确定潜在付费客户是 Agent Platform Builders 和 Enterprise AI Platform Teams。
+
+3. Business Validation
+明显不足
+
+- 缺少真实客户访谈。
+- 缺少付费意愿证据。
+- 缺少竞品量化对比。
+- 缺少 Coding Agent 场景 Benchmark。
+- 缺少市场规模和收入模型。
+- 缺少 GTM（Go-to-Market）策略验证。
+
+这里有一个特别重要的区别：
+
+我们已经设计了不少可能有价值的功能，但还没有充分证明这些功能能够转化成客户愿意付费的价值。
+
+二、我认为最需要补充的六项调研
+1. Customer Discovery：谁真正需要我们的产品？
+最高优先级
+这是目前最大的缺口。
+
+我们之前已经形成一个初步判断：
+
+技术使用者是 Agent，但优先付费客户是 Agent Platform Builders 和 Enterprise AI Platform Teams。
+
+这个方向是合理的，但还只是 Hypothesis。
+
+需要回答：
+问题	需要验证的内容
+Who	谁在开发和运营 Coding Agent？
+Pain	他们目前遇到什么实际问题？
+Current Solution	现在使用什么方案解决？
+Frequency	问题发生得有多频繁？
+Cost	这个问题造成多少成本？
+Willingness to Pay	愿意为解决问题支付多少？
+Decision Maker	谁拥有采购和预算决定权？
+
+我建议至少访谈 15～20 个潜在客户。
+
+而且不要只问：
+
+"Would you use an intelligent LLM Gateway?"
+
+这种问题很容易得到礼貌性的 Yes。
+
+应该问：
+- 你们目前使用几个 LLM Providers？
+- 你们如何处理 Provider Failover？
+- 你们是否根据不同 Coding Task 选择不同 Model？
+- 长程 Coding Task 是否遇到过 Provider 切换造成的 Cache 损失？
+- 你们如何追踪每个 Agent Task 的实际 LLM 成本？
+- 目前的方案需要多少工程师维护？
+- 如果不解决这些问题，会产生什么业务影响？
+最重要的是找到已经在为这些问题付出工程成本的客户。
+2. Competitive Research：我们和 OpenRouter 到底有什么区别？
+最高优先级
+这是投资人很可能会问得最尖锐的问题。
+
+目前最大的竞争疑问就是 OpenRouter。
+
+我们已经知道，它具备：
+- Unified API
+- Provider Selection
+- Automatic Routing
+- Fallback
+- Usage / Pricing
+- Provider Sticky Routing
+- Coding-oriented Routing 能力
+因此，我们不能简单地说：
+
+"我们提供 Intelligent LLM Routing，而 OpenRouter 只是 API Aggregation。"
+
+这个论点不够有说服力。
+
+我们需要研究的不是谁有更多 Feature，而是：
+
+在真实 Coding Agent 工作负载下，现有产品有哪些无法很好解决的问题？
+
+建议建立下面的竞品矩阵：
+维度	OpenRouter	其他 Gateway	我们
+Unified API	已有	调研	计划
+Provider Fallback	已有	调研	计划
+Price Optimization	已有	调研	计划
+Task-aware Routing	部分能力需验证	调研	计划
+Stage-aware Routing	需验证	调研	计划
+Long-running Task Affinity	Sticky Routing 已有	调研	计划
+Task-level Cost Accounting	需验证	调研	计划
+Coding Task Evaluation	需验证	调研	计划
+Enterprise Governance	需验证	调研	计划
+
+这里的「需验证」不代表竞品不具备，只表示我们尚未完成足够的实测和文档核查。
+
+尤其要研究：
+- OpenRouter
+- LiteLLM
+- Portkey
+- Helicone
+以上是需要进一步研究的竞品，不代表它们都直接针对 Coding Agent 市场。
+
+我们的目标不是证明竞品没有这些功能，而是找到一个具体、可量化、客户愿意付费的差异化优势。
+3. Coding Agent Benchmark：证明我们的 Routing 真的更好
+最高优先级
+我认为这是我们最有机会建立技术壁垒的地方。
+
+目前我们提出了一个假设：
+
+不同 Coding Task / Stage 应该选择不同的 Model 和 Provider。
+
+例如：
+Agent Stage	可能的 Routing 策略
+Repository Analysis	优先考虑长 Context 能力和成本
+Planning	优先考虑推理能力
+Code Generation	优先考虑 Coding Quality
+Test Generation	优先考虑代码理解和生成质量
+Debugging	优先考虑推理能力和工具调用
+Code Review	优先考虑准确性和可靠性
+
+但投资人不会因为这个设计看起来合理，就认为它具有商业价值。
+
+我们需要真正做实验。
+
+我建议设计三组对照：
+Experiment A：Single Provider
+
+所有请求使用固定 Provider / Model。
+
+Baseline
+
+Experiment B：Generic Intelligent Routing
+
+根据价格、延迟、健康状态等指标动态选择 Provider。
+
+验证通用路由的收益
+
+Experiment C：Coding-aware Routing
+
+根据 Task Type、Stage、Capability、Cache Affinity 选择 Provider。
+
+验证我们的核心产品假设
+
+需要测量哪些指标？
+我建议重点测量：
+Metric	说明
+Task Success Rate	最终任务是否成功
+Test Pass Rate	代码测试通过率
+Cost per Successful Task	每个成功任务的实际成本
+Task Completion Time	完成任务所需时间
+Cache Hit Rate	缓存命中情况
+Provider Failure Rate	Provider 失败率
+Human Intervention Rate	需要人工介入的比例
+
+其中，我最看重的是：
+\[
+CostPerSuccess =
+\frac{TotalLLMCost}{SuccessfulTasks}
+\]
+
+例如：
+策略	总成本	成功任务	单次成功成本
+A	$100	20	$5.00
+B	$90	25	$3.60
+C	$80	32	$2.50
+
+以上是用于说明实验方法的假设数据，不是实际 Benchmark 结果。
+
+如果我们能够证明 Coding-aware Routing 在保持甚至提高任务成功率的同时，降低 Cost per Successful Task，这就比单纯证明我们有一个漂亮的 Routing Engine 有说服力得多。
+Benchmark 应该怎么做？
+我建议先选择一个公开的 Coding Benchmark，例如 SWE-bench Verified，再补充一些真实 Agent 工作负载。
+
+需要控制：
+- 相同任务集。
+- 相同 Agent Runtime。
+- 相同工具和执行环境。
+- 相同成功判定标准。
+- 尽可能一致的模型和 Provider 可用性条件。
+- 多次运行，报告均值和波动。
+否则，无法区分收益究竟来自 Agent、Model，还是 Gateway。
+4. Market Sizing：市场究竟有多大？
+重要缺口
+我们需要回答 TAM / SAM / SOM。
+
+但我不建议直接拿全球 AI 市场规模作为 TAM。
+
+我们的实际市场是：
+
+需要管理多个 LLM Providers、并且希望优化 Agent 工作负载的企业和开发者平台。
+
+可以采用 Bottom-up 方法。
+
+例如：
+\[
+TAM = N_{\text{potential customers}}
+\times ARPA_{\text{annual}}
+\]
+
+这里需要调研：
+- 全球有多少 Agent Platform Builders？
+- 有多少企业 AI Platform Teams？
+- 多少团队正在运行 Coding Agent？
+- 他们平均每月产生多少 LLM API 支出？
+- 他们是否需要独立的 Gateway？
+- 每年愿意为 Routing / Governance / Billing 支付多少？
+特别需要区分：
+- 使用 Gateway 的开发者数量。
+- 真正能够形成采购预算的企业客户数量。
+这两个市场不是一回事。
+5. Business Model & Unit Economics：我们怎么赚钱？
+重要缺口
+我们已经讨论了 Wallet、Reservation、Usage、Pricing Version、Immutable Ledger。
+
+但这些主要解决的是交易和计费系统如何正确运行。
+
+投资人更关心商业模式。
+
+我建议至少研究三种模式：
+模式	收入来源	特点
+Usage-based	按 LLM Usage 收取服务费	容易起步，但毛利受 Provider 成本影响
+Subscription	按月收取 Gateway 平台费	收入相对稳定
+Enterprise	Governance、SLA、Private Deployment	客单价可能更高
+
+还需要建立一个简单的单位经济模型：
+\[
+GrossMargin =
+\frac{Revenue-COGS}{Revenue}
+\]
+
+COGS 需要考虑：
+- Provider API 成本（如果我们承担）。
+- 基础设施成本。
+- 数据存储和 Observability。
+- 支持和运维成本。
+- 支付和交易成本。
+尤其要明确我们是：
+1. 纯软件订阅模式；
+2. 代付 Provider API 费用，再收取服务费；
+3. 混合模式。
+这三种模式的资金占用、信用风险、毛利和客户采购方式都不同。
+
+我们之前设计的 Billing Ledger 是实现商业模式的基础，但还没有完成商业模式验证。
+6. Go-to-Market：如何找到第一批客户？
+重要缺口
+即使技术和产品方向都正确，也不意味着客户会自动使用。
+
+我们需要明确：
+
+第一批 10 个付费客户从哪里来？
+
+我建议重点调研三个渠道：
+渠道	目标客户	获客方式
+Developer Community	Coding Agent 开发者	开源、GitHub、技术社区
+Agent Platform Builders	Agent 产品团队	Direct Outreach、技术合作
+Enterprise AI Teams	企业 AI 平台团队	Pilot、企业销售
+
+这里我更倾向于从 Agent Platform Builders 开始。
+
+原因是：
+- 他们有直接的技术集成需求。
+- 他们可能已经使用多个 Provider。
+- 他们能提供真实 Coding 工作负载。
+- 相比大型 Coding Agent 厂商，采购和技术决策链条可能更短。
+但这仍然需要通过客户访谈验证。
+
+三、还有一个投资人会特别关注的问题：我们的护城河是什么？
+我想单独强调这一点。
+
+目前我们提出的这些功能：
+- Intelligent Routing
+- Provider Fallback
+- Provider Affinity
+- Cache Optimization
+- Usage Tracking
+- Billing
+都可以被竞争对手实现。
+
+因此，单独拥有这些 Feature 并不能构成长期竞争优势。
+
+我认为我们应该探索三个可能的差异化资产：
+
+1. Coding Workload Intelligence
+
+持续积累不同 Model / Provider 在不同 Coding Task 上的实际表现。
+
+例如：
+Repository Analysis:
+  Model A: Quality 92
+  Model B: Quality 85
+
+Code Generation:
+  Model A: Quality 88
+  Model B: Quality 93
+
+Debugging:
+  Model A: Quality 95
+  Model B: Quality 82
+
+
+这些数据可以逐步形成针对 Coding 工作负载的模型和 Provider 选择能力。
+
+2. Task-level Execution Economics
+
+不仅知道一次 LLM API 调用花多少钱，还能知道：
+- 一个 Coding Task 花了多少钱。
+- 哪个 Stage 花费最多。
+- 哪个 Provider 贡献了最多成本。
+- 哪种路由策略能降低成功任务成本。
+3. Enterprise Integration & Governance
+
+例如：
+- 多租户成本管理。
+- Provider Policy。
+- Model Allowlist。
+- Audit Trail。
+- Budget Control。
+- Enterprise Billing。
+这些能力可能形成更高的迁移成本和客户粘性。
+
+不过，以上是潜在护城河，需要通过实际客户数据和使用情况验证，不能现在就当成已经形成的竞争优势。
+四、如果我是投资人，我会要求你们先证明什么？
+我会把前面的六项调研进一步压缩成五个投资判断。
+投资人问题	我们需要提供的证据	当前状态
+Is it a real problem?	客户访谈、真实痛点、现有解决成本	缺失
+Is the market attractive?	TAM/SAM/SOM、客户数量、预算	缺失
+Why you?	与 OpenRouter、LiteLLM 等的差异化	初步调研
+Does it work?	Coding Benchmark、技术 PoC	架构已设计
+Can it make money?	定价、毛利、客户付费意愿、获客成本	缺失
+
+我认为这五个问题比继续增加架构设计细节更值得投入时间。
+五、我建议接下来按照这个顺序做调研
+不要六个方向同时展开。建议分成三个阶段。
+Phase 1：Validate the Problem
+第一优先级
+
+建议 1～2 周
+- [ ] 15～20 个潜在客户访谈
+- [ ] 确定最痛的 3 个问题
+- [ ] 确认付费客户画像（ICP）
+- [ ] 完成 OpenRouter / LiteLLM / Portkey / Helicone 竞品矩阵
+- [ ] 找到至少 3 个愿意参与 Pilot 的潜在客户
+交付物：Customer Discovery & Competitive Analysis
+
+
+Phase 2：Validate the Technology
+第二优先级
+
+建议 2～3 周
+- [ ] 建立 Coding Benchmark
+- [ ] 实现最小可运行 Routing PoC
+- [ ] 比较 Static Routing、Generic Routing、Coding-aware Routing
+- [ ] 测量 Cost per Successful Task
+- [ ] 验证 Provider Affinity 的实际收益
+交付物：Benchmark & Technical Validation Report
+
+
+Phase 3：Validate the Business
+第三优先级
+
+建议 1～2 周
+- [ ] TAM / SAM / SOM
+- [ ] 定价研究
+- [ ] Unit Economics
+- [ ] GTM Strategy
+- [ ] Pilot 转付费的路径
+交付物：Business Model & Investment Case
+
+
+六、最终应该形成什么样的投资人材料？
+我建议最终准备一套完整的 Investment Research Package，而不仅仅是一份 PPT。
+Investment Research Package
+建议的最终材料结构
+1. Market & Problem
+   
+   市场趋势、客户痛点、为什么现在需要这个产品。
+2. Customer & ICP
+   
+   目标客户、采购决策者、客户访谈和付费意愿。
+3. Competitive Landscape
+   
+   OpenRouter、LiteLLM、Portkey 等竞品的真实能力对比。
+4. Product Differentiation
+   
+   Coding-aware Routing、Task-level Affinity、Task-level Economics。
+5. Technical Validation
+   
+   架构、Benchmark、PoC、可靠性和性能数据。
+6. Business Model
+   
+   定价、收入模式、毛利和 Unit Economics。
+7. Go-to-Market
+   
+   首批客户、渠道、Pilot 和销售策略。
+8. Financial Projection
+   
+   未来 3 年收入、成本、客户增长和资金需求。
+
+
+七、我最想提醒你的一点
+目前我们花了相当多时间讨论：
+- Routing Engine 如何设计。
+- Provider Affinity 如何实现。
+- Request / Attempt 如何分离。
+- Billing Ledger 如何保证正确性。
+- Cache 如何优化。
+这些工作并没有白做。
+
+但我们现在面临一个非常重要的战略选择：
+
+我们究竟是在建设一个更好的 LLM Gateway，还是在建设一个面向 Coding Agent 的智能基础设施？
+
+两者的商业故事不同。
+
+如果只是更好的 LLM Gateway，那么 OpenRouter、LiteLLM 等产品已经建立了相当大的竞争基础。
+
+如果是 Coding Agent Infrastructure，那么我们需要证明：
+1. Coding Agent 的长程任务产生了不同于普通 LLM API 调用的基础设施需求。
+2. 现有 Gateway 无法充分满足这些需求。
+3. 我们能够通过 Task-aware Routing 和 Task-level Economics 显著改善任务成本、成功率或可靠性。
+4. 客户愿意为这些改善付费。
+我更倾向于第二个方向，但现在还不能把它当作已经验证的市场结论。
+
+如果只能选择一个下一步，我建议暂时停止扩展架构设计，先做 Customer Discovery + Competitive Gap Analysis。
+
+因为如果我们不能找到一个明确的客户痛点和竞品无法充分满足的需求，再漂亮的 Gateway 架构也很难说服投资人。
+
+我可以下一步直接帮你把 Phase 1 做成一份可执行的两周研究计划，包含客户访谈问题、竞品调研清单、证据收集模板和 Go/No-Go 判断标准。
+
+如果希望把竞品变化也持续纳入研究，可以考虑定期跟踪：
+🔎每周更新 LLM Gateway 竞品研究Tap to set up

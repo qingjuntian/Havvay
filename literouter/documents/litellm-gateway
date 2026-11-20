@@ -1,0 +1,5 @@
+#!/bin/sh
+# Manages the LiteLLM Gateway in this folder. Run it for a menu, or with one of
+# status, up, down, restart, logs, open, update, uninstall
+export LITELLM_DIR='/Users/qingjun/workspace/Havvay/literouter/documents'
+exec sh "$LITELLM_DIR/quickstart.sh" "$@"
