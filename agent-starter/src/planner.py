@@ -1,20 +1,62 @@
-"""Small planner/executor boundary for multi-step agent work."""
+"""LLM-backed planner/executor boundary for controlled tool execution."""
 
 from dataclasses import dataclass, field
+from datetime import date
+import json
 import re
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from .safety import SafetyLayer
 
 
+TOOL_SCHEMAS = {
+    "calc": {
+        "description": "计算安全数学表达式，arguments.expression 是表达式。",
+        "properties": {"expression": "string"},
+        "required": ["expression"],
+    },
+    "search_web": {
+        "description": "搜索实时网络资料，arguments.query 是搜索词。",
+        "properties": {"query": "string"},
+        "required": ["query"],
+    },
+    "query_policies": {
+        "description": "查询 FF 中的结构化保单；可按被保险人、产品、公司或保单号片段筛选。",
+        "properties": {"query": "string", "limit": "integer 1-50"},
+        "required": ["query"],
+    },
+    "get_family_summary": {
+        "description": "查询家庭保单总览、缴费中保单数和年度保费。",
+        "properties": {},
+        "required": [],
+    },
+    "get_family_members": {
+        "description": "查询家庭成员的姓名、关系、当前年龄与职业类别；不返回出生日期。",
+        "properties": {},
+        "required": [],
+    },
+    "get_member_insurance_summary": {
+        "description": "按家庭成员 ID 查询该成员的保单数、年度保费和险种。",
+        "properties": {"memberId": "string"},
+        "required": ["memberId"],
+    },
+    "get_upcoming_payments": {
+        "description": "查询指定起止日期内即将到期的保费；日期必须是 YYYY-MM-DD。",
+        "properties": {"from": "string date", "to": "string date"},
+        "required": ["from", "to"],
+    },
+}
+
+
 @dataclass(frozen=True)
 class PlanStep:
-    """One executable action produced by the planner."""
+    """One validated action produced by the planner."""
 
     id: str
     action: str
     input: str
     tool: Optional[str] = None
+    arguments: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -27,29 +69,131 @@ class ExecutionResult:
 
 
 class Planner:
-    """Decompose a user task into safe, currently supported actions.
+    """Use an LLM for semantic planning with a safe deterministic fallback."""
 
-    This first planner is deliberately deterministic. It makes the plan
-    inspectable and keeps tool selection separate from tool execution; a model
-    backed planner can replace ``plan`` without changing the executor contract.
-    """
-
-    def __init__(self, safety=None):
+    def __init__(self, safety=None, model_call: Optional[Callable[[str], str]] = None):
         self.safety = safety or SafetyLayer()
+        self.model_call = model_call
 
-    def plan(self, task: str) -> List[PlanStep]:
-        task = self.safety.validate(task)
+    def _planner_prompt(self, task: str) -> str:
+        schemas = json.dumps(TOOL_SCHEMAS, ensure_ascii=False, indent=2)
+        return (
+            "你是工具规划器。根据用户问题选择需要的工具和结构化参数。\n"
+            "不要回答问题，不要编造数据；只输出一个有效 JSON 对象。\n"
+            "格式：{\"steps\":[{\"action\":\"tool\",\"tool\":\"工具名\",\"arguments\":{},\"input\":\"原始子任务\"}]}\n"
+            "若不需要工具，输出 action=respond、tool=null、arguments={}。\n"
+            "合同等待期、除外责任、理赔条件等条款问题不应交给 FF 结构化保单工具；选择 respond。\n"
+            "只可使用下面列出的工具，并严格提供所需字段。steps 最多 4 个。\n"
+            f"当前日期：{date.today().isoformat()}。\n"
+            f"可用工具：\n{schemas}\n"
+            f"用户问题：\n{task}"
+        )
+
+    @staticmethod
+    def _extract_json(response: str) -> dict:
+        text = response.strip()
+        if text.startswith("```\n") and text.endswith("```"):
+            text = text[3:-3].strip()
+        elif text.startswith("```json") and text.endswith("```"):
+            text = text[7:-3].strip()
+        return json.loads(text)
+
+    def _llm_plan(self, task: str) -> List[PlanStep]:
+        if self.model_call is None:
+            raise RuntimeError("LLM planner is not configured.")
+        payload = self._extract_json(self.model_call(self._planner_prompt(task)))
+        raw_steps = payload.get("steps")
+        if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 4:
+            raise ValueError("Planner must return between one and four steps.")
+
+        steps = []
+        for index, raw in enumerate(raw_steps, start=1):
+            if not isinstance(raw, dict):
+                raise ValueError("Planner step must be an object.")
+            action = raw.get("action")
+            tool = raw.get("tool")
+            arguments = raw.get("arguments", {})
+            step_input = str(raw.get("input") or task).strip()
+            self.safety.validate(step_input)
+            if not isinstance(arguments, dict):
+                raise ValueError("Planner arguments must be an object.")
+            if action == "respond":
+                if tool not in (None, "none"):
+                    raise ValueError("Respond steps cannot select a tool.")
+                arguments = {}
+                tool = None
+            elif action == "tool":
+                if tool not in TOOL_SCHEMAS:
+                    raise ValueError(f"Unsupported planned tool: {tool}")
+                schema = TOOL_SCHEMAS[tool]
+                missing = [name for name in schema["required"] if name not in arguments]
+                if missing:
+                    raise ValueError(f"Missing arguments for {tool}: {missing}")
+                if len(arguments) > len(schema["properties"]):
+                    raise ValueError(f"Too many arguments for {tool}.")
+                if any(name not in schema["properties"] for name in arguments):
+                    raise ValueError(f"Unknown argument for {tool}.")
+                self._validate_arguments(tool, arguments)
+            else:
+                raise ValueError(f"Unsupported planned action: {action}")
+            steps.append(PlanStep(f"step-{index}", action, step_input, tool, arguments))
+        return steps
+
+    @staticmethod
+    def _validate_arguments(tool: str, arguments: dict) -> None:
+        string_fields = ("expression", "query", "from", "to")
+        for name in string_fields:
+            if name in arguments and (not isinstance(arguments[name], str) or len(arguments[name]) > 500):
+                raise ValueError(f"Invalid {name} argument for {tool}.")
+        if "limit" in arguments:
+            limit = arguments["limit"]
+            if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
+                raise ValueError("Invalid limit argument.")
+        if tool == "get_upcoming_payments":
+            start = date.fromisoformat(arguments["from"])
+            end = date.fromisoformat(arguments["to"])
+            if end < start or (end - start).days > 366:
+                raise ValueError("Payment date range is invalid.")
+
+    def _fallback_plan(self, task: str) -> List[PlanStep]:
         clauses = [clause.strip() for clause in re.split(r"\s*,?\s+(?:and then|then)\s+|\n+", task, flags=re.IGNORECASE) if clause.strip()]
         steps = []
         for index, clause in enumerate(clauses, start=1):
             normalized = clause.lower()
             if "calculate" in normalized:
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "calc"))
+                expression = clause.lower().split("calculate", 1)[-1].strip()
+                steps.append(PlanStep(f"step-{index}", "tool", clause, "calc", {"expression": expression}))
+            elif any(term in normalized for term in ("下个月", "待缴", "缴费提醒", "upcoming payment", "next month")):
+                start = date.today().replace(day=1)
+                if start.month == 12:
+                    start = date(start.year + 1, 1, 1)
+                else:
+                    start = date(start.year, start.month + 1, 1)
+                if start.month == 12:
+                    end = date(start.year + 1, 1, 1)
+                else:
+                    end = date(start.year, start.month + 1, 1)
+                steps.append(PlanStep(f"step-{index}", "tool", clause, "get_upcoming_payments", {
+                    "from": start.isoformat(), "to": date.fromordinal(end.toordinal() - 1).isoformat()
+                }))
+            elif any(term in normalized for term in ("家庭保单", "保险概览", "保障概览", "family policy", "insurance summary")):
+                steps.append(PlanStep(f"step-{index}", "tool", clause, "get_family_summary", {}))
+            elif any(term in normalized for term in ("保单", "被保险人", "受益人", "policy", "insured", "beneficiary")):
+                steps.append(PlanStep(f"step-{index}", "tool", clause, "query_policies", {"query": clause, "limit": 50}))
             elif any(term in normalized for term in ("search", "look up", "find online", "web")):
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "search_web"))
+                steps.append(PlanStep(f"step-{index}", "tool", clause, "search_web", {"query": clause}))
             else:
                 steps.append(PlanStep(f"step-{index}", "respond", clause))
         return steps
+
+    def plan(self, task: str) -> List[PlanStep]:
+        task = self.safety.validate(task)
+        if self.model_call is not None:
+            try:
+                return self._llm_plan(task)
+            except (ValueError, TypeError, json.JSONDecodeError, RuntimeError):
+                pass
+        return self._fallback_plan(task)
 
 
 class Executor:
@@ -60,7 +204,7 @@ class Executor:
         self.tools = tools or agent.tools
         self.safety = safety or agent.safety
 
-    def execute(self, steps: List[PlanStep], session_id: str = "default") -> ExecutionResult:
+    def execute(self, steps: List[PlanStep], session_id: str = "default", user_task: str = None) -> ExecutionResult:
         if not steps:
             raise ValueError("Plan must contain at least one step.")
 
@@ -68,15 +212,32 @@ class Executor:
         for step in steps:
             validated_input = self.safety.validate(step.input)
             if step.action == "respond" and outputs:
+                if len(outputs) == 1:
+                    previous_outputs = outputs[0]
+                else:
+                    previous_outputs = "\n\n".join(
+                        f"Step {index + 1} ({steps[index].tool or steps[index].action}):\n{output}"
+                        for index, output in enumerate(outputs)
+                    )
                 validated_input = (
                     f"{validated_input}\n\n"
-                    f"Previous step output:\n{outputs[-1]}"
+                    f"Previous step output:\n{previous_outputs}"
                 )
             if step.action == "tool":
                 if step.tool == "calc":
-                    output = self.tools.calc(validated_input)
+                    output = self.tools.calc(step.arguments.get("expression", validated_input))
                 elif step.tool == "search_web":
-                    output = self.tools.search_web(validated_input)
+                    output = self.tools.search_web(step.arguments.get("query", validated_input))
+                elif step.tool == "query_policies":
+                    output = self.tools.query_policies(step.arguments)
+                elif step.tool == "get_family_summary":
+                    output = self.tools.get_family_summary(step.arguments)
+                elif step.tool == "get_family_members":
+                    output = self.tools.get_family_members(step.arguments)
+                elif step.tool == "get_member_insurance_summary":
+                    output = self.tools.get_member_insurance_summary(step.arguments)
+                elif step.tool == "get_upcoming_payments":
+                    output = self.tools.get_upcoming_payments(step.arguments)
                 else:
                     raise ValueError(f"Unsupported tool: {step.tool}")
             elif step.action == "respond":
@@ -92,7 +253,35 @@ class Executor:
                 if long_term_memory is not None:
                     long_term_memory.add(session_id, validated_input, output)
 
-        response = outputs[0] if len(outputs) == 1 else "\n\n".join(outputs)
+        structured_policy_tools = {
+            "query_policies", "get_family_summary", "get_family_members",
+            "get_member_insurance_summary", "get_upcoming_payments"
+        }
+        has_structured_policy_output = any(
+            step.action == "tool" and step.tool in structured_policy_tools
+            for step in steps
+        )
+        has_final_response_step = steps[-1].action == "respond"
+        response = (
+            outputs[-1]
+            if has_final_response_step
+            else outputs[0] if len(outputs) == 1 else "\n\n".join(outputs)
+        )
+        if has_structured_policy_output and not has_final_response_step:
+            structured_outputs = "\n\n".join(
+                f"Step {index + 1} ({step.tool}):\n{outputs[index]}"
+                for index, step in enumerate(steps)
+                if step.action == "tool" and step.tool in structured_policy_tools
+            )
+            summary_prompt = (
+                f"用户问题：{user_task or steps[0].input}\n\n"
+                f"以下是 FF 查询到的结构化家庭与保单数据（仅可据此回答）：\n{structured_outputs}\n\n"
+                "请用自然、简洁的中文直接回答用户，不要输出 JSON 或工具数据。"
+                "指出匹配的保单及其已有保障信息；数据没有给出额度、责任或理赔条件时，明确说明无法从现有资料确认，不得推测或编造；"
+                "涉及具体理赔资格时提醒以正式合同和保险公司核实为准。"
+            )
+            response = self.agent.run(summary_prompt, session_id=session_id)
+            outputs.append(response)
         return ExecutionResult(response=response, steps=list(steps), outputs=outputs)
 
 
@@ -100,9 +289,12 @@ class PlannerExecutor:
     """Convenience facade that exposes both the plan and its result."""
 
     def __init__(self, agent, planner=None, executor=None):
-        self.planner = planner or Planner(safety=agent.safety)
+        self.planner = planner or Planner(
+            safety=agent.safety,
+            model_call=getattr(agent, "model_call", None),
+        )
         self.executor = executor or Executor(agent)
 
     def run(self, task: str, session_id: str = "default") -> ExecutionResult:
         steps = self.planner.plan(task)
-        return self.executor.execute(steps, session_id=session_id)
+        return self.executor.execute(steps, session_id=session_id, user_task=task)

@@ -1,7 +1,7 @@
 import pytest
 
 from src.agent import Agent
-from src.planner import Executor, Planner, PlannerExecutor
+from src.planner import Executor, PlanStep, Planner, PlannerExecutor
 from src.safety import UnsafePromptError
 
 
@@ -110,3 +110,121 @@ def test_agent_exposes_planner_executor(monkeypatch):
 
     assert result.response == "calculated result"
     assert result.steps[0].tool == "calc"
+
+
+def test_planner_selects_ff_policy_tools():
+    assert Planner().plan("我下个月要交哪些保费？")[0].tool == "get_upcoming_payments"
+    assert Planner().plan("查看家庭保险概览")[0].tool == "get_family_summary"
+    assert Planner().plan("查询林先生的保单")[0].tool == "query_policies"
+
+
+def test_executor_summarizes_ff_tool_output():
+    class PolicyTools(FakeTools):
+        def get_upcoming_payments(self, prompt):
+            return '{"sourceType":"structured_policy","payments":[]}'
+
+    agent = FakeAgent()
+    agent.tools = PolicyTools()
+    result = PlannerExecutor(agent).run("我下个月要交哪些保费？")
+
+    assert "sourceType" in agent.calls[-1][0]
+    assert result.response.startswith("answer: 用户问题")
+
+
+def test_executor_summarizes_multiple_structured_policy_outputs():
+    class PolicyTools(FakeTools):
+        def get_family_members(self, arguments):
+            return '{"sourceType":"structured_policy","members":[{"name":"侯甦丽"}]}'
+
+        def query_policies(self, arguments):
+            return '{"sourceType":"structured_policy","policies":[{"name":"护理保险"}]}'
+
+    class NaturalLanguageAgent(FakeAgent):
+        def run(self, prompt, session_id="default"):
+            self.calls.append((prompt, session_id))
+            return "侯甦丽名下有一份护理保险；当前数据未提供具体保额。"
+
+    agent = NaturalLanguageAgent()
+    agent.tools = PolicyTools()
+    result = Executor(agent).execute([
+        PlanStep("step-1", "tool", "查询家庭成员", "get_family_members", {}),
+        PlanStep("step-2", "tool", "查询侯甦丽的保单", "query_policies", {"query": "侯甦丽"}),
+    ])
+
+    assert len(agent.calls) == 1
+    assert "用户问题：" in agent.calls[0][0]
+    assert "侯甦丽" in agent.calls[0][0]
+    assert "护理保险" in agent.calls[0][0]
+    assert result.response == "侯甦丽名下有一份护理保险；当前数据未提供具体保额。"
+
+
+def test_executor_passes_all_structured_outputs_to_final_response_step():
+    class PolicyTools(FakeTools):
+        def get_family_members(self, arguments):
+            return '{"members":[{"name":"侯甦丽"}]}'
+
+        def query_policies(self, arguments):
+            return '{"policies":[{"name":"护理保险"}]}'
+
+    agent = FakeAgent()
+    agent.tools = PolicyTools()
+    result = Executor(agent).execute([
+        PlanStep("step-1", "tool", "查询家庭成员", "get_family_members", {}),
+        PlanStep("step-2", "tool", "查询保单", "query_policies", {"query": "侯甦丽"}),
+        PlanStep("step-3", "respond", "回答护理保障问题"),
+    ])
+
+    assert "Previous step output:" in agent.calls[-1][0]
+    assert "侯甦丽" in agent.calls[-1][0]
+    assert "护理保险" in agent.calls[-1][0]
+    assert result.response.startswith("answer: 回答护理保障问题")
+
+
+def test_llm_planner_understands_semantic_payment_request():
+    planner = Planner(model_call=lambda prompt: '''{
+      "steps": [{
+        "action": "tool",
+        "tool": "get_upcoming_payments",
+        "input": "这个月之后还有哪些保费",
+        "arguments": {"from": "2026-12-01", "to": "2026-12-31"}
+      }]
+    }''')
+
+    step = planner.plan("这个月结束后还有哪些保费要处理？")[0]
+
+    assert step.tool == "get_upcoming_payments"
+    assert step.arguments == {"from": "2026-12-01", "to": "2026-12-31"}
+
+
+def test_llm_planner_routes_policy_by_structured_query():
+    planner = Planner(model_call=lambda prompt: '''{
+      "steps": [{
+        "action": "tool",
+        "tool": "query_policies",
+        "input": "林先生名下的保障",
+        "arguments": {"query": "林先生", "limit": 10}
+      }]
+    }''')
+
+    assert planner.plan("帮我看看林先生名下有哪些保障")[0].arguments == {
+        "query": "林先生",
+        "limit": 10,
+    }
+
+
+def test_llm_planner_rejects_unsupported_tool_and_falls_back():
+    planner = Planner(model_call=lambda prompt: '''{
+      "steps": [{"action":"tool","tool":"delete_all_policies","arguments":{},"input":"删除"}]
+    }''')
+
+    steps = planner.plan("查看家庭保险概览")
+
+    assert steps[0].tool == "get_family_summary"
+
+
+def test_llm_planner_leaves_contract_clause_question_to_responder():
+    planner = Planner(model_call=lambda prompt: '''{
+      "steps": [{"action":"respond","tool":null,"arguments":{},"input":"等待期是多少"}]
+    }''')
+
+    assert planner.plan("这份合同的等待期是多少？")[0].action == "respond"

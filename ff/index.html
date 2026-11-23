@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#fff8f2" />
+    <title>保无忧 · 保单View</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="#" aria-label="保无忧首页：理清保单，全家无忧">
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 48 48" focusable="false"><path class="brand-shield" d="M24 4.5 40 10v12.2c0 10.1-6.4 17.4-16 21.3-9.6-3.9-16-11.2-16-21.3V10z" /><path class="brand-leaf" d="M14 28.5c.3-8.8 7.8-14.2 19-14.5-.3 11.2-5.7 18.7-14.5 19-.1-5.2 3.2-10.1 9.2-13.2-5.2 1.5-10.2 4.7-13.7 8.7" /><path class="ledger-lines" d="M21 24h7m-8 4h8m-8 4h6" /></svg></span>
+          <span class="brand-copy"><strong class="brand-name">保无忧</strong><span class="brand-slogan">理清保单，全家无忧</span></span>
+        </a>
+        <div class="nav-label">家庭管理</div>
+        <nav class="main-nav" aria-label="主导航">
+          <a class="nav-item active" href="#policies"><span class="nav-icon">▤</span>保险档案</a>
+          <a class="nav-item" href="#family-members"><span class="nav-icon">♙</span>家庭成员</a>
+          <a class="nav-item" href="#reminders"><span class="nav-icon">◷</span>缴费提醒</a>
+        </nav>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumb">家庭财务 <span>/</span> 保险档案</div>
+          <div class="topbar-actions">
+            <button class="button button-quiet" id="import-button" title="从备份恢复">↧ <span>导入备份</span></button>
+            <button class="button button-quiet" id="export-button" title="导出备份">↥ <span>导出备份</span></button>
+            <span class="avatar" aria-label="家庭档案">家</span>
+            <input id="import-input" type="file" accept="application/json,.json" hidden />
+          </div>
+        </header>
+
+        <section class="family-members" id="family-members" aria-labelledby="family-members-title">
+          <div class="section-heading">
+            <div><h2 id="family-members-title">家庭成员 <span class="count-chip" id="member-count">0</span></h2><p>记录年龄与家庭关系，用于成员保障统计</p></div>
+            <button class="button button-primary" id="add-member-button"><span class="plus">＋</span> 新增成员</button>
+          </div>
+          <div class="member-grid" id="member-grid"></div>
+          <div class="member-empty" id="member-empty">还没有家庭成员档案。</div>
+        </section>
+
+        <section class="policy-dashboard" aria-labelledby="policy-dashboard-title">
+          <div class="section-heading">
+            <div><h2 id="policy-dashboard-title">保单看板</h2><p>家庭保障与未来缴费概览</p></div>
+          </div>
+          <div class="dashboard-content">
+          <div class="summary-grid" aria-label="保单概览">
+            <article class="summary-item summary-total">
+              <div class="summary-label">保单总数</div>
+              <div class="summary-value" id="total-count">0<span>份</span></div>
+              <div class="summary-foot">家庭保障档案</div>
+              <span class="summary-watermark">01</span>
+            </article>
+            <article class="summary-item">
+              <div class="summary-label">年度保费</div>
+              <div class="summary-value" id="annual-total">¥0</div>
+              <div class="summary-foot">按当前缴费频率折算</div>
+            </article>
+            <article class="summary-item summary-progress">
+              <div class="summary-label">总缴费进度</div>
+              <div class="summary-breakdown">
+                <div><span>总保费</span><strong id="total-premium">¥0</strong></div>
+                <div><span>已缴总保费</span><strong id="paid-premium">¥0</strong></div>
+                <div><span>未缴总保费</span><strong id="unpaid-premium">¥0</strong></div>
+              </div>
+              <div class="summary-foot">按缴费期数估算</div>
+            </article>
+            <article class="summary-item summary-reminder">
+              <div class="summary-label">30 天内待缴</div>
+              <div class="summary-value" id="due-count">0<span>笔</span></div>
+              <div class="summary-foot" id="due-caption">近期没有缴费安排</div>
+            </article>
+            <article class="summary-item">
+              <div class="summary-label">已缴清</div>
+              <div class="summary-value" id="paid-count">0<span>份</span></div>
+              <div class="summary-foot">完成全部约定缴费</div>
+            </article>
+          </div>
+          <section class="payment-chart-panel" id="reminders" aria-labelledby="payment-chart-title">
+            <div class="payment-chart-heading">
+              <div><h3 id="payment-chart-title">未来两年缴费安排</h3><p>每月计划缴费金额</p></div>
+              <button class="text-button" id="view-reminders">查看 30 天内待缴保单 <span>↗</span></button>
+            </div>
+            <div class="payment-chart-scroll">
+              <div class="payment-chart" id="payment-chart" role="list" aria-label="未来 24 个月每月计划缴费金额"></div>
+            </div>
+          </section>
+          </div>
+        </section>
+
+        <section class="agent-chat" aria-labelledby="agent-chat-title" id="agent-chat-panel" aria-hidden="true">
+          <div class="agent-chat-heading">
+            <div><div class="eyebrow">FAMILY INSURANCE AGENT</div><h2 id="agent-chat-title">解语无忧</h2><p>保单数据与条款问答</p></div>
+            <div class="chat-heading-actions"><button type="button" class="button button-quiet" id="clear-chat-button">清空</button><button type="button" class="icon-button" id="close-chat-button" aria-label="关闭解语无忧">×</button></div>
+          </div>
+          <div class="chat-messages" id="chat-messages" role="log" aria-live="polite">
+            <article class="chat-message assistant"><div class="chat-avatar">家</div><div class="chat-bubble">可以问我未来缴费安排、家庭保障概览，或对已录入保单做记录查询。合同条款答案仍请以正式合同为准。</div></article>
+          </div>
+          <form class="chat-form" id="chat-form">
+            <textarea id="chat-input" rows="2" maxlength="4000" placeholder="例如：我下个月要交哪些保费？" required></textarea>
+            <button type="submit" class="button button-primary" id="chat-send-button">发送</button>
+          </form>
+          <div class="chat-status" id="chat-status">结构化数据来自 FF 本机数据库 · 条款来自 Agent 知识库</div>
+        </section>
+
+        <button type="button" class="agent-launcher" id="agent-launcher" aria-controls="agent-chat-panel" aria-expanded="false">
+          <span class="agent-launcher-spark">✦</span><span class="agent-launcher-copy"><strong>解语无忧</strong><small>帮你查保单与缴费</small></span><span class="agent-launcher-status"></span>
+        </button>
+
+        <section class="policy-section" id="policies">
+          <div class="section-heading">
+            <div><h2>全部保单 <span class="count-chip" id="list-count">0</span></h2><p>保障、缴费与受益人信息</p></div>
+            <div class="table-tools">
+              <label class="search-box"><span>⌕</span><input id="search-input" type="search" placeholder="搜索保单、公司或成员" /></label>
+              <select id="status-filter" aria-label="按缴费状态筛选"><option value="all">全部状态</option><option value="active">缴费中</option><option value="due30">30 天内待缴</option><option value="paid">已缴清</option></select>
+              <select id="insured-filter" aria-label="按被保险人筛选"><option value="">全部被保险人</option></select>
+              <select id="type-filter" aria-label="按险种筛选"><option value="">全部险种</option></select>
+              <button class="button button-primary" id="add-button"><span class="plus">＋</span> 新增保单</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table><thead><tr><th>保单 / 保险公司</th><th><button class="sort-button" type="button" data-sort="insured" aria-label="按被保险人排序">被保险人 <span class="sort-indicator" aria-hidden="true"></span></button></th><th>保障概要</th><th>年缴保费</th><th>缴费进度</th><th><button class="sort-button" type="button" data-sort="next-payment" aria-label="按下次缴费排序">下次缴费 <span class="sort-indicator" aria-hidden="true"></span></button></th><th><span class="sr-only">操作</span></th></tr></thead><tbody id="policy-rows"></tbody></table>
+            <div class="empty-state" id="empty-state"><div class="empty-symbol">＋</div><h3 id="empty-title">还没有保单档案</h3><p id="empty-description">先录入一份保单，集中查看保障内容与缴费安排。</p><button class="button button-primary" id="empty-add-button">新增第一份保单</button></div>
+          </div>
+          <div class="table-note"><span class="note-mark">i</span> 自动模式下已缴期数按合同生效日和缴费频率估算，不代表实际到账；请与缴费记录核对。</div>
+        </section>
+        <footer class="page-footer"><span>保无忧 <span class="footer-dot">·</span> 家庭保险管理</span><span id="last-updated">本机数据库 · 正在连接</span></footer>
+      </main>
+    </div>
+
+    <dialog id="policy-dialog" class="policy-dialog">
+      <form id="policy-form" method="dialog">
+        <div class="dialog-header">
+          <div><div class="eyebrow">POLICY RECORD</div><h2 id="dialog-title">新增保单</h2></div>
+          <button type="button" class="icon-button" id="close-dialog" aria-label="关闭">×</button>
+        </div>
+        <div class="form-body">
+          <section class="pdf-import" aria-label="从保险合同导入">
+            <div class="pdf-import-copy">
+              <span class="pdf-icon">PDF</span>
+              <div><strong>从保险合同导入</strong><p>仅在本机读取文字版 PDF；识别结果请核对后再保存。</p></div>
+            </div>
+            <div class="pdf-import-actions">
+              <label class="button button-outline pdf-select-button" for="contract-pdf">选择 PDF<input id="contract-pdf" type="file" accept="application/pdf,.pdf" /></label>
+              <span id="pdf-file-name" class="pdf-file-name">尚未选择文件</span>
+              <button type="button" class="button button-primary" id="extract-pdf-button" disabled>识别并填入</button>
+            </div>
+            <div id="pdf-import-status" class="pdf-import-status" role="status" aria-live="polite">PDF 会发送到本机的保无忧服务解析，不会上传到云端。</div>
+            <details id="pdf-text-details" class="pdf-text-details" hidden>
+              <summary>查看合同提取文本</summary>
+              <pre id="pdf-text-preview"></pre>
+            </details>
+          </section>
+          <div class="form-section-title">基本信息</div>
+          <div class="form-grid">
+            <label class="field field-wide">产品名称<input name="name" required maxlength="80" placeholder="例如：安心医疗保险" /></label>
+            <label class="field">保险公司<input name="company" maxlength="80" placeholder="保险公司" /></label>
+            <label class="field">保单号<input name="policyNumber" maxlength="80" placeholder="可选填" /></label>
+            <label class="field">被保险人<input name="insured" required maxlength="60" list="member-options" placeholder="选择或输入家庭成员" /><datalist id="member-options"></datalist></label>
+            <input name="insuredMemberId" type="hidden" />
+            <label class="field">险种<select name="type"><option>医疗险</option><option>重疾险</option><option>寿险</option><option>意外险</option><option>年金险</option><option>储蓄险</option><option>其他</option></select></label>
+            <label class="field field-wide">保障概要<textarea name="coverage" rows="2" maxlength="240" placeholder="核心责任、保额或需要留意的除外责任"></textarea></label>
+          </div>
+
+          <div class="form-section-title">缴费安排</div>
+          <div class="form-grid">
+            <label class="field">每期保费（元）<input name="premium" type="number" min="0" step="0.01" required placeholder="0.00" /></label>
+            <label class="field">缴费频率<select name="frequency"><option value="yearly">每年</option><option value="half-yearly">每半年</option><option value="quarterly">每季度</option><option value="monthly">每月</option></select></label>
+            <label class="field">合同生效 / 首次缴费日<input name="startDate" type="date" required /></label>
+            <label class="field">缴费年限（年）<input name="termYears" type="number" min="1" max="100" step="1" required placeholder="例如 20" /></label>
+            <label class="field">已缴期数（估算）<input name="paidInstallments" type="number" min="0" step="1" value="0" required /></label>
+            <label class="estimate-toggle"><input name="autoPaidInstallments" type="checkbox" checked /><span>按日期自动估算；未实际缴费的期数请取消勾选后修正</span></label>
+            <p class="estimate-note" id="paid-estimate-note">按生效日和缴费频率估算；当前应缴期不计为已缴。请以实际缴费记录核对。</p>
+            <label class="field">保障到期日<input name="coverageEnd" type="date" /></label>
+          </div>
+
+          <div class="form-section-title">受益与回馈 <span>选填</span></div>
+          <div class="form-grid">
+            <label class="field">受益人<input name="beneficiary" maxlength="100" placeholder="姓名、关系、比例" /></label>
+            <label class="field">分红 / 回馈开始日<input name="bonusStart" type="date" /></label>
+            <label class="field annuity-field" hidden>领取频次<select name="payoutFrequency"><option value="yearly">每年</option><option value="half-yearly">每半年</option><option value="quarterly">每季度</option><option value="monthly">每月</option><option value="once">一次性</option></select></label>
+            <label class="field annuity-field" hidden>每次领取额度（元）<input name="payoutAmount" type="number" min="0" step="0.01" placeholder="按合同约定填写" /></label>
+            <label class="field">预期收益率（%）<input name="returnRate" type="number" min="0" max="100" step="0.01" placeholder="仅供记录，非收益承诺" /></label>
+            <label class="field field-wide">给家人的备注<textarea name="notes" rows="2" maxlength="240" placeholder="例如：希望长期保留给孩子；请核对未成年人受益安排"></textarea></label>
+          </div>
+          <p class="form-disclaimer">收益率和分红信息仅作资料记录。请区分保证利益与非保证演示，并以正式保单及保险公司确认为准。</p>
+        </div>
+        <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-dialog">取消</button><button type="submit" class="button button-primary">保存保单</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="detail-dialog" class="policy-dialog detail-dialog">
+      <div class="dialog-header">
+        <div><div class="eyebrow">保单档案</div><h2 id="detail-title">保单详情</h2></div>
+        <button type="button" class="icon-button" id="close-detail" aria-label="关闭">×</button>
+      </div>
+      <div id="detail-content" class="detail-content"></div>
+      <div class="dialog-actions"><button type="button" class="button button-danger" id="delete-policy">删除档案</button><span class="action-spacer"></span><button type="button" class="button button-outline" id="edit-policy">编辑信息</button></div>
+    </dialog>
+
+    <dialog id="member-dialog" class="member-dialog">
+      <form id="member-form" method="dialog">
+        <div class="dialog-header"><div><div class="eyebrow">家庭档案</div><h2 id="member-dialog-title">新增家庭成员</h2></div><button type="button" class="icon-button" id="close-member-dialog" aria-label="关闭">×</button></div>
+        <div class="form-body">
+          <div class="form-grid">
+            <label class="field">姓名<input name="name" required maxlength="60" /></label>
+            <label class="field">家庭关系<select name="relationship"><option>本人</option><option>配偶</option><option>子女</option><option>父母</option><option>其他</option></select></label>
+            <label class="field">出生日期<input name="birthDate" type="date" required /></label>
+            <label class="field">性别<select name="gender"><option value="">不填写</option><option>女</option><option>男</option><option>其他</option></select></label>
+            <label class="estimate-toggle"><input name="isPrimary" type="checkbox" /><span>标记为家庭核心成员</span></label>
+            <label class="field field-wide">备注<textarea name="notes" rows="3" maxlength="240"></textarea></label>
+          </div>
+        </div>
+        <div class="dialog-actions"><button type="button" class="button button-danger" id="delete-member" hidden>删除成员</button><span class="action-spacer"></span><button type="button" class="button button-quiet" id="cancel-member-dialog">取消</button><button type="submit" class="button button-primary">保存成员</button></div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="./app.js"></script>
+  </body>
+</html>

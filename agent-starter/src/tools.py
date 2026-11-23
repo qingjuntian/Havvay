@@ -4,6 +4,10 @@ import ast
 import math
 import re
 import os
+import json
+from datetime import date
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 try:
     from tavily import TavilyClient
@@ -53,12 +57,55 @@ def _evaluate_expression(expression: str) -> float:
 class Tools:
     def calc(self, prompt: str) -> str:
         m = re.search(r"calculate\s+(.*)", prompt, re.I)
-        expr = m.group(1) if m else ""
+        expr = m.group(1) if m else prompt.strip()
         try:
             value = _evaluate_expression(expr)
             return f"Calculation result: {value}"
         except Exception as e:
             return f"Calculation failed: {e}"
+
+    def _query_ff(self, tool: str, payload: dict) -> str:
+        base_url = os.getenv("FF_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
+        token = os.getenv("FF_AGENT_TOKEN", "").strip()
+        if not token:
+            return "FF policy tool is unavailable: set FF_AGENT_TOKEN."
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = Request(
+            f"{base_url}/api/internal/tools/{tool}",
+            data=data,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=15) as response:
+                result = json.load(response)
+            return json.dumps(result, ensure_ascii=False, indent=2)
+        except HTTPError as exc:
+            return f"FF policy query failed: HTTP {exc.code}."
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            return f"FF policy query failed: {exc}"
+
+    def query_policies(self, arguments) -> str:
+        if isinstance(arguments, str):
+            arguments = {"query": arguments, "limit": 50}
+        return self._query_ff("query_policies", arguments)
+
+    def get_family_summary(self, arguments) -> str:
+        return self._query_ff("get_family_summary", {})
+
+    def get_family_members(self, arguments) -> str:
+        return self._query_ff("get_family_members", {})
+
+    def get_member_insurance_summary(self, arguments) -> str:
+        return self._query_ff("get_member_insurance_summary", arguments)
+
+    def get_upcoming_payments(self, arguments) -> str:
+        if not isinstance(arguments, dict):
+            arguments = {}
+        return self._query_ff("get_upcoming_payments", arguments)
 
     def search_web(self, query: str) -> str:
         query = query.strip()
