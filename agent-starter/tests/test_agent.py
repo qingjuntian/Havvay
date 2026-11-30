@@ -369,3 +369,67 @@ def test_cost_analysis_projects_cache_savings_and_hot_paths():
     assert report["cost_usd"] == 0.15
     assert report["cache_savings_usd"] == 0.05
     assert report["hot_paths"] == [{"name": "general", "cost_usd": 0.15}]
+
+
+def test_deepseek_provider_uses_deepseek_configuration(monkeypatch):
+    captured = {}
+
+    def build_client(**kwargs):
+        captured.update(kwargs)
+
+        class ChatCompletions:
+            def create(self, **create_kwargs):
+                return type(
+                    "Completion",
+                    (),
+                    {
+                        "choices": [
+                            type("Choice", (), {
+                                "message": type("Message", (), {"content": "deepseek answer"})()
+                            })()
+                        ],
+                        "usage": None,
+                    },
+                )()
+
+        class FakeClient:
+            chat = type("Chat", (), {"completions": ChatCompletions()})()
+
+        return FakeClient()
+
+    monkeypatch.setenv("MODEL_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-test-key")
+    monkeypatch.setenv("DEEPSEEK_API_BASE", "https://deepseek.example/v1")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-test-model")
+    monkeypatch.setattr("src.agent.OpenAI", build_client)
+
+    agent = Agent(retriever=StubRetriever())
+    assert agent.model_call("hello") == "deepseek answer"
+    assert captured == {
+        "api_key": "deepseek-test-key",
+        "base_url": "https://deepseek.example/v1",
+    }
+    assert agent.last_usage["provider"] == "deepseek"
+    assert agent.last_usage["model"] == "deepseek-test-model"
+
+
+def test_openai_compatible_provider_uses_generic_configuration(monkeypatch):
+    captured = {}
+
+    def build_client(**kwargs):
+        captured.update(kwargs)
+        return type("FakeClient", (), {})()
+
+    monkeypatch.setenv("MODEL_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "compatible-test-key")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_BASE", "https://compatible.example/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_MODEL", "compatible-test-model")
+    monkeypatch.setattr("src.agent.OpenAI", build_client)
+
+    agent = Agent()
+    assert agent._build_client().__class__.__name__ == "FakeClient"
+    assert captured == {
+        "api_key": "compatible-test-key",
+        "base_url": "https://compatible.example/v1",
+    }
+    assert agent._model_name() == "compatible-test-model"

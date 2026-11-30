@@ -19,9 +19,14 @@ except Exception:  # pragma: no cover - dependency/runtime
 
 
 class VectorStore:
-    def __init__(self, collection_name: str = "agent_docs"):
+    def __init__(self, collection_name: str = "agent_docs", vector_size: Optional[int] = None):
         if QdrantClient is None:
             raise RuntimeError("qdrant-client is not installed in the environment")
+        self.vector_size = vector_size or int(
+            os.getenv("EMBEDDING_DIMENSION", os.getenv("EMBEDDING_DIMENSIONS", "1536"))
+        )
+        if self.vector_size < 1:
+            raise ValueError("vector_size must be a positive integer")
 
         qdrant_url = os.getenv("QDRANT_URL")
         if qdrant_url:
@@ -65,16 +70,16 @@ class VectorStore:
                         try:
                             self.client.recreate_collection(
                                 collection_name=collection_name,
-                                vectors_config=rest.VectorParams(size=1536, distance=rest.Distance.COSINE),
+                                vectors_config=rest.VectorParams(size=self.vector_size, distance=rest.Distance.COSINE),
                             )
                         except TypeError:
                             self.client.recreate_collection(
                                 collection_name=collection_name,
-                                vector_size=1536,
+                                vector_size=self.vector_size,
                                 distance=rest.Distance.COSINE,
                             )
                     else:
-                        self.client.create_collection(collection_name=collection_name, vectors_config=rest.VectorParams(size=1536, distance=rest.Distance.COSINE))
+                            self.client.create_collection(collection_name=collection_name, vectors_config=rest.VectorParams(size=self.vector_size, distance=rest.Distance.COSINE))
                 except Exception as exc:
                     # Some client-server combinations may cause httpx/httpcore RemoteProtocolError.
                     # Fall back to a plain HTTP PUT to /collections/{name} and use a consistent loopback host.
@@ -86,7 +91,7 @@ class VectorStore:
                             port = int(os.getenv("QDRANT_PORT", 6333))
                             qdrant_url = f"http://{host}:{port}"
                         url = f"{qdrant_url.rstrip('/')}/collections/{collection_name}"
-                        payload = {"vectors": {"size": 1536, "distance": "Cosine"}}
+                        payload = {"vectors": {"size": self.vector_size, "distance": "Cosine"}}
                         r = httpx.put(url, json=payload, timeout=10.0, trust_env=False)
                         if r.status_code not in (200, 201):
                             raise RuntimeError(f"HTTP create collection failed: {r.status_code} {r.text}")
@@ -130,6 +135,31 @@ class VectorStore:
             self.client.upsert(collection_name=self.collection_name, points=points)
         except Exception as exc:
             raise RuntimeError(f"Qdrant upsert failed: {exc}") from exc
+
+    def delete_by_metadata(
+        self,
+        field: str,
+        value: str,
+        exclude_field: Optional[str] = None,
+        exclude_value: Optional[str] = None,
+    ) -> None:
+        """Delete points matching metadata, optionally excluding a current version."""
+        must = [rest.FieldCondition(key=field, match=rest.MatchValue(value=value))]
+        must_not = []
+        if exclude_field is not None and exclude_value is not None:
+            must_not.append(
+                rest.FieldCondition(
+                    key=exclude_field,
+                    match=rest.MatchValue(value=exclude_value),
+                )
+            )
+        selector = rest.FilterSelector(
+            filter=rest.Filter(must=must, must_not=must_not or None)
+        )
+        try:
+            self.client.delete(collection_name=self.collection_name, points_selector=selector)
+        except Exception as exc:
+            raise RuntimeError(f"Qdrant delete failed: {exc}") from exc
 
     def search_by_vector(self, embedding: List[float], top_k: int = 3) -> List[Dict]:
         try:

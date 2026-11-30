@@ -1,0 +1,105 @@
+import pytest
+
+import src.retriever as retriever_module
+
+
+def test_retriever_searches_configured_collections_and_keeps_page_source(monkeypatch):
+    collections = {
+        "agent_docs": [{
+            "id": "guide-1",
+            "score": 0.4,
+            "payload": {"source": "guide.md", "text": "General context"},
+        }],
+        "insurance_contracts": [{
+            "id": "policy-1",
+            "score": 0.9,
+            "payload": {
+                "source": "健康险条款.pdf",
+                "page_number": 12,
+                "text": "等待期为九十日。",
+            },
+        }],
+    }
+    created = []
+
+    class FakeVectorStore:
+        def __init__(self, collection_name, vector_size):
+            created.append((collection_name, vector_size))
+            self.collection_name = collection_name
+
+        def search_by_vector(self, _embedding, top_k):
+            return collections[self.collection_name][:top_k]
+
+    monkeypatch.setattr(retriever_module, "VectorStore", FakeVectorStore)
+    monkeypatch.setattr(retriever_module, "get_embedding", lambda _query: [0.2, 0.4])
+    monkeypatch.setenv("QDRANT_COLLECTIONS", "agent_docs,insurance_contracts")
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "2")
+
+    retriever = retriever_module.Retriever()
+    results = retriever.retrieve("健康险等待期", top_k=2)
+
+    assert created == [("agent_docs", 2), ("insurance_contracts", 2)]
+    assert results == [
+        "Source: 健康险条款.pdf, 第 12 页\n等待期为九十日。",
+        "Source: guide.md\nGeneral context",
+    ]
+
+
+def test_retriever_always_includes_dedicated_insurance_collection(monkeypatch):
+    created = []
+
+    class FakeVectorStore:
+        def __init__(self, collection_name, vector_size):
+            created.append(collection_name)
+
+    monkeypatch.setattr(retriever_module, "VectorStore", FakeVectorStore)
+    monkeypatch.setenv("QDRANT_COLLECTIONS", "agent_docs")
+    monkeypatch.setenv("INSURANCE_CONTRACTS_COLLECTION", "insurance_contracts_bge_m3")
+
+    retriever_module.Retriever()
+
+    assert created == ["agent_docs", "insurance_contracts_bge_m3"]
+
+
+def test_retriever_returns_no_fabricated_context_for_empty_collections(monkeypatch):
+    class EmptyVectorStore:
+        def __init__(self, **_kwargs):
+            pass
+
+        def search_by_vector(self, _embedding, top_k):
+            return []
+
+    monkeypatch.setattr(retriever_module, "VectorStore", EmptyVectorStore)
+    monkeypatch.setattr(retriever_module, "get_embedding", lambda _query: [0.2])
+    monkeypatch.setenv("QDRANT_COLLECTIONS", "insurance_contracts")
+
+    assert retriever_module.Retriever().retrieve("等待期") == []
+
+
+def test_retriever_surfaces_missing_embedding_configuration(monkeypatch):
+    class EmptyVectorStore:
+        def __init__(self, **_kwargs):
+            pass
+
+    def fail_embedding(_query):
+        raise RuntimeError("Set EMBEDDING_API_KEY")
+
+    monkeypatch.setattr(retriever_module, "VectorStore", EmptyVectorStore)
+    monkeypatch.setattr(retriever_module, "get_embedding", fail_embedding)
+    monkeypatch.setenv("QDRANT_COLLECTIONS", "insurance_contracts")
+
+    with pytest.raises(RuntimeError, match="EMBEDDING_API_KEY"):
+        retriever_module.Retriever().retrieve("等待期")
+
+
+def test_retriever_can_be_disabled_before_embedding_is_configured(monkeypatch):
+    def unexpected_embedding(_query):
+        raise AssertionError("Embedding must not be called when RAG is disabled")
+
+    monkeypatch.setenv("RAG_ENABLED", "false")
+    monkeypatch.setattr(retriever_module, "get_embedding", unexpected_embedding)
+
+    retriever = retriever_module.Retriever()
+
+    assert retriever.vector_stores == []
+    assert retriever.retrieve("等待期") == []

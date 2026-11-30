@@ -53,6 +53,14 @@ def initialize_store(database_path: Path) -> None:
             CREATE INDEX IF NOT EXISTS policies_company ON policies(company);
             CREATE INDEX IF NOT EXISTS policies_insured ON policies(insured);
             CREATE INDEX IF NOT EXISTS policies_start_date ON policies(start_date);
+            CREATE TABLE IF NOT EXISTS policy_document_links (
+                policy_id TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                linked_at TEXT NOT NULL,
+                PRIMARY KEY(policy_id, document_id)
+            );
+            CREATE INDEX IF NOT EXISTS policy_document_links_document
+                ON policy_document_links(document_id);
             """
         )
 
@@ -194,6 +202,9 @@ def update_policy(database_path: Path, policy_id: str, value: Any) -> dict[str, 
 def delete_policy(database_path: Path, policy_id: str) -> bool:
     initialize_store(database_path)
     with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "DELETE FROM policy_document_links WHERE policy_id = ?", (policy_id,)
+        )
         cursor = connection.execute("DELETE FROM policies WHERE id = ?", (policy_id,))
         return cursor.rowcount > 0
 
@@ -227,6 +238,7 @@ def replace_policies(database_path: Path, values: Any) -> list[dict[str, Any]]:
         raise PolicyValidationError("导入数据包含重复的保单 ID。")
     initialize_store(database_path)
     with sqlite3.connect(database_path) as connection:
+        connection.execute("DELETE FROM policy_document_links")
         connection.execute("DELETE FROM policies")
         for policy in policies:
             _write_policy(connection, policy)

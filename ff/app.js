@@ -5,34 +5,29 @@
   var PERIODS_PER_YEAR = { yearly: 1, 'half-yearly': 2, quarterly: 4, monthly: 12 };
   var FREQUENCY_LABELS = { yearly: '每年', 'half-yearly': '每半年', quarterly: '每季度', monthly: '每月' };
   var PAYOUT_FREQUENCY_LABELS = { yearly: '每年', 'half-yearly': '每半年', quarterly: '每季度', monthly: '每月', once: '一次性' };
-  var CONTRACT_FIELD_LABELS = {
-    name: ['保险产品名称', '产品名称', '险种名称', 'Product Name'],
-    company: ['承保公司', '保险公司', 'Insurance Company', 'Insurer'],
-    policyNumber: ['保险合同号码', '保险单号', '保单号码', '保单号', 'Policy Number'],
-    insured: ['被保险人姓名', '被保险人', 'Insured'],
-    startDate: ['首期保险费交纳日', '首次缴费日', '合同生效日', '保险合同生效日', '生效日期', '投保始期', '起保日期', '生效日', 'Effective Date'],
-    premium: ['年交保险费', '年缴保费', '期交保险费', '每期保险费', '保险费金额', '保险费', 'Annual Premium', 'Premium'],
-    frequency: ['交费方式', '缴费方式', '交费频率', '缴费频率', 'Payment Frequency'],
-    termYears: ['交费期间', '缴费期间', '缴费年限', '交费年限', '缴费期限', 'Premium Payment Term'],
-    beneficiary: ['身故保险金受益人', '身故受益人', '受益人姓名', '指定受益人', '受益人', 'Beneficiary'],
-    boundaries: ['投保始期', '受理时间', '申请人', '投保人', '投保人姓名', '印制日期', '打印日期', '生效日', '生效时间', '保险期间', '承保日期', '签单日期', '起保日期', '终保日期', '缴费期满日', '交费期满日', '缴费期数', '缴费期限', '受益顺位', '受益比例', '受益份额', '受益人类别', '被保险人年龄']
-  };
   var policies = readPolicies();
+  var policyDocuments = [];
   var members = [];
   var editingMemberId = null;
   var editingId = null;
   var selectedId = null;
+  var uploadPolicyId = '';
+  var linkingPolicyId = '';
   var toastTimer = null;
-  var extractedContractText = '';
   var activeSort = { key: null, direction: 1 };
+  var canManageData = false;
+  var currentUserEmail = '';
+  var currentUserMemberId = '';
 
   var rows = document.getElementById('policy-rows');
   var policyDialog = document.getElementById('policy-dialog');
   var detailDialog = document.getElementById('detail-dialog');
   var form = document.getElementById('policy-form');
   var fields = form.elements;
-  var contractPdf = document.getElementById('contract-pdf');
-  var extractPdfButton = document.getElementById('extract-pdf-button');
+  var policyDocumentFile = document.getElementById('policy-document-file');
+  var uploadPolicyDocumentButton = document.getElementById('upload-policy-document-button');
+  var policyDocumentLinkDialog = document.getElementById('policy-document-link-dialog');
+  var policyDocumentLinkOptions = document.getElementById('policy-document-link-options');
 
   function readPolicies() {
     try {
@@ -54,11 +49,99 @@
 
   function apiJson(path, options) {
     return fetch(path, options).then(function (response) {
+      if (response.status === 401) {
+        window.location.assign('/auth/login');
+        throw new Error('登录状态已失效，正在跳转登录。');
+      }
       return response.json().then(function (result) {
-        if (!response.ok) throw new Error(result.error || '服务请求失败。');
+        if (!response.ok) {
+          var error = new Error(result.error || '服务请求失败。');
+          error.document = result.document;
+          throw error;
+        }
         return result;
       });
     });
+  }
+
+  function setupAuthControls() {
+    var accountMenu = document.getElementById('account-menu');
+    var logoutButton = document.getElementById('logout-button');
+    fetch('/auth/status').then(function (response) {
+      return response.json();
+    }).then(function (status) {
+      if (!status.enabled) {
+        applyRoleToControls('admin');
+        return;
+      }
+
+      var accountName = document.getElementById('account-name');
+      var accountEmail = document.getElementById('account-email');
+      var accountMatch = document.getElementById('account-match');
+      currentUserEmail = status.email;
+      currentUserMemberId = status.familyMember ? status.familyMember.id : '';
+      applyRoleToControls(status.role);
+      accountMenu.hidden = false;
+      accountName.textContent = status.name || status.email;
+      accountEmail.textContent = status.email;
+      accountMenu.querySelector('summary').setAttribute('aria-label', accountName.textContent + '，账户菜单');
+      accountMatch.textContent = canManageData ? '管理员' : '只读';
+      if (status.familyMatch === 'matched' && status.familyMember) {
+        accountMatch.textContent += ' · 已识别家庭档案';
+      } else if (status.familyMatch === 'ambiguous') {
+        accountMatch.textContent += ' · 姓名对应多个档案';
+      }
+    }).catch(function () {});
+
+    document.addEventListener('click', function (event) {
+      if (!accountMenu.contains(event.target)) accountMenu.open = false;
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && accountMenu.open) {
+        accountMenu.open = false;
+        accountMenu.querySelector('summary').focus();
+      }
+    });
+
+    logoutButton.addEventListener('click', function () {
+      window.location.assign('/auth/logout');
+    });
+  }
+
+  function applyRoleToControls(role) {
+    canManageData = role === 'admin';
+    document.body.classList.toggle('readonly-mode', !canManageData);
+    ['import-button', 'add-button', 'empty-add-button'].forEach(function (id) {
+      document.getElementById(id).hidden = !canManageData;
+    });
+    var addMemberButton = document.getElementById('add-member-button');
+    addMemberButton.hidden = false;
+    addMemberButton.disabled = !canManageData;
+    addMemberButton.title = canManageData ? '' : '只读账号不能新增成员';
+    setMemberFormAccess(canManageData);
+    render();
+    renderMembers();
+  }
+
+  function setMemberFormAccess(canEdit) {
+    var memberForm = document.getElementById('member-form');
+    memberForm.querySelectorAll('input:not([name="isAdmin"]), select, textarea, #delete-member, button[type="submit"]').forEach(function (control) {
+      control.disabled = !canEdit;
+    });
+    memberForm.elements.isAdmin.disabled = !canEdit;
+  }
+
+  function loadMemberRole(member) {
+    var memberForm = document.getElementById('member-form');
+    var roleCheckbox = memberForm.elements.isAdmin;
+    var roleNote = document.getElementById('member-admin-note');
+    var roleField = document.getElementById('member-admin-field');
+    roleField.hidden = !canManageData;
+    roleCheckbox.checked = !!member && member.role === 'admin';
+    roleCheckbox.disabled = !canManageData;
+    roleNote.textContent = member && member.email
+      ? '登录邮箱：' + member.email + '。修改权限后保存成员档案生效。'
+      : '可选填登录邮箱；首次登录时也可按姓名唯一匹配。';
   }
 
   function persist() {
@@ -96,6 +179,175 @@
     return String(value == null ? '' : value).replace(/[&<>"']/g, function (character) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character];
     });
+  }
+
+  function safeMarkdownHref(value) {
+    var href = String(value || '').trim();
+    return /^(https?:\/\/|mailto:)/i.test(href) ? href : '';
+  }
+
+  function formatInlineMarkdown(value) {
+    var tokens = [];
+    var text = String(value == null ? '' : value);
+    function preserve(markup) {
+      var token = '\u0000' + tokens.length + '\u0000';
+      tokens.push(markup);
+      return token;
+    }
+
+    text = text.replace(/`([^`\n]+)`/g, function (_match, code) {
+      return preserve('<code>' + escapeHtml(code) + '</code>');
+    });
+    text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g, function (_match, label, url) {
+      var href = safeMarkdownHref(url);
+      if (!href) return label;
+      return preserve(
+        '<a href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">' +
+        formatInlineMarkdown(label) + '</a>'
+      );
+    });
+
+    var formatted = escapeHtml(text)
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/__(.+?)__/g, '<strong>$1</strong>')
+      .replace(/~~(.+?)~~/g, '<del>$1</del>')
+      .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
+      .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
+    tokens.forEach(function (markup, index) {
+      formatted = formatted.split('\u0000' + index + '\u0000').join(markup);
+    });
+    return formatted;
+  }
+
+  function markdownTableCells(line) {
+    return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|')
+      .map(function (cell) { return cell.trim(); });
+  }
+
+  function isMarkdownTable(lines, index) {
+    if (index + 1 >= lines.length || lines[index].indexOf('|') < 0) return false;
+    var cells = markdownTableCells(lines[index + 1]);
+    return cells.length > 0 && cells.every(function (cell) {
+      return /^:?-{3,}:?$/.test(cell);
+    });
+  }
+
+  function isMarkdownBlockStart(lines, index) {
+    var line = lines[index];
+    return /^\s{0,3}(?:#{1,6}\s+|```|~~~|>)/.test(line) ||
+      /^\s{0,3}(?:[-*_]\s*){3,}$/.test(line) ||
+      /^\s{0,3}(?:[-+*]|\d+[.)])\s+/.test(line) ||
+      isMarkdownTable(lines, index);
+  }
+
+  function formatAssistantMessage(content) {
+    var lines = String(content == null ? '' : content).replace(/\r\n?/g, '\n').split('\n');
+    var blocks = [];
+    var index = 0;
+
+    while (index < lines.length) {
+      var line = lines[index];
+      if (!line.trim()) {
+        index += 1;
+        continue;
+      }
+
+      var fence = line.match(/^\s{0,3}(```+|~~~+)\s*([A-Za-z0-9_+-]*)\s*$/);
+      if (fence) {
+        var closeFence = new RegExp(
+          '^\\s{0,3}' + fence[1][0] + '{' + fence[1].length + ',}\\s*$'
+        );
+        var codeLines = [];
+        index += 1;
+        while (index < lines.length && !closeFence.test(lines[index])) {
+          codeLines.push(lines[index]);
+          index += 1;
+        }
+        if (index < lines.length) index += 1;
+        var languageClass = fence[2] ? ' class="language-' + fence[2] + '"' : '';
+        blocks.push('<pre><code' + languageClass + '>' + escapeHtml(codeLines.join('\n')) + '</code></pre>');
+        continue;
+      }
+
+      var heading = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+      if (heading) {
+        var level = heading[1].length;
+        blocks.push('<h' + level + '>' + formatInlineMarkdown(heading[2]) + '</h' + level + '>');
+        index += 1;
+        continue;
+      }
+
+      if (/^\s{0,3}(?:-{3,}|_{3,}|\*{3,})\s*$/.test(line)) {
+        blocks.push('<hr>');
+        index += 1;
+        continue;
+      }
+
+      if (/^\s{0,3}>/.test(line)) {
+        var quoteLines = [];
+        while (index < lines.length && /^\s{0,3}>/.test(lines[index])) {
+          quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ''));
+          index += 1;
+        }
+        blocks.push('<blockquote>' + formatAssistantMessage(quoteLines.join('\n')) + '</blockquote>');
+        continue;
+      }
+
+      if (isMarkdownTable(lines, index)) {
+        var headerCells = markdownTableCells(lines[index]);
+        var separatorCells = markdownTableCells(lines[index + 1]);
+        var alignments = separatorCells.map(function (cell) {
+          return cell.charAt(0) === ':' && cell.charAt(cell.length - 1) === ':'
+            ? 'center'
+            : cell.charAt(cell.length - 1) === ':' ? 'right' : 'left';
+        });
+        var table = ['<table><thead><tr>'];
+        headerCells.forEach(function (cell, cellIndex) {
+          table.push('<th style="text-align:' + (alignments[cellIndex] || 'left') + '">' +
+            formatInlineMarkdown(cell) + '</th>');
+        });
+        table.push('</tr></thead><tbody>');
+        index += 2;
+        while (index < lines.length && lines[index].trim() && lines[index].indexOf('|') >= 0) {
+          var rowCells = markdownTableCells(lines[index]);
+          table.push('<tr>');
+          headerCells.forEach(function (_header, cellIndex) {
+            table.push('<td style="text-align:' + (alignments[cellIndex] || 'left') + '">' +
+              formatInlineMarkdown(rowCells[cellIndex] || '') + '</td>');
+          });
+          table.push('</tr>');
+          index += 1;
+        }
+        table.push('</tbody></table>');
+        blocks.push(table.join(''));
+        continue;
+      }
+
+      var listMatch = line.match(/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/);
+      if (listMatch) {
+        var ordered = /^\d/.test(listMatch[1]);
+        var listTag = ordered ? 'ol' : 'ul';
+        var items = [];
+        while (index < lines.length) {
+          var item = lines[index].match(/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/);
+          if (!item || /^\d/.test(item[1]) !== ordered) break;
+          items.push('<li>' + formatInlineMarkdown(item[2]) + '</li>');
+          index += 1;
+        }
+        blocks.push('<' + listTag + '>' + items.join('') + '</' + listTag + '>');
+        continue;
+      }
+
+      var paragraphLines = [line.trim()];
+      index += 1;
+      while (index < lines.length && lines[index].trim() && !isMarkdownBlockStart(lines, index)) {
+        paragraphLines.push(lines[index].trim());
+        index += 1;
+      }
+      blocks.push('<p>' + paragraphLines.map(formatInlineMarkdown).join('<br>') + '</p>');
+    }
+
+    return blocks.join('');
   }
 
   function parseDate(value) {
@@ -321,7 +573,7 @@
     emptyDescription.textContent = noPolicies
       ? '先录入一份保单，集中查看保障内容与缴费安排。'
       : (status === 'due30' ? '当前没有需要在未来 30 天缴费的保单。' : '试试调整搜索内容、成员、险种或缴费状态筛选。');
-    document.getElementById('empty-add-button').hidden = !noPolicies;
+    document.getElementById('empty-add-button').hidden = !noPolicies || !canManageData;
     document.querySelector('table').style.display = filtered.length ? 'table' : 'none';
     rows.innerHTML = filtered.map(function (policy) {
       var state = paymentState(policy);
@@ -351,14 +603,6 @@
   function openForm(policy) {
     editingId = policy ? policy.id : null;
     form.reset();
-    extractedContractText = '';
-    contractPdf.value = '';
-    extractPdfButton.disabled = true;
-    document.getElementById('pdf-file-name').textContent = '尚未选择文件';
-    document.getElementById('pdf-import-status').className = 'pdf-import-status';
-    document.getElementById('pdf-import-status').textContent = 'PDF 会发送到本机的保无忧服务解析，不会上传到云端。';
-    document.getElementById('pdf-text-details').hidden = true;
-    document.getElementById('pdf-text-preview').textContent = '';
     document.getElementById('dialog-title').textContent = policy ? '编辑保单' : '新增保单';
     fields.startDate.value = policy ? policy.startDate || '' : new Date().toISOString().slice(0, 10);
     fields.paidInstallments.value = policy ? policy.paidInstallments : 0;
@@ -422,8 +666,41 @@
       detailRow('受益人', policy.beneficiary) + detailRow('分红 / 回馈开始日', formatDate(parseDate(policy.bonusStart))) +
       (policy.type === '年金险' ? detailRow('领取频次', PAYOUT_FREQUENCY_LABELS[policy.payoutFrequency] || '未填写') + detailRow('每次领取额度', policy.payoutAmount !== '' && policy.payoutAmount != null ? money(policy.payoutAmount) : '未填写') : '') +
       detailRow('记录的预期收益率', policy.returnRate !== '' && policy.returnRate != null ? policy.returnRate + '%（仅供记录，非收益承诺）' : '未填写') +
-      detailRow('给家人的备注', policy.notes, true) + '</div></section>';
+      detailRow('给家人的备注', policy.notes, true) + '</div></section>' +
+      '<section class="detail-group"><h3>关联条款</h3>' +
+      '<div id="policy-detail-documents" class="policy-detail-documents"></div>' +
+      (canManageData
+        ? '<div class="policy-document-actions"><button type="button" class="button button-outline" data-manage-policy-documents="' + escapeHtml(policy.id) + '">关联已有条款</button><button type="button" class="button button-primary" data-upload-policy-document="' + escapeHtml(policy.id) + '">上传条款 PDF</button></div>'
+        : '') +
+      '</section>';
+    renderPolicyDocumentsForPolicy(policy.id);
     detailDialog.showModal();
+  }
+
+  function renderPolicyDocumentsForPolicy(policyId) {
+    var container = document.getElementById('policy-detail-documents');
+    if (!container) return;
+    var linked = policyDocuments.filter(function (item) {
+      return (item.policyIds || []).indexOf(policyId) >= 0;
+    });
+    if (!linked.length) {
+      container.innerHTML = '<div class="detail-field"><div class="detail-value subtle">尚未关联产品条款。</div></div>';
+      return;
+    }
+    container.innerHTML = linked.map(function (item) {
+      var indexStatus = item.indexStatus === 'indexed'
+        ? 'Agent 已索引：' + (item.indexCollection || '知识库')
+        : item.indexStatus === 'pending'
+          ? '等待 Agent 索引'
+          : '索引失败：' + (item.indexError || '未索引');
+      return '<div class="policy-detail-document"><a href="/api/policy-documents/' + encodeURIComponent(item.id) + '/file">' +
+        escapeHtml(item.filename) + '</a><small>' + escapeHtml(item.pageCount) + ' 页 · ' +
+        escapeHtml(indexStatus) + '</small></div>';
+    }).join('');
+  }
+
+  function renderSelectedPolicyDocuments() {
+    if (selectedId) renderPolicyDocumentsForPolicy(selectedId);
   }
 
   function saveForm(event) {
@@ -460,119 +737,180 @@
     });
   }
 
-  function labeledValue(text, labels) {
-    var allLabels = Object.keys(CONTRACT_FIELD_LABELS).reduce(function (result, key) {
-      return result.concat(CONTRACT_FIELD_LABELS[key]);
-    }, []).sort(function (left, right) { return right.length - left.length; });
-    function escapePattern(value) { return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-    var alternatives = labels.map(escapePattern).join('|');
-    var nextLabel = allLabels.map(escapePattern).join('|');
-    var pattern = new RegExp('(?:^|[\\r\\n]|\\s)(?:' + alternatives + ')\\s*[：:]\\s*(.+?)(?=\\s+(?:' + nextLabel + ')\\s*[：:]|\\r?\\n|$)', 'i');
-    var match = pattern.exec(text);
-    return match && match[1] && match[1].length <= 160 ? match[1].replace(/[；;，,。]+$/, '').trim() : '';
+  function renderPolicyDocuments() {
+    var rows = document.getElementById('policy-document-rows');
+    var empty = document.getElementById('policy-document-empty');
+    document.getElementById('policy-document-count').textContent = policyDocuments.length;
+    rows.innerHTML = policyDocuments.map(function (item) {
+      var metadata = item.metadata || {};
+      var extraction = item.extractionStatus === 'complete'
+        ? '已提取'
+        : '失败：' + (item.extractionError || '未提取');
+      var indexStatus = item.indexStatus === 'indexed'
+        ? (item.indexCollection || 'Agent 知识库')
+        : item.indexStatus === 'pending'
+          ? '等待索引'
+          : '失败：' + (item.indexError || '未索引');
+      var retry = item.extractionStatus === 'complete' && item.indexStatus !== 'indexed'
+        ? '<button type="button" class="text-button" data-index-document="' + escapeHtml(item.id) + '">重试索引</button>'
+        : item.extractionStatus !== 'complete'
+          ? '<button type="button" class="text-button" data-extract-document="' + escapeHtml(item.id) + '">重试提取</button>'
+          : '';
+      var linkedPolicyNames = (item.policyIds || []).map(function (policyId) {
+        var policy = policies.find(function (entry) { return entry.id === policyId; });
+        return policy ? policy.name : '';
+      }).filter(Boolean);
+      return '<tr>' +
+        '<td><strong>' + escapeHtml(item.filename) + '</strong></td>' +
+        '<td>' + escapeHtml(metadata.productName || '未识别产品名称') +
+          '<small>' + escapeHtml(metadata.company || '未识别保险公司') + '</small></td>' +
+        '<td>' + escapeHtml(linkedPolicyNames.length ? linkedPolicyNames.join('、') : '未关联') + '</td>' +
+        '<td>' + escapeHtml(item.pageCount) + '</td>' +
+        '<td>' + escapeHtml(extraction) + '</td>' +
+        '<td>' + escapeHtml(indexStatus) + '</td>' +
+        '<td><a href="/api/policy-documents/' + encodeURIComponent(item.id) + '/file">下载</a></td>' +
+        '<td>' + retry + '</td>' +
+        '</tr>';
+    }).join('');
+    empty.classList.toggle('visible', policyDocuments.length === 0);
+    rows.closest('table').style.display = policyDocuments.length ? 'table' : 'none';
   }
 
-  function normalizeContractDate(value) {
-    var match = /(20\d{2})\s*(?:年|[-/.])\s*(\d{1,2})\s*(?:月|[-/.])\s*(\d{1,2})\s*日?/.exec(value);
-    if (!match) return '';
-    return match[1] + '-' + String(match[2]).padStart(2, '0') + '-' + String(match[3]).padStart(2, '0');
+  function openPolicyDocumentLinkDialog(policyId) {
+    var policy = policies.find(function (item) { return item.id === policyId; });
+    if (!policy) return;
+    linkingPolicyId = policyId;
+    document.getElementById('policy-document-link-title').textContent = '关联条款 · ' + policy.name;
+    policyDocumentLinkOptions.innerHTML = policyDocuments.length
+      ? policyDocuments.map(function (item) {
+        var checked = (item.policyIds || []).indexOf(policyId) >= 0 ? ' checked' : '';
+        var metadata = item.metadata || {};
+        var product = metadata.productName || '未识别产品名称';
+        var company = metadata.company || '未识别保险公司';
+        return '<label class="policy-document-choice"><input type="checkbox" name="policy-document-link" value="' +
+          escapeHtml(item.id) + '"' + checked + '><span><strong>' + escapeHtml(item.filename) +
+          '</strong><small>' + escapeHtml(product) + ' · ' + escapeHtml(company) + ' · ' +
+          escapeHtml(item.pageCount) + ' 页</small></span></label>';
+      }).join('')
+      : '<div class="detail-field"><div class="detail-value subtle">条款库中还没有 PDF。可以先关闭此窗口，再从保单详情上传条款。</div></div>';
+    policyDocumentLinkDialog.showModal();
   }
 
-  function applyContractFields(text) {
-    var candidates = {
-      name: labeledValue(text, CONTRACT_FIELD_LABELS.name),
-      company: labeledValue(text, CONTRACT_FIELD_LABELS.company),
-      policyNumber: labeledValue(text, CONTRACT_FIELD_LABELS.policyNumber),
-      insured: labeledValue(text, CONTRACT_FIELD_LABELS.insured),
-      startDate: labeledValue(text, CONTRACT_FIELD_LABELS.startDate),
-      premium: labeledValue(text, CONTRACT_FIELD_LABELS.premium),
-      frequency: labeledValue(text, CONTRACT_FIELD_LABELS.frequency),
-      termYears: labeledValue(text, CONTRACT_FIELD_LABELS.termYears),
-      beneficiary: labeledValue(text, CONTRACT_FIELD_LABELS.beneficiary)
-    };
-    var filled = [];
-    Object.keys(candidates).forEach(function (name) {
-      var value = candidates[name];
-      if (!value) return;
-      if (name === 'startDate') value = normalizeContractDate(value);
-      if (name === 'premium') {
-        var amount = /(?:人民币\s*)?([\d,]+(?:\.\d{1,2})?)\s*(?:元|人民币)?/.exec(value);
-        value = amount ? amount[1].replace(/,/g, '') : '';
-      }
-      if (name === 'termYears') {
-        var years = /(\d{1,2})\s*(?:年|years?)/i.exec(value);
-        value = years ? years[1] : '';
-      }
-      if (name === 'frequency') {
-        if (/月|month/i.test(value)) value = 'monthly';
-        else if (/季|quarter/i.test(value)) value = 'quarterly';
-        else if (/半年|half.year/i.test(value)) value = 'half-yearly';
-        else if (/年|annual|year/i.test(value)) value = 'yearly';
-        else value = '';
-      }
-      if (name === 'beneficiary' && /法定/.test(value)) value = '';
-      if (name === 'beneficiary' && /顺位|比例|类别|份额/.test(value) && !/法定继承人|法定受益人/.test(value)) value = '';
-      if (!value || !fields[name]) return;
-      fields[name].value = value;
-      filled.push(name);
-    });
-    if (candidates.name && !fields.name.value) {
-      fields.name.value = candidates.name;
-      filled.push('name');
-    }
-    if (candidates.insured && !fields.insured.value) {
-      fields.insured.value = candidates.insured;
-      filled.push('insured');
-    }
-    updatePaidInstallmentEstimate();
-    return Array.from(new Set(filled));
-  }
-
-  function setPdfStatus(message, kind) {
-    var status = document.getElementById('pdf-import-status');
-    status.className = 'pdf-import-status' + (kind ? ' ' + kind : '');
-    status.textContent = message;
-  }
-
-  function extractContractPdf() {
-    var file = contractPdf.files && contractPdf.files[0];
-    if (!file) return;
-    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) {
-      setPdfStatus('请选择 PDF 格式的保险合同。', 'error');
-      return;
-    }
-    if (file.size > 20 * 1024 * 1024) {
-      setPdfStatus('文件超过 20 MB，请压缩后再导入。', 'error');
-      return;
-    }
-    extractPdfButton.disabled = true;
-    extractPdfButton.textContent = '正在读取…';
-    setPdfStatus('正在由本机 PDFKit 提取文字，请稍候…');
-    fetch('/extract-pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/pdf' },
-        body: file
-      }).then(function (response) {
-        return response.json().then(function (result) {
-          if (!response.ok) throw new Error(result.error || '本机解析服务返回错误。');
-          return result;
-        });
-      }).then(function (result) {
-      extractedContractText = result.text || '';
-      if (!extractedContractText.trim()) {
-        setPdfStatus('这个 PDF 没有可提取的文字，可能是扫描图片版。本版暂不含 OCR；请手动填写或先对文件做 OCR。', 'error');
-        return;
-      }
-      document.getElementById('pdf-text-preview').textContent = extractedContractText;
-      document.getElementById('pdf-text-details').hidden = false;
-      var filled = applyContractFields(extractedContractText);
-      var count = filled.length;
-      setPdfStatus('已从 ' + result.pageCount + ' 页中提取文字并填入 ' + count + ' 个字段。请核对每项合同原文，受益人、日期和金额尤其要确认。', 'success');
-    }).catch(function (error) {
-      setPdfStatus(error.message || '无法连接本机解析服务。请确认已按 README 启动保无忧服务后刷新页面。', 'error');
+  function savePolicyDocumentLinks() {
+    if (!linkingPolicyId) return;
+    var documentIds = Array.prototype.map.call(
+      policyDocumentLinkOptions.querySelectorAll('input[name="policy-document-link"]:checked'),
+      function (input) { return input.value; }
+    );
+    apiJson('/api/policies/' + encodeURIComponent(linkingPolicyId) + '/documents', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ documentIds: documentIds })
     }).then(function () {
-      extractPdfButton.disabled = false;
-      extractPdfButton.textContent = '重新识别';
+      return apiJson('/api/policy-documents');
+    }).then(function (result) {
+      policyDocuments = result.documents || [];
+      renderPolicyDocuments();
+      renderSelectedPolicyDocuments();
+      policyDocumentLinkDialog.close();
+      showToast('保单条款关联已保存。');
+    }).catch(function (error) {
+      showToast(error.message || '保存条款关联失败。');
+    });
+  }
+
+  function loadPolicyDocuments() {
+    return apiJson('/api/policy-documents').then(function (result) {
+      policyDocuments = result.documents || [];
+      renderPolicyDocuments();
+      renderSelectedPolicyDocuments();
+    }).catch(function (error) {
+      document.getElementById('policy-document-status').textContent =
+        error.message || '无法读取条款文档库。';
+    });
+  }
+
+  function uploadPolicyDocument(file, policyId) {
+    if (!file) return;
+    var status = document.getElementById('policy-document-status');
+    uploadPolicyDocumentButton.disabled = true;
+    uploadPolicyDocumentButton.textContent = '正在归档与索引…';
+    status.className = 'document-status';
+    status.textContent = '正在将 PDF 上传到 baoview；提取后保存到 NAS，并把分页文本提交给 Agent 建立向量索引。';
+    var uploadUrl = '/api/policy-documents';
+    if (policyId) uploadUrl += '?policyId=' + encodeURIComponent(policyId);
+    apiJson(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-Contract-Filename': encodeURIComponent(file.name)
+      },
+      body: file
+    }).then(function (result) {
+      var index = policyDocuments.findIndex(function (item) { return item.id === result.document.id; });
+      if (index >= 0) policyDocuments[index] = result.document;
+      else policyDocuments.unshift(result.document);
+      renderPolicyDocuments();
+      renderSelectedPolicyDocuments();
+      status.textContent = result.message || '条款文档处理完成。';
+      status.className = 'document-status' +
+        (result.document.extractionStatus !== 'complete' || result.document.indexStatus === 'failed' ? ' error' : ' success');
+    }).catch(function (error) {
+      status.textContent = error.message || '条款 PDF 上传失败。';
+      status.className = 'document-status error';
+    }).then(function () {
+      uploadPolicyDocumentButton.disabled = false;
+      uploadPolicyDocumentButton.textContent = '上传条款 PDF';
+      policyDocumentFile.value = '';
+    });
+  }
+
+  function reindexPolicyDocument(documentId) {
+    var status = document.getElementById('policy-document-status');
+    status.className = 'document-status';
+    status.textContent = '正在重新提交已保存的分页文本给 Agent 建立向量索引…';
+    apiJson('/api/policy-documents/' + encodeURIComponent(documentId) + '/index', {
+      method: 'POST'
+    }).then(function (result) {
+      var index = policyDocuments.findIndex(function (item) { return item.id === result.document.id; });
+      if (index >= 0) policyDocuments[index] = result.document;
+      renderPolicyDocuments();
+      status.textContent = 'Agent 向量索引已完成。';
+      status.className = 'document-status success';
+    }).catch(function (error) {
+      if (error.document) {
+        var index = policyDocuments.findIndex(function (item) { return item.id === error.document.id; });
+        if (index >= 0) policyDocuments[index] = error.document;
+        renderPolicyDocuments();
+      }
+      status.textContent = error.message || 'Agent 索引失败。';
+      status.className = 'document-status error';
+    });
+  }
+
+  function reextractPolicyDocument(documentId) {
+    var status = document.getElementById('policy-document-status');
+    status.className = 'document-status';
+    status.textContent = '正在读取 NAS 上已归档的 PDF 并重新提取…';
+    apiJson('/api/policy-documents/' + encodeURIComponent(documentId) + '/extract', {
+      method: 'POST'
+    }).then(function (result) {
+      var index = policyDocuments.findIndex(function (item) { return item.id === result.document.id; });
+      if (index >= 0) policyDocuments[index] = result.document;
+      renderPolicyDocuments();
+      renderSelectedPolicyDocuments();
+      status.textContent = result.message || 'PDF 已重新提取。';
+      status.className = 'document-status' +
+        (result.document.extractionStatus !== 'complete' || result.document.indexStatus === 'failed' ? ' error' : ' success');
+    }).catch(function (error) {
+      if (error.document) {
+        var index = policyDocuments.findIndex(function (item) { return item.id === error.document.id; });
+        if (index >= 0) policyDocuments[index] = error.document;
+        renderPolicyDocuments();
+        renderSelectedPolicyDocuments();
+      }
+      status.textContent = error.message || '重新提取 PDF 失败。';
+      status.className = 'document-status error';
     });
   }
 
@@ -585,7 +923,8 @@
     avatar.textContent = role === 'user' ? '我' : '家';
     var bubble = document.createElement('div');
     bubble.className = 'chat-bubble';
-    bubble.textContent = content;
+    if (role === 'assistant') bubble.innerHTML = formatAssistantMessage(content);
+    else bubble.textContent = content;
     article.appendChild(avatar);
     article.appendChild(bubble);
     messages.appendChild(article);
@@ -604,7 +943,7 @@
     input.value = '';
     button.disabled = true;
     button.textContent = '思考中…';
-    document.getElementById('chat-status').textContent = '正在查询保单结构化数据并生成回答…';
+    document.getElementById('chat-status').textContent = '正在调用 Agent 检索知识库并查询相关保单数据…';
     apiJson('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -625,7 +964,7 @@
   function clearChat() {
     var messages = document.getElementById('chat-messages');
     messages.innerHTML = '';
-    appendChatMessage('assistant', '已开始新对话。可以询问保费缴费安排或家庭保单概览。');
+    appendChatMessage('assistant', '已开始新对话。可以询问家庭保障概览、缴费安排或保险合同条款。');
     chatSessionId = 'ff-' + Date.now().toString(36);
     document.getElementById('chat-status').textContent = '已清空当前对话';
   }
@@ -653,7 +992,7 @@
         return '<span class="member-category"><span>' + escapeHtml(type) + '</span><strong>' + typeCounts[type] + '</strong></span>';
       }).join('') || '<span class="member-category-empty">暂无关联保单</span>';
       return '<article class="member-card" data-member-card="' + escapeHtml(member.id) + '">' +
-        '<button type="button" class="member-edit-button" data-member-id="' + escapeHtml(member.id) + '" aria-label="编辑' + escapeHtml(member.name) + '家庭档案"><span><span class="member-name">' + escapeHtml(member.name) + '</span><span class="member-relation">' + escapeHtml(member.relationship) + (member.isPrimary ? ' · 核心成员' : '') + '</span></span><span class="member-age">' + calculateMemberAge(member.birthDate) + '<span>岁</span></span></button>' +
+        '<button type="button" class="member-edit-button" data-member-id="' + escapeHtml(member.id) + '" aria-label="查看' + escapeHtml(member.name) + '家庭档案"><span class="member-name">' + escapeHtml(member.name) + '</span><span class="member-age">' + calculateMemberAge(member.birthDate) + '<span>岁</span></span></button>' +
         '<div class="member-meta"><span class="member-meta-label">关联保单</span><button type="button" class="member-policy-count" data-member-policy-filter="' + escapeHtml(member.name) + '" aria-label="查看' + escapeHtml(member.name) + '的' + linked.length + '份保单">' + linked.length + '<span>份</span></button></div>' +
         '<div class="member-category-popover" aria-label="' + escapeHtml(member.name) + '的保单分类统计"><strong>保单分类</strong>' + categorySummary + '</div>' +
         '</article>';
@@ -676,9 +1015,11 @@
     document.getElementById('member-dialog-title').textContent = member ? '编辑家庭成员' : '新增家庭成员';
     document.getElementById('delete-member').hidden = !member;
     if (member) {
-      ['name', 'relationship', 'birthDate', 'gender', 'notes'].forEach(function (name) { memberForm.elements[name].value = member[name] || ''; });
+      ['name', 'email', 'birthDate', 'gender', 'notes'].forEach(function (name) { memberForm.elements[name].value = member[name] || ''; });
       memberForm.elements.isPrimary.checked = !!member.isPrimary;
     }
+    setMemberFormAccess(canManageData);
+    loadMemberRole(member);
     dialog.showModal();
   }
 
@@ -687,7 +1028,9 @@
     var memberForm = event.currentTarget;
     if (!memberForm.reportValidity()) return;
     var member = {
-      name: memberForm.elements.name.value.trim(), relationship: memberForm.elements.relationship.value,
+      name: memberForm.elements.name.value.trim(),
+      email: memberForm.elements.email.value.trim(),
+      role: memberForm.elements.isAdmin.checked ? 'admin' : 'readonly',
       birthDate: memberForm.elements.birthDate.value, gender: memberForm.elements.gender.value,
       isPrimary: memberForm.elements.isPrimary.checked, notes: memberForm.elements.notes.value.trim()
     };
@@ -696,6 +1039,10 @@
     }).then(function (result) {
       var index = members.findIndex(function (item) { return item.id === result.member.id; });
       if (index >= 0) members[index] = result.member; else members.push(result.member);
+      if (result.member.id === currentUserMemberId || result.member.email === currentUserEmail) {
+        currentUserMemberId = result.member.id;
+        applyRoleToControls(result.member.role);
+      }
       renderMembers();
       document.getElementById('member-dialog').close();
       showToast(index >= 0 ? '家庭成员已更新。' : '家庭成员已添加。');
@@ -783,13 +1130,41 @@
 
   document.getElementById('close-dialog').addEventListener('click', function () { policyDialog.close(); });
   document.getElementById('cancel-dialog').addEventListener('click', function () { policyDialog.close(); });
-  contractPdf.addEventListener('change', function () {
-    var file = contractPdf.files && contractPdf.files[0];
-    document.getElementById('pdf-file-name').textContent = file ? file.name : '尚未选择文件';
-    extractPdfButton.disabled = !file;
-    extractPdfButton.textContent = '识别并填入';
+  uploadPolicyDocumentButton.addEventListener('click', function () {
+    uploadPolicyId = '';
+    policyDocumentFile.click();
   });
-  extractPdfButton.addEventListener('click', extractContractPdf);
+  policyDocumentFile.addEventListener('change', function () {
+    var file = policyDocumentFile.files && policyDocumentFile.files[0];
+    var policyId = uploadPolicyId;
+    uploadPolicyId = '';
+    uploadPolicyDocument(file, policyId);
+  });
+  document.getElementById('detail-content').addEventListener('click', function (event) {
+    var manage = event.target.closest('[data-manage-policy-documents]');
+    if (manage) {
+      openPolicyDocumentLinkDialog(manage.dataset.managePolicyDocuments);
+      return;
+    }
+    var upload = event.target.closest('[data-upload-policy-document]');
+    if (upload) {
+      uploadPolicyId = upload.dataset.uploadPolicyDocument;
+      policyDocumentFile.click();
+    }
+  });
+  document.getElementById('close-policy-document-link-dialog').addEventListener('click', function () {
+    policyDocumentLinkDialog.close();
+  });
+  document.getElementById('cancel-policy-document-links').addEventListener('click', function () {
+    policyDocumentLinkDialog.close();
+  });
+  document.getElementById('save-policy-document-links').addEventListener('click', savePolicyDocumentLinks);
+  document.getElementById('policy-document-rows').addEventListener('click', function (event) {
+    var button = event.target.closest('[data-index-document]');
+    if (button) reindexPolicyDocument(button.dataset.indexDocument);
+    var extractionButton = event.target.closest('[data-extract-document]');
+    if (extractionButton) reextractPolicyDocument(extractionButton.dataset.extractDocument);
+  });
   document.getElementById('close-detail').addEventListener('click', function () { detailDialog.close(); });
   form.addEventListener('submit', saveForm);
   fields.type.addEventListener('change', updateAnnuityFields);
@@ -851,6 +1226,8 @@
 
   document.getElementById('last-updated').textContent = '正在连接本机数据库…';
   render();
+  setupAuthControls();
   loadPolicies();
+  loadPolicyDocuments();
   loadMembers();
 })();

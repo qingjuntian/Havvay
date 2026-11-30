@@ -1,192 +1,171 @@
-# FF Agent 架构改造设计
+# FF 系统架构与设计
 
-## 目标
+本文描述 FF 当前实现的系统边界、OIDC 登录流程、FF 与 Agent 的 HTTP 契约及 SQLite 数据结构，并区分已实现能力与后续建议。部署参数和 Authentik 配置步骤见 [README.md](README.md#群晖远程访问与-authentik-passkey)。
 
-将 FF 从“本地表单 + 本地合同 RAG”调整为以下架构：
+## 1. 系统架构
 
-```text
-浏览器 Chat View / 保单管理 UX
-              ↓
-          FF 后端
-       ┌──────┴──────┐
-       ↓             ↓
-结构化保单 SQLite   Agent HTTP API
-       ↑             ↓
-       └─── FF 查询工具 ─ 条款知识库 + LLM
+FF 是本地优先的家庭保险档案应用。FF 是保单和家庭成员结构化数据的唯一权威来源；Agent 负责自然语言编排、合同知识检索和回答生成，不直接读取 FF 数据库。
+
+```mermaid
+flowchart LR
+    browser["iPhone Safari / 浏览器"] -->|HTTPS| proxy["Synology 反向代理"]
+    proxy --> ff["FF 容器\nPython HTTP 服务 + 静态前端"]
+    browser <-->|OIDC 浏览器跳转| auth["Authentik\nPasskey / WebAuthn"]
+    ff <-->|Discovery、Token、UserInfo| auth
+    ff -->|读写| db["data/.ff-policies.sqlite3\n保单 + 家庭成员"]
+    ff -->|原始 PDF| documents["data/policy-documents\nNAS 持久卷"]
+    ff -->|当前聊天 POST /query| agent["agent-starter\nPlanner / Executor / Retriever"]
+    ff -->|服务令牌 + 原始 PDF| agent
+    agent -->|服务令牌调用提取接口| ff
+    agent -->|查询工具 Bearer token| ff
+    agent --> kb["Agent 知识库 / 向量存储"]
+    agent --> llm["配置的模型服务"]
+    ff -. "旧版本机合同索引，不参与当前聊天" .-> oldrag["data/.ff-rag-index.sqlite3"]
 ```
 
-- 条款知识库与 LLM 归 `agent-starter` 所有。
-- FF 保存并查询结构化保单数据。
-- 浏览器只访问 FF，不直连 Agent。
-- Agent 服务端通过内部 HTTP API 调用 FF 数据工具。
-- 不把完整保单列表作为 prompt 发送给模型。
-- 首版保留 PDF 字段辅助录入；逐步下线 FF 的合同 RAG。
+| 组件 | 职责 | 边界 |
+| --- | --- | --- |
+| 浏览器 | 保单和家庭成员界面、聊天面板、发起认证 | 只请求 FF，不直接访问 Agent 或数据库 |
+| Synology 反向代理 | 提供公网 HTTPS 并转发到 FF 容器端口 `8765` | FF 容器端口不应绕过代理直接暴露公网 |
+| FF | 静态资源、会话验证、业务 API、条款 PDF 归档/文字提取、Chat BFF | 保单、家庭成员和条款元数据/提取文本的权威所有者 |
+| Authentik | OIDC 身份认证、Passkey/WebAuthn、SSO 会话 | FF 不接触或验证 Face ID、生物特征或 Passkey 私钥 |
+| agent-starter | Planner/Executor、合同检索、模型调用及回答 | 通过 FF 内部工具 API 查询结构化数据，不连 FF SQLite |
+| SQLite | 保存 FF 业务数据、条款元数据/提取文本和旧本机合同索引 | 数据库及 `data/policy-documents/` 原件目录应放在群晖持久化存储中并纳入备份 |
 
-## 当前约束
+FF 当前是单进程 Python `ThreadingHTTPServer` 服务，业务模块包括 `policy_store.py`、`member_store.py`、`document_store.py` 和旧版 `rag_index.py`。条款 PDF 由 FF 提取一次并归档，随后按页文本和元数据经服务令牌保护的标准入库接口发送给 Agent；Agent 使用共享 embedding 配置，将脱敏后的文本块写入配置的保险条款 collection。保单与条款文档通过多对多关联表连接；保单详情支持上传新条款或关联条款库中的已有文档，解除关联不会删除原件。
 
-`agent-starter` 提供自定义 FastAPI HTTP API，支持 `/query`、`/query/stream` 和 workflow 接口。它当前没有 OpenAI-compatible tool-call 回调协议。已有工具由服务端 `Planner` 选择、`Executor` 执行。因此保单工具应实现并注册在 Agent 服务端，由工具通过 HTTP 查询 FF。
+## 2. 登录与退出流程
 
-FF 现有保单位于浏览器 `localStorage`，Agent 后端无法直接读取。必须先将权威数据迁移到 FF 服务端 SQLite。
+### 登录
 
-## 实施阶段
+1. 浏览器访问受保护页面或 API。FF 检查 `ff_session`；没有有效会话时，页面请求跳转到 `/auth/login`，API 请求返回 `401`。
+2. FF 读取 OIDC Discovery，生成 `state`、`nonce` 和 PKCE `verifier`，将验证值放入短时 `HttpOnly; Secure; SameSite=Lax` Cookie。浏览器被重定向到 Authentik 公网授权端点，使用 `openid email profile` 和 `S256` PKCE。
+3. Authentik 按配置的认证流程验证用户。使用 Passkey 时，WebAuthn 与 iPhone Face ID 由 Authentik 和浏览器完成。认证成功后，Authentik 将浏览器带回 `/auth/callback`。
+4. FF 校验 `state`，以授权码、PKCE verifier 和 `client_secret_basic` 在服务端交换 Token。OIDC 服务端请求可按配置走内部 Authentik 地址；浏览器授权与回调仍使用公网 HTTPS 地址。
+5. FF 使用 Discovery/JWKS 验证 ID Token 签名、issuer、audience、nonce、`email_verified=true`，并检查邮箱是否在 `FF_OIDC_ALLOWED_USERS`。若有 UserInfo，FF 还校验其 `sub` 与 ID Token 一致。
+6. FF 创建有效期 12 小时的 HMAC 签名会话 Cookie。Cookie 含 `sub`、邮箱、显示名和到期时间；不保存 access token、refresh token 或 ID Token。签名不等于加密，Cookie 内容不应被视为保密存储。
 
-### 阶段 1：服务边界与配置
+### 受保护请求
 
-- FF 暴露保单管理、Chat BFF 和 Agent 内部工具接口。
-- `agent-starter` 注册保单工具并配置 `FF_BASE_URL`、`FF_AGENT_TOKEN`。
-- Agent token 仅保存在环境变量中。
-- 用户身份由 FF BFF 建立可信上下文，不能只依赖模型生成的用户信息或 `session_id`。
+除健康检查、登录回调、认证状态和必要的认证路由外，业务页面及 API 通过 FF 的会话验证。`/auth/status` 返回当前认证开关、显示名、角色和成员匹配状态；`/health` 用于服务探测。登录会话保存 OIDC `sub`、邮箱、显示名和到期时间，不固化角色。每次请求使用配置的 issuer 与 `sub` 查询 `auth_identities`，再读取对应成员档案中的当前角色，因此权限修改立即生效。首次启动迁移时，将当时 `FF_OIDC_ALLOWED_USERS` 全部记为初始管理员；唯一匹配的成员档案设为管理员，尚未关联的初始白名单账号保留临时引导管理员权限。迁移后新增的允许列表账号默认为只读，除非其成员档案已被管理员设为管理员。Agent 内部工具路由使用独立 Bearer token，不依赖浏览器会话。
 
-### 阶段 2：FF 结构化存储
+### 退出
 
-新增 `policy_store.py`：
+浏览器导航到 `/auth/logout`。FF 先清除自己的 `ff_session` Cookie，再将浏览器重定向到 Discovery 的 `end_session_endpoint`，携带 `client_id` 和公网首页 `post_logout_redirect_uri`。要同时结束 Authentik 全局 SSO，Provider 的 Invalidation Flow 需设为 `default-invalidation-flow`；默认 Provider invalidation flow 可能只结束 FF 对应的应用会话。Passkey 注册与认证策略、SSO 时长均由 Authentik 管理。
 
-- SQLite 初始化与 CRUD
-- 字段校验和规范化
-- 批量导入
-- 缴费计划、下次缴费、未来缴费查询
-- 家庭保单汇总
+## 3. FF 与 Agent 的交互接口
 
-保留与现有前端兼容的 camelCase JSON 字段：
+### 浏览器 → FF Chat BFF
 
-```text
-id, name, company, policyNumber, insured, type, coverage,
-premium, frequency, termYears, startDate, paidInstallments,
-paidInstallmentsMode, coverageEnd, beneficiary, bonusStart,
-payoutFrequency, payoutAmount, returnRate, notes, createdAt, updatedAt
-```
+浏览器不直连 Agent。当前聊天使用非流式接口：
 
-数据库文件为 `data/.ff-policies.sqlite3`。
-
-新增测试 `tests/test_policy_store.py`，覆盖 CRUD、替换导入、日期估算、下一缴费、范围查询和字段校验。
-
-### 阶段 3：FF API
-
-保单管理接口：
-
-```text
-GET    /api/policies
-POST   /api/policies
-GET    /api/policies/{id}
-PUT    /api/policies/{id}
-DELETE /api/policies/{id}
-POST   /api/policies/import
-GET    /api/payments/upcoming?from=YYYY-MM-DD&to=YYYY-MM-DD
-GET    /api/policies/summary
-```
-
-Agent 内部工具接口：
-
-```text
-POST /api/internal/tools/query_policies
-POST /api/internal/tools/get_policy
-POST /api/internal/tools/get_payment_schedule
-POST /api/internal/tools/get_upcoming_payments
-POST /api/internal/tools/get_family_summary
-```
-
-内部接口必须要求 `Authorization: Bearer <FF_AGENT_TOKEN>`，只返回必要字段，并设置结果上限。
-
-### 阶段 4：浏览器数据迁移
-
-- 首次启动从 `/api/policies` 加载数据。
-- 若服务端为空且旧 `localStorage` 有数据，提示用户确认后通过 `/api/policies/import` 迁移。
-- 新增、编辑、删除、导入和示例数据全部以服务端 API 为权威存储。
-- 成功迁移后清除旧 localStorage 数据或标记已迁移。
-- 保留 JSON 导出/导入用户体验。
-
-### 阶段 5：Agent 保单工具
-
-在 `agent-starter` 修改：
-
-- `src/tools.py`：增加 FF HTTP 客户端和只读查询工具。
-- `src/planner.py`：识别保单、缴费、受益人、家庭保障等问题并生成工具步骤。
-- `src/agent.py` / Executor：执行工具，将结果提交给模型总结。
-
-首版采用现有服务端 `Planner/Executor` 模式。后续可再升级为原生 LLM tool calling。
-
-工具输出必须标明来源类型，例如：
-
-```json
-{
-  "sourceType": "structured_policy",
-  "policyId": "policy-123",
-  "fields": {}
-}
-```
-
-### 阶段 6：Chat BFF
-
-FF 提供：
-
-```text
+```http
 POST /api/chat
-POST /api/chat/stream
+Content-Type: application/json
 ```
-
-浏览器请求示例：
 
 ```json
 {
   "message": "我下个月需要交哪些保费？",
-  "sessionId": "ff-session-123"
+  "sessionId": "ff-session-..."
 }
 ```
 
-首版 `/api/chat` 代理 Agent `/query`；随后增加 `/api/chat/stream` 对 `/query/stream` 的 SSE 透传。FF 负责超时、错误转换、会话与可信用户上下文。
+成功响应包含 `message`、`sessionId` 和 `usage`。`sessionId` 用于 Agent 对话记忆关联，不是用户身份凭据或访问控制依据。FF 将浏览器的 camelCase 字段映射为 Agent 使用的 snake_case 字段。
 
-### 阶段 7：Chat UX
+### FF → Agent
 
-在 `index.html`、`app.js`、`styles.css` 增加侧边 Chat View：
+FF 以 JSON POST 请求 `${AGENT_BASE_URL}/query`，超时 90 秒：
 
-- 消息历史
-- 输入和发送
-- 加载、失败与重试
-- 流式回答（后续增量）
-- 保单数据与条款来源标记
-- 合同页码引用
-- 清空当前对话
+```json
+{
+  "prompt": "我下个月需要交哪些保费？",
+  "session_id": "ff-session-..."
+}
+```
 
-保单列表、详情和编辑功能继续保留。
+同步成功响应为 `response`、`session_id` 和 `usage`。Agent 负责安全校验、Planner/Executor、检索与模型生成。当前 FF 到 Agent 的请求没有附加服务认证头，部署应依赖受控内网；不应把 Agent API 无保护地暴露到公网。
 
-### 阶段 8：移除 FF 旧 RAG
+### Agent → FF 结构化查询工具
 
-- Agent 接管条款知识库与检索。
-- 停用 FF `/rag-search`、`/rag-documents`、`/index-pdf`。
-- `rag_index.py` 先保留为兼容模块，迁移验证后删除。
-- 保留 PDFKit/OCR，仅用于合同字段辅助录入。
+Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <token>` 调用 FF。FF 对工具名做白名单分派，并在结果中标记 `sourceType: "structured_policy"`。
 
-### 阶段 9：验证与安全
+| Endpoint | 请求字段 | 结果字段 | 当前 Agent Planner 是否使用 |
+| --- | --- | --- | --- |
+| `POST /api/internal/tools/query_policies` | `query`, `limit` | `policies` | 是 |
+| `POST /api/internal/tools/get_family_summary` | 无 | `summary` | 是 |
+| `POST /api/internal/tools/get_family_members` | 无 | `members` | 是 |
+| `POST /api/internal/tools/get_member_insurance_summary` | `memberId` | `member` | 是 |
+| `POST /api/internal/tools/get_upcoming_payments` | `from`, `to` | `payments` | 是 |
+| `POST /api/internal/tools/get_policy` | `policyId` | `policy` | 当前 Agent 客户端未注册 |
+| `POST /api/internal/tools/get_payment_schedule` | `policyId` | `schedule` | 当前 Agent 客户端未注册 |
 
-- 服务间请求超时和结果上限
-- 最小字段白名单
-- Agent Token 鉴权
-- 用户数据边界隔离
-- 不在 prompt 中发送完整保单数据
-- 错误场景和服务不可用提示
-- 回答区分结构化档案数据与合同条款来源
+结构化工具只返回计算和回答所需的数据；`get_family_members` 使用年龄摘要，不返回出生日期。该接口应只在 Agent 可访问的受控网络中开放，Bearer token 不得进入浏览器代码或日志。
 
-端到端验收：
+### 已知接口差异
 
-1. 新增、编辑、删除保单后，Agent 能查询到最新结果。
-2. Agent 能回答未来缴费日期和金额。
-3. Agent 能结合自身条款知识库回答合同问题。
-4. 未授权请求无法访问内部工具接口。
-5. Agent 或 FF 任一服务不可用时，Chat 返回明确错误。
-6. 非流式 Chat 完成后，SSE 流式 Chat 可正常显示。
+- Agent 的 `/query` 对长任务可能返回 `202` 和 `task_id`；FF 当前按同步 `response` 解析，尚未实现任务轮询，因此此类响应可能显示为空。
+- Agent 已有 `/query/stream` SSE 接口，但 FF 当前没有对应的 `/api/chat/stream` 代理；网页聊天仍是非流式。
+- Agent 的 `/query` 接口没有按 FF 登录用户传递身份或家庭租户上下文。当前设计按一个家庭共享一套数据理解，不能直接视作多租户隔离。
 
-## 实施顺序
+## 4. 数据库设计
 
-1. FF SQLite 与测试
-2. FF 保单与 Internal Tool API
-3. 前端从 localStorage 迁移至 API
-4. Agent FF Tools
-5. Chat BFF
-6. Chat View
-7. SSE 流式
-8. 移除 FF RAG
-9. 文档与端到端验证
+### 主业务数据库
 
-## 当前里程碑
+文件：`data/.ff-policies.sqlite3`。`policy_store.py` 和 `member_store.py` 共用此文件，初始化时分别创建表。生产部署应将容器内 `/app/data` 映射到持久化卷；Docker 镜像只创建目录，不会自动保证容器重建后数据仍存在。
 
-先完成最小闭环：**服务端保单存储 → FF Tool API → Agent 查询工具 → 非流式 Chat → Chat View**。
+| 表 | 主键 | JSON 主数据 | 查询投影列 | 索引 |
+| --- | --- | --- | --- | --- |
+| `policies` | `id` | `data` 保存规范化后的完整保单对象 | `name`, `company`, `policy_number`, `insured`, `type`, `frequency`, `start_date`, `updated_at` | name、company、insured、start_date |
+| `policy_documents` | `id` | `extracted_text` 保存 PDF 提取文本；`metadata` 保存可识别的产品元数据 | 原文件名、SHA-256、页数、提取/索引状态与错误 | 主键；创建时间 |
+| `policy_document_links` | `policy_id + document_id` | 无 | 关联时间 | `document_id` |
+| `members` | `id` | `data` 保存规范化后的完整家庭成员对象 | `name`, `email`, `role`, `relationship`, `birth_date`, `is_primary`, `updated_at` | name、relationship、非空邮箱唯一索引 |
+| `auth_identities` | `issuer + subject` | 无 | `member_id`, `email` | 主键；member_id 唯一 |
+| `auth_users` | 规范化邮箱 | 无 | `display_name`, legacy `role`, `updated_at` | 主键；只供旧角色迁移读取 |
+| `auth_settings` | 配置键 | 无 | `value` 保存角色迁移标记 | 主键 |
+| `bootstrap_admin_emails` | 规范化邮箱 | 无 | 初次迁移时的白名单管理员快照 | 主键 |
+| `bootstrap_admin_members` | 规范化邮箱 | 无 | 初始管理员已关联成员的标记 | 主键 |
+
+保单对象采用 camelCase API 字段，包括 `policyNumber`、`insuredMemberId`、保障/缴费字段及时间戳；成员对象包括可选 `email`、`role`、`birthDate`、`occupationCategory`、`isPrimary` 等字段。JSON `data` 与投影列在事务中同步更新。邮箱用于首次关联并必须唯一；稳定授权键是 OIDC `issuer + sub` 到成员 ID 的映射。首次唯一姓名匹配仅用于建立绑定，绑定之后不再依赖姓名。成员档案中的历史 `relationship` 字段继续存储，但当前 UI 不再显示或编辑该字段。旧 `auth_users` 角色只在一次性迁移中读取，运行时授权以成员记录为准。
+
+### 条款 PDF 原件与 Agent 索引
+
+条款原件保存在 `data/policy-documents/<id>.pdf`，索引记录、完整提取文本和分页文本保存在主业务数据库的 `policy_documents` 表；多对多关联保存在 `policy_document_links` 表。FF 将分页文本、来源元数据和原件哈希提交给 Agent；Agent 不接收原 PDF、不调用 FF 二次提取，只负责脱敏、分块、embedding 和写入 Qdrant collection。FF 记录提取和索引状态；Agent 不直接读取 FF 数据库。删除保单只解除其条款关联，不删除条款文档或原 PDF。群晖部署必须持久挂载 `/app/data`。
+
+### 旧版本机合同索引
+
+文件：`data/.ff-rag-index.sqlite3`，由 `rag_index.py` 管理，包含 `documents` 与 `chunks` 表，保留文件哈希、页码、文本片段和向量数据。README 已说明当前聊天使用 Agent 的知识库；这个 FF 本机索引属于旧版独立功能，不会自动同步或参与当前聊天检索。删除或迁移前应先确认没有其他使用方。
+
+### 迁移、备份与保护
+
+- 保单数据库为空时，前端可提示将旧浏览器 `localStorage` 数据迁入服务端；JSON 导入会替换当前保单列表。
+- “导出备份”生成 JSON；数据库、旧索引和导出文件当前均未加密。备份需限制访问并验证恢复流程。
+- 当前初始化使用 `CREATE TABLE IF NOT EXISTS`，没有独立 schema 版本迁移框架。变更字段时需保持 JSON 规范化、投影列和历史数据兼容。
+- `insuredMemberId` 是保单对象中的关联标识；现有 SQLite schema 没有声明跨表外键约束。
+
+## 5. 接下来建议
+
+### 优先级 0：先完成群晖真实部署验收
+
+1. 部署前备份现有数据库和配置；确认 `/app/data` 已绑定到稳定的群晖持久化目录。
+2. 验证未登录不能读取业务页面/API，已允许邮箱可以通过 iPhone Safari + Passkey 登录，ID Token 邮箱验证与允许列表行为符合预期。
+3. 验证登出后 FF Cookie 已清除、Authentik SSO 按 Invalidation Flow 退出、回跳地址正确；确认 FF 容器端口不能被公网绕过反向代理访问。
+4. 在部署环境新增/编辑/删除一条测试记录，重启容器后确认数据仍在；执行一次导出并验证恢复。
+
+### 优先级 1：收紧服务间契约
+
+1. 明确 Agent 长任务契约：FF 要么轮询 `/tasks/{task_id}`，要么改用 SSE；在处理完成前，不要把 `202` 的 `task_id` 当作空回答返回给用户。
+2. 评估把 Agent `/query/stream` 通过 FF 做 SSE 代理，改善长回答体验，并为断线、超时和取消定义行为。
+3. 为 FF → Agent 加服务级认证或严格限制在隔离内网；保留 Agent → FF 的 Bearer token 鉴权，并对密钥轮换形成操作步骤。
+4. 给 FF 工具 API 和 Agent Planner 保持一份契约测试，避免有 endpoint 但 Agent 工具未注册的情况。
+
+### 优先级 2：强化数据生命周期与边界
+
+1. 增加数据库 schema 版本与迁移测试；明确删除家庭成员时如何处理引用该成员的保单。
+2. 为备份增加加密、保留周期和定期恢复演练；记录谁能访问群晖卷与导出文件。
+3. 若未来支持多个家庭或不同家庭成员的差异权限，应先引入明确的 household/tenant ID 和服务端授权边界。当前 `sessionId` 只是对话标识，不能承担数据隔离职责。
+4. 明确发送给 Agent/模型的数据最小化策略，并检查应用日志不记录保单正文、Token 或其他不必要的敏感资料。
+
+## 当前状态摘要
+
+已实现：FF 服务端 SQLite 保单/成员/条款文档存储、条款 PDF 持久归档和 Agent collection 索引、成员档案权限、OIDC 登录和本地签名会话、管理员/只读权限控制、非流式 Chat BFF、Agent 内部结构化数据工具。待验证/改进：群晖持久卷与端到端登录退出及白名单迁移验收、FF 对 Agent `202` 长任务的处理、SSE 聊天代理和通用数据库 schema 版本管理。

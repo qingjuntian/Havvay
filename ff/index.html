@@ -26,17 +26,26 @@
         <header class="topbar">
           <div class="breadcrumb">家庭财务 <span>/</span> 保险档案</div>
           <div class="topbar-actions">
-            <button class="button button-quiet" id="import-button" title="从备份恢复">↧ <span>导入备份</span></button>
+            <button class="button button-quiet" id="import-button" title="从备份恢复" hidden>↧ <span>导入备份</span></button>
             <button class="button button-quiet" id="export-button" title="导出备份">↥ <span>导出备份</span></button>
-            <span class="avatar" aria-label="家庭档案">家</span>
+            <details class="account-menu" id="account-menu" hidden>
+              <summary class="account-trigger" aria-label="账户菜单">
+                <span class="account-name" id="account-name"></span>
+              </summary>
+              <div class="account-menu-panel">
+                <div class="account-email" id="account-email"></div>
+                <div class="account-match" id="account-match"></div>
+                <button class="button button-quiet" id="logout-button" type="button">退出登录</button>
+              </div>
+            </details>
             <input id="import-input" type="file" accept="application/json,.json" hidden />
           </div>
         </header>
 
         <section class="family-members" id="family-members" aria-labelledby="family-members-title">
           <div class="section-heading">
-            <div><h2 id="family-members-title">家庭成员 <span class="count-chip" id="member-count">0</span></h2><p>记录年龄与家庭关系，用于成员保障统计</p></div>
-            <button class="button button-primary" id="add-member-button"><span class="plus">＋</span> 新增成员</button>
+            <div><h2 id="family-members-title">家庭成员 <span class="count-chip" id="member-count">0</span></h2><p>记录家庭成员基本信息，用于成员保障统计</p></div>
+            <button class="button button-primary" id="add-member-button" hidden><span class="plus">＋</span> 新增成员</button>
           </div>
           <div class="member-grid" id="member-grid"></div>
           <div class="member-empty" id="member-empty">还没有家庭成员档案。</div>
@@ -97,7 +106,7 @@
             <div class="chat-heading-actions"><button type="button" class="button button-quiet" id="clear-chat-button">清空</button><button type="button" class="icon-button" id="close-chat-button" aria-label="关闭解语无忧">×</button></div>
           </div>
           <div class="chat-messages" id="chat-messages" role="log" aria-live="polite">
-            <article class="chat-message assistant"><div class="chat-avatar">家</div><div class="chat-bubble">可以问我未来缴费安排、家庭保障概览，或对已录入保单做记录查询。合同条款答案仍请以正式合同为准。</div></article>
+            <article class="chat-message assistant"><div class="chat-avatar">家</div><div class="chat-bubble">可以问我家庭保障概览、缴费安排或保险合同条款。涉及具体责任和理赔条件时，请以正式合同及保险公司确认为准。</div></article>
           </div>
           <form class="chat-form" id="chat-form">
             <textarea id="chat-input" rows="2" maxlength="4000" placeholder="例如：我下个月要交哪些保费？" required></textarea>
@@ -118,14 +127,31 @@
               <select id="status-filter" aria-label="按缴费状态筛选"><option value="all">全部状态</option><option value="active">缴费中</option><option value="due30">30 天内待缴</option><option value="paid">已缴清</option></select>
               <select id="insured-filter" aria-label="按被保险人筛选"><option value="">全部被保险人</option></select>
               <select id="type-filter" aria-label="按险种筛选"><option value="">全部险种</option></select>
-              <button class="button button-primary" id="add-button"><span class="plus">＋</span> 新增保单</button>
+              <button class="button button-primary" id="add-button" hidden><span class="plus">＋</span> 新增保单</button>
             </div>
           </div>
           <div class="table-wrap">
             <table><thead><tr><th>保单 / 保险公司</th><th><button class="sort-button" type="button" data-sort="insured" aria-label="按被保险人排序">被保险人 <span class="sort-indicator" aria-hidden="true"></span></button></th><th>保障概要</th><th>年缴保费</th><th>缴费进度</th><th><button class="sort-button" type="button" data-sort="next-payment" aria-label="按下次缴费排序">下次缴费 <span class="sort-indicator" aria-hidden="true"></span></button></th><th><span class="sr-only">操作</span></th></tr></thead><tbody id="policy-rows"></tbody></table>
-            <div class="empty-state" id="empty-state"><div class="empty-symbol">＋</div><h3 id="empty-title">还没有保单档案</h3><p id="empty-description">先录入一份保单，集中查看保障内容与缴费安排。</p><button class="button button-primary" id="empty-add-button">新增第一份保单</button></div>
+            <div class="empty-state" id="empty-state"><div class="empty-symbol">＋</div><h3 id="empty-title">还没有保单档案</h3><p id="empty-description">先录入一份保单，集中查看保障内容与缴费安排。</p><button class="button button-primary" id="empty-add-button" hidden>新增第一份保单</button></div>
           </div>
           <div class="table-note"><span class="note-mark">i</span> 自动模式下已缴期数按合同生效日和缴费频率估算，不代表实际到账；请与缴费记录核对。</div>
+        </section>
+        <section class="policy-section" id="policy-documents">
+          <div class="section-heading">
+            <div><h2>产品条款库 <span class="count-chip" id="policy-document-count">0</span></h2><p>原始 PDF 和提取文本保存在 NAS；Agent 索引状态可在这里查看</p></div>
+            <div class="table-tools">
+              <input id="policy-document-file" type="file" accept="application/pdf,.pdf" hidden />
+              <button type="button" class="button button-primary" id="upload-policy-document-button">上传条款 PDF</button>
+            </div>
+          </div>
+          <div class="document-status" id="policy-document-status" role="status" aria-live="polite"></div>
+          <div class="table-wrap document-table-wrap">
+            <table class="documents-table">
+              <thead><tr><th>文档</th><th>产品 / 保险公司</th><th>关联保单</th><th>页数</th><th>提取状态</th><th>Agent collection</th><th>原文件</th><th>操作</th></tr></thead>
+              <tbody id="policy-document-rows"></tbody>
+            </table>
+            <div class="empty-state" id="policy-document-empty"><h3>还没有产品条款</h3><p>上传条款 PDF 后，baoview 会提取文本、归档原文件并提交给 Agent 建立向量索引。</p></div>
+          </div>
         </section>
         <footer class="page-footer"><span>保无忧 <span class="footer-dot">·</span> 家庭保险管理</span><span id="last-updated">本机数据库 · 正在连接</span></footer>
       </main>
@@ -138,22 +164,6 @@
           <button type="button" class="icon-button" id="close-dialog" aria-label="关闭">×</button>
         </div>
         <div class="form-body">
-          <section class="pdf-import" aria-label="从保险合同导入">
-            <div class="pdf-import-copy">
-              <span class="pdf-icon">PDF</span>
-              <div><strong>从保险合同导入</strong><p>仅在本机读取文字版 PDF；识别结果请核对后再保存。</p></div>
-            </div>
-            <div class="pdf-import-actions">
-              <label class="button button-outline pdf-select-button" for="contract-pdf">选择 PDF<input id="contract-pdf" type="file" accept="application/pdf,.pdf" /></label>
-              <span id="pdf-file-name" class="pdf-file-name">尚未选择文件</span>
-              <button type="button" class="button button-primary" id="extract-pdf-button" disabled>识别并填入</button>
-            </div>
-            <div id="pdf-import-status" class="pdf-import-status" role="status" aria-live="polite">PDF 会发送到本机的保无忧服务解析，不会上传到云端。</div>
-            <details id="pdf-text-details" class="pdf-text-details" hidden>
-              <summary>查看合同提取文本</summary>
-              <pre id="pdf-text-preview"></pre>
-            </details>
-          </section>
           <div class="form-section-title">基本信息</div>
           <div class="form-grid">
             <label class="field field-wide">产品名称<input name="name" required maxlength="80" placeholder="例如：安心医疗保险" /></label>
@@ -201,16 +211,32 @@
       <div class="dialog-actions"><button type="button" class="button button-danger" id="delete-policy">删除档案</button><span class="action-spacer"></span><button type="button" class="button button-outline" id="edit-policy">编辑信息</button></div>
     </dialog>
 
+    <dialog id="policy-document-link-dialog" class="detail-dialog policy-document-link-dialog">
+      <div class="dialog-header">
+        <div><div class="eyebrow">条款关联</div><h2 id="policy-document-link-title">关联产品条款</h2></div>
+        <button type="button" class="icon-button" id="close-policy-document-link-dialog" aria-label="关闭">×</button>
+      </div>
+      <div class="detail-content">
+        <p class="policy-document-link-hint">选择适用于这份保单的条款。取消勾选只会解除关联，不会删除 PDF；同一份条款可以关联多份保单。</p>
+        <div id="policy-document-link-options" class="policy-document-link-options"></div>
+      </div>
+      <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-policy-document-links">取消</button><span class="action-spacer"></span><button type="button" class="button button-primary" id="save-policy-document-links">保存关联</button></div>
+    </dialog>
+
     <dialog id="member-dialog" class="member-dialog">
       <form id="member-form" method="dialog">
         <div class="dialog-header"><div><div class="eyebrow">家庭档案</div><h2 id="member-dialog-title">新增家庭成员</h2></div><button type="button" class="icon-button" id="close-member-dialog" aria-label="关闭">×</button></div>
         <div class="form-body">
           <div class="form-grid">
             <label class="field">姓名<input name="name" required maxlength="60" /></label>
-            <label class="field">家庭关系<select name="relationship"><option>本人</option><option>配偶</option><option>子女</option><option>父母</option><option>其他</option></select></label>
+            <label class="field">登录邮箱（可选）<input name="email" type="email" maxlength="254" autocomplete="email" /></label>
             <label class="field">出生日期<input name="birthDate" type="date" required /></label>
             <label class="field">性别<select name="gender"><option value="">不填写</option><option>女</option><option>男</option><option>其他</option></select></label>
             <label class="estimate-toggle"><input name="isPrimary" type="checkbox" /><span>标记为家庭核心成员</span></label>
+            <div class="member-admin-setting field-wide" id="member-admin-field" hidden>
+              <label class="estimate-toggle"><input name="isAdmin" type="checkbox" disabled /><span>此成员是管理员（未勾选为只读）</span></label>
+              <p id="member-admin-note" aria-live="polite"></p>
+            </div>
             <label class="field field-wide">备注<textarea name="notes" rows="3" maxlength="240"></textarea></label>
           </div>
         </div>

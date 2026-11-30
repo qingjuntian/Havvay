@@ -2,19 +2,27 @@ import logging
 import time
 import json
 import uuid
+import hmac
+import os
 from queue import Empty
+from typing import Any, List, Optional
 
-from typing import List, Optional
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from .agent import Agent
 from .graph_workflow import build_graph, default_checkpointer, describe_pending
 from .planner import Executor, Planner
 from .safety import UnsafePromptError
 from .task_queue import TaskQueue, is_long_running_prompt
+from .embeddings import embedding_dimension
+from .vector_store import VectorStore
+from scripts.index_pdfs import (
+    delete_policy_document,
+    index_contract_pages,
+    index_policy_pages,
+)
 
 app = FastAPI(title="Agent Starter")
 agent = Agent()
@@ -55,6 +63,35 @@ class WorkflowRequest(BaseModel):
 class WorkflowResumeRequest(BaseModel):
     approved: bool
     session_id: str = "default"
+
+
+class PolicyDocumentRequest(BaseModel):
+    filename: str
+    pages: List[str]
+
+
+class ContractDocumentRequest(BaseModel):
+    filename: str
+    pages: List[str]
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    source_service: str = "baoview"
+    source_hash: str = ""
+
+
+def _require_ff_agent_token(request: Request) -> None:
+    expected = os.getenv("FF_AGENT_TOKEN", "")
+    provided = request.headers.get("authorization", "")
+    if not expected or not hmac.compare_digest(provided, f"Bearer {expected}"):
+        raise HTTPException(status_code=401, detail="Invalid service token.")
+
+
+def _policy_vector_store() -> VectorStore:
+    collection_name = os.getenv(
+        "INSURANCE_CONTRACTS_COLLECTION", "insurance_contracts"
+    ).strip()
+    if not collection_name:
+        raise RuntimeError("INSURANCE_CONTRACTS_COLLECTION cannot be empty.")
+    return VectorStore(collection_name=collection_name, vector_size=embedding_dimension())
 
 
 def _run_workflow(request_agent, thread_id: str, initial_state=None, approved=None):
@@ -103,6 +140,74 @@ def _workflow_response(snapshot, request_agent, session_id: str, thread_id: str)
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.put("/internal/policies/{policy_id}/document")
+async def upsert_policy_document(policy_id: str, req: PolicyDocumentRequest, request: Request):
+    _require_ff_agent_token(request)
+    if not policy_id.strip() or len(policy_id) > 120:
+        raise HTTPException(status_code=422, detail="Invalid policy ID.")
+    if len(req.pages) > 1000 or sum(map(len, req.pages)) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Policy document text exceeds the indexing limit.")
+    try:
+        result = await run_in_threadpool(
+            index_policy_pages,
+            policy_id,
+            req.filename,
+            req.pages,
+            _policy_vector_store(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("policy_document_index_failed policy_id=%s", policy_id)
+        raise HTTPException(status_code=502, detail="Policy document indexing failed.") from exc
+    return result
+
+
+@app.put("/internal/documents/{document_id}")
+async def ingest_contract_document(
+    document_id: str, req: ContractDocumentRequest, request: Request
+):
+    _require_ff_agent_token(request)
+    if not document_id.strip() or len(document_id) > 120:
+        raise HTTPException(status_code=422, detail="Invalid contract document ID.")
+    if len(req.pages) > 1000 or sum(map(len, req.pages)) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Contract document text exceeds the indexing limit.")
+    if len(req.metadata) > 100 or not req.source_service.strip() or len(req.source_service) > 80:
+        raise HTTPException(status_code=422, detail="Invalid contract document metadata.")
+    try:
+        result = await run_in_threadpool(
+            index_contract_pages,
+            document_id,
+            req.filename,
+            req.pages,
+            _policy_vector_store(),
+            metadata=req.metadata,
+            source_service=req.source_service,
+            source_hash=req.source_hash,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("contract_document_index_failed document_id=%s", document_id)
+        raise HTTPException(status_code=502, detail="Contract document indexing failed.") from exc
+    return result
+
+
+@app.delete("/internal/policies/{policy_id}/document")
+async def remove_policy_document(policy_id: str, request: Request):
+    _require_ff_agent_token(request)
+    if not policy_id.strip() or len(policy_id) > 120:
+        raise HTTPException(status_code=422, detail="Invalid policy ID.")
+    try:
+        await run_in_threadpool(delete_policy_document, policy_id, _policy_vector_store())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("policy_document_delete_failed policy_id=%s", policy_id)
+        raise HTTPException(status_code=502, detail="Policy document deletion failed.") from exc
+    return {"deleted": True, "policy_id": policy_id}
 
 
 @app.post("/tasks", status_code=202)

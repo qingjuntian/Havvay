@@ -15,6 +15,7 @@ from .retriever import Retriever
 from .memory import SessionMemory, LongTermMemory
 from .safety import SafetyLayer
 from .tools import Tools
+from .model_provider import resolve_model_provider
 
 load_dotenv()
 
@@ -126,43 +127,22 @@ class Agent:
         )
 
     def _build_client(self):
-        provider = os.getenv("MODEL_PROVIDER", "moonshot").lower()
-        if provider == "local":
+        config = resolve_model_provider()
+        if config.name == "local":
             return None
 
-        if provider == "openai":
-            api_key = os.getenv("OPENAI_API_KEY")
-            base_url = os.getenv("OPENAI_API_BASE")
-        else:
-            api_key = (
-                os.getenv("MOONSHOT_API_KEY")
-                or os.getenv("KIMI_API_KEY")
-                or os.getenv("KIMIAPIKEY")
-            )
-            base_url = os.getenv("MOONSHOT_API_BASE", "https://api.moonshot.cn/v1")
-
-        if not api_key:
-            raise RuntimeError(
-                f"Missing API key for MODEL_PROVIDER={provider}. Configure the provider's API key in the environment."
-            )
-
-        client_options = {"api_key": api_key}
-        if base_url:
-            client_options["base_url"] = base_url
+        client_options = {"api_key": config.api_key}
+        if config.base_url:
+            client_options["base_url"] = config.base_url
         return OpenAI(**client_options)
 
     @staticmethod
     def _provider() -> str:
-        return os.getenv("MODEL_PROVIDER", "moonshot").lower()
+        return resolve_model_provider().name
 
     @staticmethod
     def _model_name() -> str:
-        provider = Agent._provider()
-        if provider == "local":
-            return os.getenv("LOCAL_MODEL", "google/flan-t5-small")
-        if provider == "openai":
-            return os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        return os.getenv("MOONSHOT_MODEL", "kimi-k3")
+        return resolve_model_provider().model
 
     @staticmethod
     def _local_model_call(prompt: str) -> str:
@@ -222,24 +202,18 @@ class Agent:
 
         client = self._build_client()
         model_name = self._model_name()
+        config = resolve_model_provider()
 
         try:
             completion = client.chat.completions.create(
                 model=model_name,
                 messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "你是 Kimi，由 Moonshot AI 提供的人工智能助手，你更擅长中文和英文的对话。"
-                            "你会为用户提供安全、有帮助、准确的回答。"
-                            "Moonshot AI 为专有名词，不可翻译成其他语言。"
-                        ),
-                    },
+                    {"role": "system", "content": config.system_prompt},
                     {"role": "user", "content": prompt},
                 ],
             )
-        except Exception as exc:  # pragma: no cover - network / service errors should surface clearly
-            raise RuntimeError(f"Moonshot API call failed: {exc}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"{config.name} API call failed: {exc}") from exc
 
         content: Optional[str] = completion.choices[0].message.content
         self._usage_prompt = prompt
@@ -274,6 +248,7 @@ class Agent:
 
         client = self._build_client()
         model_name = self._model_name()
+        config = resolve_model_provider()
         final_usage = None
         response_chunks = []
 
@@ -281,14 +256,7 @@ class Agent:
             stream = client.chat.completions.create(
                 model=model_name,
                 messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "你是 Kimi，由 Moonshot AI 提供的人工智能助手，你更擅长中文和英文的对话。"
-                            "你会为用户提供安全、有帮助、准确的回答。"
-                            "Moonshot AI 为专有名词，不可翻译成其他语言。"
-                        ),
-                    },
+                    {"role": "system", "content": config.system_prompt},
                     {"role": "user", "content": prompt},
                 ],
                 stream=True,
@@ -305,7 +273,7 @@ class Agent:
                 if getattr(chunk, "usage", None) is not None:
                     final_usage = chunk.usage
         except Exception as exc:  # pragma: no cover - network / service errors should surface clearly
-            raise RuntimeError(f"Moonshot streaming API call failed: {exc}") from exc
+            raise RuntimeError(f"{config.name} streaming API call failed: {exc}") from exc
         self._usage_prompt = prompt
         response = "".join(response_chunks)
         self._usage_response = response

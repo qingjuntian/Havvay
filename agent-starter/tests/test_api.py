@@ -91,6 +91,71 @@ def test_health_endpoint():
     assert response.json() == {"status": "ok"}
 
 
+def test_internal_contract_document_endpoint_authenticates_and_receives_extracted_pages(monkeypatch):
+    received = []
+    monkeypatch.setenv("FF_AGENT_TOKEN", "shared-token")
+    monkeypatch.setattr(main_module, "_policy_vector_store", lambda: "vector-store")
+
+    def fake_index(
+        document_id,
+        filename,
+        pages,
+        vector_store,
+        *,
+        metadata,
+        source_service,
+        source_hash,
+    ):
+        received.append((
+            document_id, filename, pages, vector_store,
+            metadata, source_service, source_hash,
+        ))
+        return {
+            "document_id": document_id,
+            "chunk_count": 1,
+            "collection": "insurance_contracts",
+        }
+
+    monkeypatch.setattr(main_module, "index_contract_pages", fake_index)
+    client = TestClient(app)
+    payload = {
+        "filename": "terms.pdf",
+        "pages": ["保险责任", "等待期九十日"],
+        "metadata": {"productName": "家庭医疗险"},
+        "source_service": "baoview",
+        "source_hash": "pdf-sha256",
+    }
+
+    unauthorized = client.put(
+        "/internal/documents/document-123",
+        json=payload,
+    )
+    response = client.put(
+        "/internal/documents/document-123",
+        json=payload,
+        headers={
+            "Authorization": "Bearer shared-token",
+        },
+    )
+
+    assert unauthorized.status_code == 401
+    assert response.status_code == 200
+    assert response.json() == {
+        "document_id": "document-123",
+        "chunk_count": 1,
+        "collection": "insurance_contracts",
+    }
+    assert received == [(
+        "document-123",
+        "terms.pdf",
+        ["保险责任", "等待期九十日"],
+        "vector-store",
+        {"productName": "家庭医疗险"},
+        "baoview",
+        "pdf-sha256",
+    )]
+
+
 def test_query_endpoint_uses_agent_without_external_services(monkeypatch):
     monkeypatch.setattr(main_module, "agent", FakeAgent())
 

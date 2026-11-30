@@ -8,10 +8,9 @@ Usage:
 Behavior:
 - Walks the directory for .txt and .md files
 - Splits files into overlapping chunks (by characters)
-- Uses OpenAI-compatible embeddings if OPENAI_API_KEY or MOONSHOT_API_KEY is present
-  - If MOONSHOT_API_KEY is present, sets OPENAI api_base to Moonshot's base URL
-- Falls back to a deterministic hashed embedding if no embedding key available
-- Upserts vectors and payloads into Qdrant collection 'agent_docs' (vector_size=1536)
+- Uses the separately configured EMBEDDING_* provider settings
+- Fails rather than creating fake vectors when the embedding provider is unavailable
+- Upserts vectors and payloads into the configured Qdrant collection
 
 Note: set QDRANT_HOST/PORT or QDRANT_URL environment variables to connect to Qdrant.
 """
@@ -20,26 +19,17 @@ import os
 import sys
 import argparse
 import glob
-import json
-import hashlib
-from typing import List, Tuple, Iterator
-
-try:
-    import openai
-except Exception:  # pragma: no cover - optional
-    openai = None
+from typing import Iterator
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
+from src.embeddings import embedding_dimension, get_embeddings
 from src.vector_store import VectorStore
 
-VECTOR_SIZE = 1536
-DEFAULT_EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
 
-
-def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
     """Simple character-based chunking with overlap."""
     if len(text) <= chunk_size:
         return [text]
@@ -51,61 +41,8 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[st
         chunks.append(chunk)
         if end == len(text):
             break
-        start = max(end - overlap, end - overlap)
+        start = max(end - overlap, start + 1)
     return chunks
-
-
-def deterministic_embedding(text: str, size: int = VECTOR_SIZE) -> List[float]:
-    """Deterministic pseudo-embedding based on SHA256; values in [-0.5,0.5]."""
-    h = hashlib.sha256(text.encode("utf-8")).digest()
-    # convert bytes to floats in [0,1), then map to [-0.5,0.5]
-    floats = [(b / 255.0) - 0.5 for b in h]
-    # repeat to reach desired size
-    reps = (size + len(floats) - 1) // len(floats)
-    vec = (floats * reps)[:size]
-    return [float(x) for x in vec]
-
-
-def get_embedding(text: str) -> List[float]:
-    """Try provider embeddings, fall back to deterministic."""
-    if openai is not None and os.getenv("OPENAI_API_KEY"):
-        model = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
-        try:
-            client = openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-            emb = client.embeddings.create(model=model, input=text).data[0].embedding
-            if len(emb) != VECTOR_SIZE:
-                # If embedding size differs, pad or trim
-                if len(emb) < VECTOR_SIZE:
-                    emb = emb + [0.0] * (VECTOR_SIZE - len(emb))
-                else:
-                    emb = emb[:VECTOR_SIZE]
-            return [float(x) for x in emb]
-        except Exception as exc:  # pragma: no cover - runtime
-            print(f"OpenAI embedding failed: {exc}", file=sys.stderr)
-            print("Falling back to deterministic embeddings", file=sys.stderr)
-            return deterministic_embedding(text)
-
-    # Support MOONSHOT as OpenAI-compatible base if provided
-    if openai is not None and os.getenv("MOONSHOT_API_KEY"):
-        # Moonshot OpenAI-compat base
-        base_url = os.getenv("MOONSHOT_API_BASE", "https://api.moonshot.cn/v1")
-        model = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
-        try:
-            client = openai.OpenAI(api_key=os.getenv("MOONSHOT_API_KEY"), base_url=base_url)
-            emb = client.embeddings.create(model=model, input=text).data[0].embedding
-            if len(emb) != VECTOR_SIZE:
-                if len(emb) < VECTOR_SIZE:
-                    emb = emb + [0.0] * (VECTOR_SIZE - len(emb))
-                else:
-                    emb = emb[:VECTOR_SIZE]
-            return [float(x) for x in emb]
-        except Exception as exc:  # pragma: no cover - runtime
-            print(f"Moonshot embedding failed: {exc}", file=sys.stderr)
-            print("Falling back to deterministic embeddings", file=sys.stderr)
-            return deterministic_embedding(text)
-
-    # final fallback
-    return deterministic_embedding(text)
 
 
 def iter_files(doc_dir: str) -> Iterator[str]:
@@ -126,38 +63,24 @@ def read_file(path: str) -> str:
 
 
 def index_directory(doc_dir: str, batch_size: int = 64):
+    if batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
     collection_name = os.getenv("QDRANT_COLLECTION", "agent_docs")
-    vs = VectorStore(collection_name=collection_name)
+    vs = VectorStore(collection_name=collection_name, vector_size=embedding_dimension())
 
     docs_indexed = 0
-    batch_ids = []
-    batch_embs = []
-    batch_payloads = []
 
     for file_path in iter_files(doc_dir):
         text = read_file(file_path)
         chunks = chunk_text(text)
-        for i, chunk in enumerate(chunks):
-            doc_id = f"{os.path.basename(file_path)}::{i}"
-            emb = get_embedding(chunk)
-            payload = {"text": chunk, "source": file_path}
-            batch_ids.append(doc_id)
-            batch_embs.append(emb)
-            batch_payloads.append(payload)
-
-            if len(batch_ids) >= batch_size:
-                vs.upsert(ids=batch_ids, embeddings=batch_embs, payloads=batch_payloads)
-                docs_indexed += len(batch_ids)
-                print(f"Upserted {len(batch_ids)} chunks, total indexed: {docs_indexed}")
-                batch_ids = []
-                batch_embs = []
-                batch_payloads = []
-
-    # flush remaining
-    if batch_ids:
-        vs.upsert(ids=batch_ids, embeddings=batch_embs, payloads=batch_payloads)
-        docs_indexed += len(batch_ids)
-        print(f"Upserted {len(batch_ids)} chunks, total indexed: {docs_indexed}")
+        for offset in range(0, len(chunks), batch_size):
+            batch = chunks[offset:offset + batch_size]
+            embeddings = get_embeddings(batch)
+            ids = [f"{os.path.basename(file_path)}::{offset + index}" for index in range(len(batch))]
+            payloads = [{"text": chunk, "source": file_path} for chunk in batch]
+            vs.upsert(ids=ids, embeddings=embeddings, payloads=payloads)
+            docs_indexed += len(batch)
+            print(f"Upserted {len(batch)} chunks, total indexed: {docs_indexed}")
 
     print(f"Indexing complete. Total chunks indexed: {docs_indexed}")
 

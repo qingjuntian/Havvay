@@ -1,0 +1,9 @@
+__pycache__/
+data/.ff-rag-index.sqlite3
+data/.*.sqlite3
+data/*.sqlite3
+data/*.pdf
+data/*.PDF
+data/*.json
+data/.DS_Store
+data/policy-documents/

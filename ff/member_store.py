@@ -9,11 +9,12 @@ from typing import Any
 
 
 MEMBER_FIELDS = (
-    "id", "name", "relationship", "birthDate", "gender", "occupationCategory",
-    "isPrimary", "notes", "createdAt", "updatedAt",
+    "id", "name", "email", "role", "relationship", "birthDate", "gender",
+    "occupationCategory", "isPrimary", "notes", "createdAt", "updatedAt",
 )
 ALLOWED_RELATIONSHIPS = {"本人", "配偶", "子女", "父母", "其他"}
 ALLOWED_GENDERS = {"", "女", "男", "其他", "不填写"}
+ALLOWED_ROLES = {"admin", "readonly"}
 
 
 class MemberValidationError(ValueError):
@@ -22,6 +23,10 @@ class MemberValidationError(ValueError):
 
 class MemberNotFoundError(KeyError):
     """Raised when a requested member does not exist."""
+
+
+class LastAdminMemberError(ValueError):
+    """Raised when a change would leave no administrator profiles."""
 
 
 def initialize_member_store(database_path: Path) -> None:
@@ -36,12 +41,39 @@ def initialize_member_store(database_path: Path) -> None:
                 relationship TEXT NOT NULL,
                 birth_date TEXT NOT NULL,
                 is_primary INTEGER NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'readonly'
             );
             CREATE INDEX IF NOT EXISTS members_name ON members(name);
             CREATE INDEX IF NOT EXISTS members_relationship ON members(relationship);
             """
         )
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(members)")}
+        email_added = "email" not in columns
+        role_added = "role" not in columns
+        if email_added:
+            connection.execute("ALTER TABLE members ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+        if role_added:
+            connection.execute("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'readonly'")
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS members_email_unique ON members(email COLLATE NOCASE) WHERE email != ''"
+        )
+        for member_id, data, email, role in connection.execute(
+            "SELECT id, data, email, role FROM members"
+        ).fetchall():
+            member = json.loads(data)
+            email = str(member.get("email", email) or "") if email_added else email
+            role = str(member.get("role", role) or "readonly") if role_added else role
+            if role not in ALLOWED_ROLES:
+                role = "readonly"
+            if member.get("email") != email or member.get("role") != role:
+                member["email"] = email
+                member["role"] = role
+                connection.execute(
+                    "UPDATE members SET data = ?, email = ?, role = ? WHERE id = ?",
+                    (json.dumps(member, ensure_ascii=False), email, role, member_id),
+                )
 
 
 def calculate_age(birth_date: str, as_of: date | None = None) -> int:
@@ -60,6 +92,8 @@ def normalize_member(value: Any, *, existing: dict[str, Any] | None = None) -> d
     if not member_id or len(member_id) > 120 or member_id in {".", ".."}:
         raise MemberValidationError("成员 ID 无效。")
     name = str(value.get("name", "")).strip()
+    email = str(value.get("email", (existing or {}).get("email", ""))).strip().lower()
+    role = str(value.get("role", (existing or {}).get("role", "readonly"))).strip()
     relationship = str(value.get("relationship", "其他")).strip()
     birth_date = str(value.get("birthDate", "")).strip()
     gender = str(value.get("gender", "")).strip()
@@ -67,6 +101,10 @@ def normalize_member(value: Any, *, existing: dict[str, Any] | None = None) -> d
     notes = str(value.get("notes", "")).strip()
     if not name or len(name) > 60:
         raise MemberValidationError("成员姓名必须为 1 到 60 字。")
+    if email and (len(email) > 254 or "@" not in email or any(char.isspace() for char in email)):
+        raise MemberValidationError("邮箱格式无效。")
+    if role not in ALLOWED_ROLES:
+        raise MemberValidationError("成员权限无效。")
     if relationship not in ALLOWED_RELATIONSHIPS:
         raise MemberValidationError("家庭关系无效。")
     if not birth_date:
@@ -84,6 +122,8 @@ def normalize_member(value: Any, *, existing: dict[str, Any] | None = None) -> d
     return {
         "id": member_id,
         "name": name,
+        "email": email,
+        "role": role,
         "relationship": relationship,
         "birthDate": birth_date,
         "gender": gender,
@@ -98,29 +138,79 @@ def normalize_member(value: Any, *, existing: dict[str, Any] | None = None) -> d
 def _write_member(connection: sqlite3.Connection, member: dict[str, Any]) -> None:
     connection.execute(
         """
-        INSERT INTO members(id, data, name, relationship, birth_date, is_primary, updated_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO members(id, data, name, relationship, birth_date, is_primary, updated_at, email, role)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             data=excluded.data,
             name=excluded.name,
             relationship=excluded.relationship,
             birth_date=excluded.birth_date,
             is_primary=excluded.is_primary,
-            updated_at=excluded.updated_at
+            updated_at=excluded.updated_at,
+            email=excluded.email,
+            role=excluded.role
         """,
         (
             member["id"], json.dumps(member, ensure_ascii=False), member["name"],
             member["relationship"], member["birthDate"], int(member["isPrimary"]),
-            member["updatedAt"],
+            member["updatedAt"], member["email"], member["role"],
         ),
     )
+
+
+def _effective_admin_count(connection: sqlite3.Connection) -> int:
+    member_admins = connection.execute(
+        "SELECT COUNT(*) FROM members WHERE role = 'admin'"
+    ).fetchone()[0]
+    tables = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('bootstrap_admin_emails', 'bootstrap_admin_members')"
+    ).fetchall()
+    if len(tables) != 2:
+        return member_admins
+    pending_admins = connection.execute(
+        """SELECT COUNT(*) FROM bootstrap_admin_emails AS bootstrap
+           LEFT JOIN bootstrap_admin_members AS resolved ON resolved.email = bootstrap.email
+           WHERE resolved.email IS NULL"""
+    ).fetchone()[0]
+    return member_admins + pending_admins
+
+
+def _resolve_bootstrap_admin(connection: sqlite3.Connection, email: str) -> bool:
+    if not email:
+        return False
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bootstrap_admin_emails'"
+    ).fetchone()
+    if not exists:
+        return False
+    bootstrap_admin = connection.execute(
+        "SELECT 1 FROM bootstrap_admin_emails WHERE email = ?", (email,)
+    ).fetchone()
+    if not bootstrap_admin:
+        return False
+    resolved = connection.execute(
+        "SELECT 1 FROM bootstrap_admin_members WHERE email = ?", (email,)
+    ).fetchone()
+    if resolved:
+        return False
+    connection.execute(
+        "INSERT OR IGNORE INTO bootstrap_admin_members(email) VALUES(?)", (email,)
+    )
+    return True
 
 
 def create_member(database_path: Path, value: Any) -> dict[str, Any]:
     initialize_member_store(database_path)
     member = normalize_member(value)
-    with sqlite3.connect(database_path) as connection:
-        _write_member(connection, member)
+    try:
+        with sqlite3.connect(database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _write_member(connection, member)
+            pending_admin = _resolve_bootstrap_admin(connection, member["email"])
+            if pending_admin and member["role"] != "admin" and _effective_admin_count(connection) <= 0:
+                raise LastAdminMemberError("至少需要保留一位管理员。")
+    except sqlite3.IntegrityError as error:
+        raise MemberValidationError("该邮箱已关联到其他成员档案。") from error
     return member
 
 
@@ -150,21 +240,46 @@ def list_members(database_path: Path, *, query: str = "", limit: int = 100) -> l
 
 
 def update_member(database_path: Path, member_id: str, value: Any) -> dict[str, Any]:
-    existing = get_member(database_path, member_id)
-    if existing is None:
-        raise MemberNotFoundError(member_id)
     if not isinstance(value, dict):
         raise MemberValidationError("家庭成员必须是 JSON 对象。")
-    member = normalize_member({**existing, **value, "id": member_id}, existing=existing)
-    with sqlite3.connect(database_path) as connection:
-        _write_member(connection, member)
+    initialize_member_store(database_path)
+    try:
+        with sqlite3.connect(database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT data FROM members WHERE id = ?", (member_id,)).fetchone()
+            if row is None:
+                raise MemberNotFoundError(member_id)
+            existing = json.loads(row[0])
+            member = normalize_member({**existing, **value, "id": member_id}, existing=existing)
+            if existing.get("role", "readonly") == "admin" and member["role"] != "admin":
+                if _effective_admin_count(connection) <= 1:
+                    raise LastAdminMemberError("至少需要保留一位管理员。")
+            _write_member(connection, member)
+            pending_admin = _resolve_bootstrap_admin(connection, member["email"])
+            if pending_admin and member["role"] != "admin" and _effective_admin_count(connection) <= 0:
+                raise LastAdminMemberError("至少需要保留一位管理员。")
+    except sqlite3.IntegrityError as error:
+        raise MemberValidationError("该邮箱已关联到其他成员档案。") from error
     return member
 
 
 def delete_member(database_path: Path, member_id: str) -> bool:
     initialize_member_store(database_path)
     with sqlite3.connect(database_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT role FROM members WHERE id = ?", (member_id,)).fetchone()
+        if row is None:
+            return False
+        if row[0] == "admin":
+            if _effective_admin_count(connection) <= 1:
+                raise LastAdminMemberError("至少需要保留一位管理员。")
         cursor = connection.execute("DELETE FROM members WHERE id = ?", (member_id,))
+        if cursor.rowcount:
+            tables = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_identities'"
+            ).fetchone()
+            if tables:
+                connection.execute("DELETE FROM auth_identities WHERE member_id = ?", (member_id,))
     return cursor.rowcount > 0
 
 

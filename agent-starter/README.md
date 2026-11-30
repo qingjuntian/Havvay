@@ -280,26 +280,57 @@ node retries on provider failure up to `LANGGRAPH_MAX_MODEL_ATTEMPTS`
 
 ## Index documents into Qdrant
 
-The retriever reads the `agent_docs` collection. Index `.txt` and `.md` files
-from `data/docs` with the web service's Compose-network connection to Qdrant:
+Document indexing and query-time retrieval use the same dedicated embedding
+configuration. Set `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`, and the exact
+`EMBEDDING_DIMENSION` in `.env`; set `EMBEDDING_API_BASE` for an
+OpenAI-compatible endpoint. These settings are independent of
+`MODEL_PROVIDER`, `MOONSHOT_API_KEY`, and the chat model. Embedding failures or
+dimension mismatches stop indexing instead of producing pseudo-vectors.
+
+Start Qdrant, then index general `.txt` and `.md` files into `agent_docs`:
 
 ```bash
+docker compose up -d qdrant
 docker compose exec web python scripts/index_docs.py --dir data/docs
 ```
 
-To replace the collection contents instead of upserting into the existing
-collection, add `--recreate`:
+### Insurance PDFs
+
+The insurance indexer reads PDFs recursively from `../ff/data` by default. It
+posts each PDF to FF's local extractor (`/extract-pdf`, or the token-protected
+`/api/internal/extract-pdf` when `FF_AGENT_TOKEN` is configured), which uses
+PDFKit and Vision OCR and returns page-preserving text. The Agent redacts
+national ID and mobile numbers, chunks each page, creates embeddings in batches, and upserts
+the results into the configured `INSURANCE_CONTRACTS_COLLECTION` collection
+(`insurance_contracts` by default). Reindexing a
+changed file removes stale chunks for that source. FF must be running, and its
+address must be set as `FF_BASE_URL` in `.env`.
+
+For baoview uploads, FF extracts once and sends page-preserving text plus
+source metadata to the authenticated `PUT /internal/documents/{document_id}`
+endpoint. The Agent does not receive or re-extract the original PDF; it
+redacts national ID and mobile numbers, embeds the chunks, and upserts them by
+document ID. Indexing uses the dedicated
+`INSURANCE_CONTRACTS_COLLECTION`; the retriever automatically includes that
+collection alongside `QDRANT_COLLECTIONS`. FF and Agent must share `FF_AGENT_TOKEN`;
+Agent must also have `FF_BASE_URL` set to the FF service address.
+
+Run the indexer from the `agent-starter` project directory on the Mac host so
+it can reach both FF at `127.0.0.1:8765` and the Compose-published Qdrant port:
 
 ```bash
-docker compose exec web python scripts/index_docs.py \
-  --dir data/docs \
-  --recreate
+docker compose up -d qdrant
+.venv/bin/python scripts/index_pdfs.py --dir ../ff/data
 ```
 
-When running the script outside Docker, set `QDRANT_HOST=127.0.0.1` and use
-the host-published Qdrant port `6333`. The script uses provider embeddings when
-an embedding-capable API key is configured and otherwise uses deterministic
-local embeddings. Qdrant data persists in the `qdrant-data` Compose volume.
+The retriever searches the collections in `QDRANT_COLLECTIONS` and always
+includes `INSURANCE_CONTRACTS_COLLECTION` (defaults: `agent_docs` and
+`insurance_contracts`). PDF content is sent to the configured embedding
+service as text; review that
+provider's data-handling terms before indexing private contracts. Changing the
+embedding model or dimension requires a new, empty collection and reindexing;
+vectors from different models must not be mixed. Qdrant data persists in the
+`qdrant-data` Compose volume.
 
 Interactive requests also pass through a deterministic planner. It splits
 tasks on "then" / "and then" or newlines, routes calculation and search-like
@@ -363,6 +394,24 @@ MODEL_PROVIDER=openai
 OPENAI_API_KEY=...
 OPENAI_API_BASE=https://api.openai.com/v1
 OPENAI_MODEL=gpt-4o-mini
+```
+
+DeepSeek can be selected with:
+
+```text
+MODEL_PROVIDER=deepseek
+DEEPSEEK_API_KEY=...
+DEEPSEEK_API_BASE=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-chat
+```
+
+Any other OpenAI-compatible service can be selected with:
+
+```text
+MODEL_PROVIDER=openai-compatible
+OPENAI_COMPATIBLE_API_KEY=...
+OPENAI_COMPATIBLE_API_BASE=https://your-provider.example/v1
+OPENAI_COMPATIBLE_MODEL=your-model-name
 ```
 
 An optional local Hugging Face pipeline is available with:
