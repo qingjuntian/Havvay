@@ -11,7 +11,7 @@ WORKDIR /app
 COPY requirements-docker.txt ./
 RUN pip install --no-cache-dir -r requirements-docker.txt
 
-COPY server.py auth_store.py policy_store.py member_store.py document_store.py rag_index.py pdf_extract_linux.py ./
+COPY server.py auth_store.py policy_store.py cash_value_store.py member_store.py document_store.py rag_index.py pdf_extract_linux.py ./
 COPY index.html app.js styles.css ./
 RUN mkdir -p /app/data
 
