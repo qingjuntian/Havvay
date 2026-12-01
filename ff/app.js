@@ -7,9 +7,16 @@
   var PAYOUT_FREQUENCY_LABELS = { yearly: '每年', 'half-yearly': '每半年', quarterly: '每季度', monthly: '每月', once: '一次性' };
   var policies = readPolicies();
   var policyDocuments = [];
+  var cashValueState = { policyId: '', records: [], projections: [] };
+  var cashValueTimeline = null;
+  var cashValueTimelineError = '';
+  var cashValueTimelineRequestId = 0;
   var members = [];
   var editingMemberId = null;
+  var editingCashValueRecordId = null;
+  var editingCashValueProjectionId = null;
   var editingId = null;
+  var policyFormDirty = false;
   var selectedId = null;
   var uploadPolicyId = '';
   var linkingPolicyId = '';
@@ -481,6 +488,236 @@
     }).join('');
   }
 
+  function compactCashValue(value) {
+    if (value == null) return '未知';
+    var amount = Number(value);
+    if (amount >= 100000000) return (amount / 100000000).toFixed(amount % 100000000 ? 1 : 0) + '亿';
+    if (amount >= 10000) return (amount / 10000).toFixed(amount % 10000 ? 1 : 0) + '万';
+    if (amount >= 1000) return (amount / 1000).toFixed(amount % 1000 ? 1 : 0) + '千';
+    return amount.toLocaleString('zh-CN', { maximumFractionDigits: 0 });
+  }
+
+  function renderCashValueDashboardChart() {
+    var container = document.getElementById('cash-value-timeline-charts');
+    var projectionContainer = document.getElementById('cash-value-projection-timeline-charts');
+    var message = cashValueTimelineError
+      ? '<p class="cash-value-timeline-error">现金价值年度图读取失败：' + escapeHtml(cashValueTimelineError) + '</p>'
+      : '';
+    if (!cashValueTimeline) {
+      container.innerHTML = message || '<div class="cash-value-empty">正在读取现金价值年度数据…</div>';
+      projectionContainer.innerHTML = message || '<div class="cash-value-empty">正在读取已确认的未来预期…</div>';
+      return;
+    }
+    if (!cashValueTimeline.currencies.length) {
+      container.innerHTML = message + '<div class="cash-value-empty">还没有可展示的实际现金价值记录。</div>';
+    } else {
+      container.innerHTML = message + cashValueTimeline.currencies.map(function (series) {
+        var maxAmount = Math.max.apply(null, series.points.map(function (point) {
+          return point.total == null ? 0 : Number(point.total);
+        }));
+        var columns = series.points.map(function (point) {
+          var amount = point.total == null ? null : Number(point.total);
+          var hasUnknown = point.unknownPolicies.length > 0;
+          var noData = amount == null && !hasUnknown;
+          var height = amount == null || !maxAmount ? 0 : Math.max(amount ? 3 : 2, Math.round(amount / maxAmount * 100));
+          var amountLabel = amount == null ? (hasUnknown ? '未知' : '—') : compactCashValue(point.total);
+          var description = point.year + ' 年末 · ' + series.currency + ' · ' +
+            (amount == null ? (hasUnknown ? '现金价值未知' : '暂无记录') : point.total) +
+            ' · 已知 ' + point.policyCount + ' 份' +
+            (hasUnknown ? ' · 未知 ' + point.unknownPolicies.length + ' 份' : '');
+          var content = '<span class="cash-value-timeline-amount">' + escapeHtml(amountLabel) + '</span>' +
+            '<span class="cash-value-timeline-plot"><span class="cash-value-timeline-bar' +
+            (amount != null ? ' has-value' : hasUnknown ? ' unknown' : '') +
+            '" style="--bar-height:' + height + '%"></span></span>' +
+            '<span class="cash-value-timeline-year">' + point.year + '</span>';
+          return noData
+            ? '<div class="cash-value-timeline-column no-data" title="' + escapeHtml(description) + '">' + content + '</div>'
+            : '<button type="button" class="cash-value-timeline-column" data-cash-value-timeline-year="' +
+              point.year + '" data-cash-value-timeline-currency="' + escapeHtml(series.currency) +
+              '" aria-label="' + escapeHtml(description) + '" title="' + escapeHtml(description) + '">' +
+              content + '</button>';
+        }).join('');
+        return '<section class="cash-value-timeline-currency"><h4>' + escapeHtml(series.currency) +
+          ' <span>已知实际现金价值合计 · 未知金额不按 0 计入</span></h4><div class="cash-value-timeline-scroll">' +
+          '<div class="cash-value-timeline-chart" style="--year-count:' + series.points.length + '">' +
+          columns + '</div></div></section>';
+      }).join('');
+    }
+    renderCashValueProjectionTimeline();
+  }
+
+  function renderCashValueProjectionTimeline() {
+    var container = document.getElementById('cash-value-projection-timeline-charts');
+    if (!cashValueTimeline) return;
+    if (!cashValueTimeline.projectionCurrencies.length) {
+      container.innerHTML = '<div class="cash-value-empty">还没有已确认的未来现金价值预期。</div>';
+      return;
+    }
+    container.innerHTML = cashValueTimeline.projectionCurrencies.map(function (series) {
+      var currencyCharts = ['guaranteed', 'non_guaranteed'].map(function (basis) {
+        var label = basis === 'guaranteed' ? '保证' : '非保证';
+        var maxAmount = Math.max.apply(null, series.points.map(function (point) {
+          return point[basis].total == null ? 0 : Number(point[basis].total);
+        }));
+        var columns = series.points.map(function (point) {
+          var bucket = point[basis];
+          var amount = bucket.total == null ? null : Number(bucket.total);
+          var hasUnknown = bucket.unknownPolicies.length > 0;
+          var noData = amount == null && !hasUnknown;
+          var height = amount == null || !maxAmount ? 0 : Math.max(amount ? 3 : 2, Math.round(amount / maxAmount * 100));
+          var amountLabel = amount == null ? (hasUnknown ? '未知' : '—') : compactCashValue(bucket.total);
+          var description = point.year + ' 年 · ' + series.currency + ' · ' + label +
+            '预期 · ' + (amount == null ? (hasUnknown ? '现金价值未知' : '暂无记录') : bucket.total) +
+            ' · 已知 ' + bucket.policyCount + ' 份' +
+            (hasUnknown ? ' · 未知 ' + bucket.unknownPolicies.length + ' 份' : '');
+          var content = '<span class="cash-value-timeline-amount">' + escapeHtml(amountLabel) + '</span>' +
+            '<span class="cash-value-timeline-plot"><span class="cash-value-timeline-bar ' + basis +
+            (amount == null ? (hasUnknown ? ' unknown' : '') : ' has-value') +
+            '" style="--bar-height:' + height + '%"></span></span>' +
+            '<span class="cash-value-timeline-year">' + point.year + '</span>';
+          return noData
+            ? '<div class="cash-value-timeline-column no-data" title="' + escapeHtml(description) + '">' + content + '</div>'
+            : '<button type="button" class="cash-value-timeline-column" data-cash-value-forecast-year="' +
+              point.year + '" data-cash-value-forecast-currency="' + escapeHtml(series.currency) +
+              '" data-cash-value-forecast-basis="' + basis + '" aria-label="' +
+              escapeHtml(description) + '" title="' + escapeHtml(description) + '">' + content + '</button>';
+        }).join('');
+        return '<section class="cash-value-forecast-basis"><h5>' + label +
+          '现金价值</h5><div class="cash-value-timeline-scroll"><div class="cash-value-timeline-chart" style="--year-count:' +
+          series.points.length + '">' + columns + '</div></div></section>';
+      }).join('');
+      return '<section class="cash-value-timeline-currency"><h4>' + escapeHtml(series.currency) +
+        '</h4>' + currencyCharts + '</section>';
+    }).join('');
+  }
+
+  function renderCashValueTimelineBreakdown(currency, year) {
+    var series = cashValueTimeline && cashValueTimeline.currencies.find(function (item) {
+      return item.currency === currency;
+    });
+    var point = series && series.points.find(function (item) {
+      return item.year === year;
+    });
+    var container = document.getElementById('cash-value-timeline-breakdown');
+    if (!point) {
+      container.textContent = '没有找到该年度的现金价值明细。';
+      return;
+    }
+    var known = point.components.map(function (item) {
+      return '<li><button type="button" data-open-cash-value-policy="' + escapeHtml(item.policyId) +
+        '">' + escapeHtml(item.policyName) + '</button><span>' +
+        escapeHtml(formatCashMoney(item.cashValue, currency)) + '</span><small>估值日 ' +
+        escapeHtml(item.valuationDate) + '</small></li>';
+    }).join('');
+    var unknown = point.unknownPolicies.map(function (item) {
+      return '<li><button type="button" data-open-cash-value-policy="' + escapeHtml(item.policyId) +
+        '">' + escapeHtml(item.policyName) + '</button><span>未知</span><small>估值日 ' +
+        escapeHtml(item.valuationDate) + ' · 不回填更早金额</small></li>';
+    }).join('');
+    container.innerHTML = '<h4>' + year + ' 年末 · ' + escapeHtml(currency) +
+      ' · 已知金额合计 ' + escapeHtml(point.total == null ? '未知' : formatCashMoney(point.total, currency)) +
+      '</h4>' + (known || unknown
+        ? '<ul>' + known + unknown + '</ul>'
+        : '<p>该年度没有此币种的实际现金价值记录。</p>');
+  }
+
+  function renderCashValueProjectionBreakdown(currency, year, basis) {
+    var series = cashValueTimeline && cashValueTimeline.projectionCurrencies.find(function (item) {
+      return item.currency === currency;
+    });
+    var point = series && series.points.find(function (item) {
+      return item.year === year;
+    });
+    var bucket = point && point[basis];
+    var container = document.getElementById('cash-value-timeline-breakdown');
+    if (!bucket) {
+      container.textContent = '没有找到该年度的未来预期明细。';
+      return;
+    }
+    var basisLabel = basis === 'guaranteed' ? '保证' : '非保证';
+    var known = bucket.components.map(function (item) {
+      return '<li><button type="button" data-open-cash-value-policy="' + escapeHtml(item.policyId) +
+        '">' + escapeHtml(item.policyName) + '</button><span>' +
+        escapeHtml(formatCashMoney(item.cashValue, currency)) + '</span><small>目标日 ' +
+        escapeHtml(item.targetDate) + ' · 版本演示日 ' + escapeHtml(item.projectionDate) + '</small></li>';
+    }).join('');
+    var unknown = bucket.unknownPolicies.map(function (item) {
+      return '<li><button type="button" data-open-cash-value-policy="' + escapeHtml(item.policyId) +
+        '">' + escapeHtml(item.policyName) + '</button><span>未知</span><small>目标日 ' +
+        escapeHtml(item.targetDate) + ' · 版本演示日 ' + escapeHtml(item.projectionDate) +
+        ' · 该点未记录现金价值</small></li>';
+    }).join('');
+    container.innerHTML = '<h4>' + year + ' 年 · ' + escapeHtml(currency) + ' · ' +
+      basisLabel + '预期合计 ' +
+      escapeHtml(bucket.total == null ? '未知' : formatCashMoney(bucket.total, currency)) +
+      '</h4>' + (known || unknown
+        ? '<ul>' + known + unknown + '</ul>'
+        : '<p>该年度没有此币种和预期基础的有效点。</p>');
+  }
+
+  function renderPolicyCashValueTimeline(policyId) {
+    if (!cashValueTimeline) {
+      return '<div class="cash-value-empty">' +
+        escapeHtml(cashValueTimelineError || '正在读取本保单的年度图表…') + '</div>';
+    }
+    var policyTimeline = cashValueTimeline.policies.find(function (item) {
+      return item.policyId === policyId;
+    });
+    if (!policyTimeline || !policyTimeline.points.length) {
+      return '<div class="cash-value-empty">暂无本保单的实际现金价值年末记录。</div>';
+    }
+    var currencies = Array.from(new Set(policyTimeline.points.map(function (point) {
+      return point.currency;
+    }))).sort();
+    var charts = currencies.map(function (currency) {
+      var points = policyTimeline.points.filter(function (point) {
+        return point.currency === currency;
+      });
+      var maxAmount = Math.max.apply(null, points.map(function (point) {
+        return point.cashValue == null ? 0 : Number(point.cashValue);
+      }));
+      var columns = points.map(function (point) {
+        var amount = point.cashValue == null ? null : Number(point.cashValue);
+        var height = amount == null || !maxAmount ? 0 : Math.max(amount ? 3 : 2, Math.round(amount / maxAmount * 100));
+        var label = amount == null ? '未知' : compactCashValue(point.cashValue);
+        var description = point.year + ' 年末 · ' + currency + ' · ' +
+          (amount == null ? '现金价值未知' : point.cashValue) + ' · 原估值日 ' + point.valuationDate;
+        return '<div class="cash-value-timeline-column' + (amount == null ? ' unknown-column' : '') +
+          '" title="' + escapeHtml(description) + '"><span class="cash-value-timeline-amount">' +
+          escapeHtml(label) + '</span><span class="cash-value-timeline-plot"><span class="cash-value-timeline-bar' +
+          (amount == null ? ' unknown' : ' has-value') + '" style="--bar-height:' + height +
+          '%"></span></span><span class="cash-value-timeline-year">' + point.year + '</span></div>';
+      }).join('');
+      return '<div class="cash-value-timeline-currency"><h5>' + escapeHtml(currency) +
+        '</h5><div class="cash-value-timeline-scroll"><div class="cash-value-timeline-chart policy-cash-value-chart" style="--year-count:' +
+        points.length + '">' + columns + '</div></div></div>';
+    }).join('');
+    return '<section class="policy-cash-value-timeline"><h4 class="cash-value-subheading">实际现金价值年度走势</h4>' +
+      '<p>按每年年末最新实际记录；当年无新记录时沿用此前记录，并注明原估值日期。最新记录金额未知时不回填旧值。</p>' +
+      charts + '</section>';
+  }
+
+  function loadCashValueTimeline() {
+    var requestId = ++cashValueTimelineRequestId;
+    cashValueTimelineError = '';
+    renderCashValueDashboardChart();
+    apiJson('/api/cash-value-timeline').then(function (result) {
+      if (requestId !== cashValueTimelineRequestId) return;
+      cashValueTimeline = result;
+    }).catch(function (error) {
+      if (requestId === cashValueTimelineRequestId) {
+        cashValueTimelineError = error.message || '无法读取年度现金价值数据。';
+      }
+    }).then(function () {
+      if (requestId !== cashValueTimelineRequestId) return;
+      renderCashValueDashboardChart();
+      if (selectedId && cashValueState.policyId === selectedId) {
+        renderCashValueSection('cash-value-section', false);
+        renderCashValueSection('policy-cash-value-section', canManageData);
+      }
+    });
+  }
+
   function updateSummary() {
     var dueSoon = policies.filter(isDueSoon).sort(function (a, b) { return nextPayment(a) - nextPayment(b); });
     var paid = policies.filter(function (policy) { return paymentState(policy).complete; }).length;
@@ -502,6 +739,7 @@
     document.getElementById('due-caption').textContent = dueSoon.length ? '最近一笔 ' + formatDate(nextPayment(dueSoon[0])) : '近期没有缴费安排';
     document.getElementById('paid-count').innerHTML = paid + '<span>份</span>';
     renderPaymentChart();
+    renderCashValueDashboardChart();
   }
 
   function updatePolicyFilterOptions() {
@@ -600,19 +838,55 @@
     toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 2600);
   }
 
+  function activatePolicyTab(name, focusTab) {
+    var tabs = Array.prototype.slice.call(
+      document.querySelectorAll('#policy-dialog [data-policy-tab]')
+    );
+    tabs.forEach(function (tab) {
+      var selected = tab.dataset.policyTab === name;
+      tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      tab.tabIndex = selected ? 0 : -1;
+    });
+    document.querySelectorAll('#policy-dialog [data-policy-tab-panel]').forEach(function (panel) {
+      panel.hidden = panel.dataset.policyTabPanel !== name;
+    });
+    var activeTab = tabs.find(function (tab) { return tab.dataset.policyTab === name; });
+    if (focusTab && activeTab) activeTab.focus();
+    var formBody = document.querySelector('#policy-dialog .form-body');
+    if (formBody) formBody.scrollTop = 0;
+  }
+
+  function closePolicyForm() {
+    if (policyFormDirty && !window.confirm('有尚未保存的保单资料，确定放弃修改并离开吗？')) return;
+    policyFormDirty = false;
+    policyDialog.close();
+  }
+
   function openForm(policy) {
     editingId = policy ? policy.id : null;
+    selectedId = policy ? policy.id : null;
+    policyFormDirty = false;
     form.reset();
     document.getElementById('dialog-title').textContent = policy ? '编辑保单' : '新增保单';
     fields.startDate.value = policy ? policy.startDate || '' : new Date().toISOString().slice(0, 10);
     fields.paidInstallments.value = policy ? policy.paidInstallments : 0;
-    ['name', 'company', 'policyNumber', 'insured', 'type', 'coverage', 'premium', 'frequency', 'termYears', 'paidInstallments', 'coverageEnd', 'beneficiary', 'bonusStart', 'payoutFrequency', 'payoutAmount', 'returnRate', 'notes'].forEach(function (name) {
+    ['name', 'company', 'policyNumber', 'insured', 'type', 'coverage', 'cashValueStatus', 'premium', 'frequency', 'termYears', 'paidInstallments', 'coverageEnd', 'beneficiary', 'bonusStart', 'payoutFrequency', 'payoutAmount', 'returnRate', 'notes'].forEach(function (name) {
       if (policy && policy[name] != null) fields[name].value = policy[name];
     });
     fields.insuredMemberId.value = policy ? policy.insuredMemberId || '' : '';
     fields.autoPaidInstallments.checked = policy ? policy.paidInstallmentsMode === 'auto' : true;
     updatePaidInstallmentEstimate();
     updateAnnuityFields();
+    activatePolicyTab('basic');
+    document.getElementById('policy-cash-value-new-policy').hidden = !!policy;
+    if (policy) {
+      renderPolicyDocumentsForPolicy(policy.id);
+      loadCashValueData(policy.id);
+    } else {
+      cashValueState = { policyId: '', records: [], projections: [] };
+      document.getElementById('policy-cash-value-section').innerHTML = '';
+      renderPolicyDocumentsForPolicy('');
+    }
     policyDialog.showModal();
   }
 
@@ -643,6 +917,396 @@
     return '<div class="detail-field' + (full ? ' full' : '') + '"><div class="detail-label">' + label + '</div><div class="detail-value">' + content + '</div></div>';
   }
 
+  function formatCashMoney(value, currency) {
+    if (value == null || value === '') return '未记录';
+    var parts = String(value).split('.');
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return escapeHtml(currency) + ' ' + parts.join('.');
+  }
+
+  function cashValueStatusLabel(status) {
+    return status === 'available' ? '有现金价值' : status === 'not_available' ? '无现金价值' : '现金价值状态未知';
+  }
+
+  function cashValueSourceLabel(sourceType) {
+    return {
+      manual: '手工记录',
+      insurer_statement: '保险公司对账单',
+      insurer_quotation: '保险公司查询/报价',
+      policy_document: '保单文件',
+      insurer_illustration: '保险公司利益演示',
+      policy_cash_value_table: '保单现金价值表',
+      other: '其他'
+    }[sourceType] || '未注明';
+  }
+
+  function latestRecordsByCurrency(records) {
+    var latest = {};
+    records.forEach(function (record) {
+      var previous = latest[record.currency];
+      if (!previous || record.valuationDate > previous.valuationDate ||
+          (record.valuationDate === previous.valuationDate &&
+            (record.createdAt > previous.createdAt ||
+              (record.createdAt === previous.createdAt && record.id > previous.id)))) {
+        latest[record.currency] = record;
+      }
+    });
+    return Object.keys(latest).sort().map(function (currency) {
+      return latest[currency];
+    });
+  }
+
+  function linkedCashValueDocuments(policyId, selectedDocumentId) {
+    var documents = policyDocuments.filter(function (document) {
+      return (document.policyIds || []).indexOf(policyId) >= 0 ||
+        document.id === selectedDocumentId;
+    });
+    return '<option value="">不关联</option>' + documents.map(function (document) {
+      return '<option value="' + escapeHtml(document.id) + '"' +
+        (document.id === selectedDocumentId ? ' selected' : '') + '>' +
+        escapeHtml(document.filename) + '</option>';
+    }).join('');
+  }
+
+  function renderCashValueSection(containerId, editable) {
+    var container = document.getElementById(containerId);
+    if (!container || cashValueState.policyId !== selectedId) return;
+    var policy = policies.find(function (item) { return item.id === selectedId; });
+    if (!policy) return;
+    var records = cashValueState.records;
+    var latestActualRecords = latestRecordsByCurrency(records);
+    var projections = cashValueState.projections;
+    function actualValueCard(title, field) {
+      var values = latestActualRecords.length
+        ? latestActualRecords.map(function (record) {
+          var missing = record[field] == null;
+          return '<div class="cash-value-latest-entry"><strong>' +
+            formatCashMoney(record[field], record.currency) + '</strong><small>' +
+            escapeHtml(record.currency) + ' · 估值日 ' + escapeHtml(record.valuationDate) +
+            (missing ? ' · 此估值日未记录该值，不继承早期金额' : '') +
+            '</small></div>';
+        }).join('')
+        : '<strong>未录入</strong><small>暂无记录，不按 0 处理</small>';
+      return '<div class="cash-value-card"><span>' + title + '</span>' +
+        values + '</div>';
+    }
+    var latestConfirmed = projections.find(function (projection) {
+      return projection.status === 'confirmed';
+    });
+    var latestConfirmedPoint = latestConfirmed && latestConfirmed.points.length
+      ? latestConfirmed.points[latestConfirmed.points.length - 1] : null;
+    var latestProjectionValues = latestConfirmedPoint
+      ? latestConfirmed.points.filter(function (point) {
+        return point.targetDate === latestConfirmedPoint.targetDate;
+      }).map(function (point) {
+        var basis = point.projectionBasis === 'guaranteed' ? '保证' : '非保证';
+        var values = [];
+        if (point.cashValue != null) values.push('现金 ' + formatCashMoney(point.cashValue, latestConfirmed.currency));
+        if (point.surrenderValue != null) values.push('退保 ' + formatCashMoney(point.surrenderValue, latestConfirmed.currency));
+        return basis + ' ' + values.join(' / ');
+      }).join(' · ') : '';
+    var projectionSummary = latestConfirmed
+      ? {
+        currency: latestConfirmed.currency,
+        projectionDate: latestConfirmed.projectionDate,
+        summary: latestProjectionValues || latestConfirmed.points.length + ' 个预期值点'
+      }
+      : null;
+    var projectionCard = '<div class="cash-value-card projected"><span>最新已确认的未来现金价值预期</span><strong>' +
+      (projectionSummary ? escapeHtml(projectionSummary.currency) + ' · ' +
+        escapeHtml(projectionSummary.summary) : '暂无已确认的未来现金价值预期') +
+      '</strong><small>' + (projectionSummary
+        ? '演示日期 · ' + escapeHtml(projectionSummary.projectionDate) + ' · 不计入当前资产'
+        : '未来现金价值预期与实际记录分开展示') + '</small></div>';
+    var actualRows = records.length ? records.map(function (record) {
+      var sourceDocument = policyDocuments.find(function (document) {
+        return document.id === record.sourceDocumentId;
+      });
+      var source = record.sourceDocumentId
+        ? (sourceDocument
+          ? '<a href="/api/policy-documents/' + encodeURIComponent(sourceDocument.id) +
+            '/file">' + escapeHtml(sourceDocument.filename) + '</a>'
+          : '关联文档')
+        : '—';
+      return '<tr><td>' + escapeHtml(record.valuationDate) + '</td><td>' +
+        escapeHtml(record.currency) + '</td><td>' +
+        formatCashMoney(record.cashValue, record.currency) + '</td><td>' +
+        formatCashMoney(record.surrenderValue, record.currency) + '</td><td>' +
+        escapeHtml(cashValueSourceLabel(record.sourceType)) + ' · ' + source +
+        (record.notes ? '<small>' + escapeHtml(record.notes) + '</small>' : '') +
+        '</td>' + (editable
+          ? '<td><button type="button" class="text-button" data-edit-cash-value="' +
+            escapeHtml(record.id) + '">编辑</button></td>'
+          : '') + '</tr>';
+    }).join('') : '<tr><td colspan="' + (editable ? '6' : '5') +
+      '"><div class="cash-value-empty">还没有实际现金价值记录；状态为“未知”不代表没有现金价值。</div></td></tr>';
+    var projectionCards = projections.length ? projections.map(function (projection) {
+      var statusLabel = projection.status === 'confirmed' ? '已确认' :
+        projection.status === 'superseded' ? '已替代' : '草稿';
+      var points = projection.points.map(function (point) {
+        return '<tr><td>' + escapeHtml(point.targetDate) + '</td><td>' +
+          (point.policyYear == null ? '—' : escapeHtml(point.policyYear)) + '</td><td>' +
+          (point.projectionBasis === 'guaranteed' ? '保证' : '非保证') + '</td><td>' +
+          formatCashMoney(point.cashValue, projection.currency) + '</td><td>' +
+          formatCashMoney(point.surrenderValue, projection.currency) + '</td></tr>';
+      }).join('');
+      var actions = '';
+      if (editable && projection.status === 'draft') {
+        actions = '<button type="button" class="text-button" data-edit-cash-projection="' +
+          escapeHtml(projection.id) + '">编辑草稿</button> <button type="button" class="text-button" data-confirm-cash-projection="' +
+          escapeHtml(projection.id) + '">确认</button> <button type="button" class="text-button" data-supersede-cash-projection="' +
+          escapeHtml(projection.id) + '">标记为已替代</button>';
+      } else if (editable && projection.status === 'confirmed') {
+        actions = '<button type="button" class="text-button" data-supersede-cash-projection="' +
+          escapeHtml(projection.id) + '">标记为已替代</button>';
+      }
+      return '<article class="cash-value-projection"><div class="cash-value-projection-head"><div><strong>' +
+        escapeHtml(cashValueSourceLabel(projection.sourceType)) + ' · ' +
+        escapeHtml(projection.currency) + '</strong><small>演示日期 ' +
+        escapeHtml(projection.projectionDate) + (projection.sourceDocumentId
+          ? ' · 已关联来源文档' : '') + (projection.notes
+          ? ' · ' + escapeHtml(projection.notes) : '') +
+        '</small></div><div><span class="cash-value-badge ' +
+        (projection.status === 'confirmed' ? 'confirmed' :
+          projection.status === 'superseded' ? 'superseded' : '') + '">' +
+        statusLabel + '</span> ' + actions + '</div></div>' +
+        (points ? '<div class="cash-value-table-wrap"><table class="cash-value-table"><thead><tr><th>目标日期</th><th>保单年度</th><th>演示基础</th><th>现金价值</th><th>退保价值</th></tr></thead><tbody>' +
+          points + '</tbody></table></div>' : '<div class="cash-value-empty">此预期版本尚无预期值点。</div>') +
+        '<p class="cash-value-disclaimer">非保证利益为基于假设的估算，并非保证给付。未来现金价值预期不计入当前资产。</p></article>';
+    }).join('') : '<div class="cash-value-empty">还没有未来现金价值预期。</div>';
+    container.innerHTML =
+      '<p class="cash-value-status-note">现金价值状态：' +
+      escapeHtml(cashValueStatusLabel(policy.cashValueStatus)) +
+      '。状态表示保单是否具有现金价值，不代表已录入金额。</p>' +
+      '<div class="cash-value-overview">' +
+      actualValueCard('最新实际现金价值', 'cashValue') +
+      actualValueCard('最新实际退保价值', 'surrenderValue') +
+      projectionCard + '</div>' +
+      renderPolicyCashValueTimeline(policy.id) +
+      (editable ? '<div class="cash-value-section-actions"><button type="button" class="button button-outline" data-add-cash-value>新增实际记录</button><button type="button" class="button button-outline" data-add-cash-projection>新增未来现金价值预期</button></div>' : '') +
+      '<h4 class="cash-value-subheading">实际历史记录</h4>' +
+      '<div class="cash-value-table-wrap"><table class="cash-value-table"><thead><tr><th>估值日期</th><th>币种</th><th>现金价值</th><th>退保价值</th><th>来源 / 备注</th>' +
+      (editable ? '<th>操作</th>' : '') + '</tr></thead><tbody>' +
+      actualRows + '</tbody></table></div>' +
+      '<h4 class="cash-value-subheading">未来现金价值预期版本 <span>仅供参考，不计入当前资产</span></h4>' +
+      projectionCards;
+  }
+
+  function loadCashValueData(policyId) {
+    cashValueState = { policyId: policyId, records: [], projections: [] };
+    [document.getElementById('cash-value-section'),
+      document.getElementById('policy-cash-value-section')].forEach(function (container) {
+      if (container) container.innerHTML = '<div class="cash-value-empty">正在读取现金价值记录…</div>';
+    });
+    Promise.all([
+      apiJson('/api/policies/' + encodeURIComponent(policyId) + '/cash-values'),
+      apiJson('/api/policies/' + encodeURIComponent(policyId) + '/cash-value-projections')
+    ]).then(function (results) {
+      if (selectedId !== policyId) return;
+      cashValueState.records = results[0].records || [];
+      cashValueState.projections = results[1].projections || [];
+      renderCashValueSection('cash-value-section', false);
+      renderCashValueSection('policy-cash-value-section', canManageData);
+    }).catch(function (error) {
+      if (selectedId === policyId) {
+        [document.getElementById('cash-value-section'),
+          document.getElementById('policy-cash-value-section')].forEach(function (container) {
+          if (container) {
+            container.innerHTML = '<div class="cash-value-empty">' +
+              escapeHtml(error.message || '无法读取现金价值记录。') + '</div>';
+          }
+        });
+      }
+    });
+  }
+
+  function setCurrencyOption(select, currency) {
+    if (!currency) return;
+    var exists = Array.prototype.some.call(select.options, function (option) {
+      return option.value === currency;
+    });
+    if (!exists) select.add(new Option(currency, currency));
+    select.value = currency;
+  }
+
+  function openCashValueRecordForm(record) {
+    var cashForm = document.getElementById('cash-value-record-form');
+    editingCashValueRecordId = record ? record.id : null;
+    cashForm.reset();
+    cashForm.elements.valuationDate.value = record ? record.valuationDate :
+      new Date().toISOString().slice(0, 10);
+    cashForm.elements.cashValue.value = record && record.cashValue != null
+      ? record.cashValue : '';
+    cashForm.elements.surrenderValue.value = record && record.surrenderValue != null
+      ? record.surrenderValue : '';
+    cashForm.elements.sourceType.value = record ? record.sourceType : 'manual';
+    cashForm.elements.notes.value = record ? record.notes || '' : '';
+    setCurrencyOption(cashForm.elements.currency, record ? record.currency : 'CNY');
+    cashForm.elements.sourceDocumentId.innerHTML =
+      linkedCashValueDocuments(selectedId, record ? record.sourceDocumentId : '');
+    document.getElementById('cash-value-record-title').textContent =
+      record ? '编辑实际现金价值' : '新增实际现金价值';
+    document.getElementById('cash-value-record-error').textContent = '';
+    document.getElementById('cash-value-record-dialog').showModal();
+  }
+
+  function saveCashValueRecord(event) {
+    event.preventDefault();
+    var cashForm = document.getElementById('cash-value-record-form');
+    if (!cashForm.reportValidity()) return;
+    var cashValue = cashForm.elements.cashValue.value.trim();
+    var surrenderValue = cashForm.elements.surrenderValue.value.trim();
+    var errorMessage = document.getElementById('cash-value-record-error');
+    if (!cashValue && !surrenderValue) {
+      errorMessage.textContent = '现金价值和退保价值至少填写一项。';
+      return;
+    }
+    var submit = cashForm.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    errorMessage.textContent = '';
+    var payload = {
+      valuationDate: cashForm.elements.valuationDate.value,
+      currency: cashForm.elements.currency.value,
+      cashValue: cashValue || null,
+      surrenderValue: surrenderValue || null,
+      sourceType: cashForm.elements.sourceType.value,
+      sourceDocumentId: cashForm.elements.sourceDocumentId.value || null,
+      notes: cashForm.elements.notes.value.trim() || null
+    };
+    apiJson(editingCashValueRecordId
+      ? '/api/cash-value-records/' + encodeURIComponent(editingCashValueRecordId)
+      : '/api/policies/' + encodeURIComponent(selectedId) + '/cash-values', {
+      method: editingCashValueRecordId ? 'PATCH' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ record: payload })
+    }).then(function () {
+      document.getElementById('cash-value-record-dialog').close();
+      showToast(editingCashValueRecordId ? '实际记录已更新。' : '实际记录已保存。');
+      loadCashValueTimeline();
+      loadCashValueData(selectedId);
+    }).catch(function (error) {
+      errorMessage.textContent = error.message || '保存实际记录失败。';
+    }).finally(function () {
+      submit.disabled = false;
+    });
+  }
+
+  function addCashValueProjectionPoint(point) {
+    var value = point || {};
+    document.getElementById('cash-value-projection-points').insertAdjacentHTML(
+      'beforeend',
+      '<tr><td><input name="targetDate" type="date" required value="' +
+      escapeHtml(value.targetDate || '') + '"></td><td><input name="policyYear" type="number" min="1" step="1" value="' +
+      escapeHtml(value.policyYear == null ? '' : value.policyYear) + '"></td><td><select name="projectionBasis"><option value="guaranteed">保证</option><option value="non_guaranteed">非保证</option></select></td><td><input name="cashValue" type="text" inputmode="decimal" value="' +
+      escapeHtml(value.cashValue == null ? '' : value.cashValue) + '"></td><td><input name="surrenderValue" type="text" inputmode="decimal" value="' +
+      escapeHtml(value.surrenderValue == null ? '' : value.surrenderValue) + '"></td><td><input name="notes" type="text" maxlength="240" value="' +
+      escapeHtml(value.notes || '') + '"></td><td><button type="button" class="remove-cash-value-point" aria-label="删除此行">×</button></td></tr>'
+    );
+    if (value.projectionBasis) {
+      var row = document.getElementById('cash-value-projection-points').lastElementChild;
+      row.querySelector('[name="projectionBasis"]').value = value.projectionBasis;
+    }
+  }
+
+  function openCashValueProjectionForm(projection) {
+    var projectionForm = document.getElementById('cash-value-projection-form');
+    editingCashValueProjectionId = projection ? projection.id : null;
+    projectionForm.reset();
+    projectionForm.elements.projectionDate.value = projection ? projection.projectionDate :
+      new Date().toISOString().slice(0, 10);
+    projectionForm.elements.sourceType.value = projection
+      ? projection.sourceType : 'insurer_illustration';
+    projectionForm.elements.notes.value = projection ? projection.notes || '' : '';
+    setCurrencyOption(projectionForm.elements.currency, projection ? projection.currency : 'CNY');
+    projectionForm.elements.sourceDocumentId.innerHTML =
+      linkedCashValueDocuments(selectedId, projection ? projection.sourceDocumentId : '');
+    var points = document.getElementById('cash-value-projection-points');
+    points.innerHTML = '';
+    (projection && projection.points.length ? projection.points : [{}]).forEach(
+      addCashValueProjectionPoint
+    );
+    document.getElementById('cash-value-projection-title').textContent =
+      projection ? '编辑未来价值草稿' : '新增未来价值演示';
+    document.getElementById('cash-value-projection-error').textContent = '';
+    document.getElementById('cash-value-projection-dialog').showModal();
+  }
+
+  function saveCashValueProjection(event) {
+    event.preventDefault();
+    var projectionForm = document.getElementById('cash-value-projection-form');
+    if (!projectionForm.reportValidity()) return;
+    var errorMessage = document.getElementById('cash-value-projection-error');
+    var rows = Array.prototype.slice.call(
+      document.getElementById('cash-value-projection-points').querySelectorAll('tr')
+    );
+    if (!rows.length) {
+      errorMessage.textContent = '未来现金价值预期至少需要一个预期值点。';
+      return;
+    }
+    var points = rows.map(function (row) {
+      return {
+        targetDate: row.querySelector('[name="targetDate"]').value,
+        policyYear: row.querySelector('[name="policyYear"]').value || null,
+        projectionBasis: row.querySelector('[name="projectionBasis"]').value,
+        cashValue: row.querySelector('[name="cashValue"]').value.trim() || null,
+        surrenderValue: row.querySelector('[name="surrenderValue"]').value.trim() || null,
+        notes: row.querySelector('[name="notes"]').value.trim() || null
+      };
+    });
+    var submit = projectionForm.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    errorMessage.textContent = '';
+    var payload = {
+      projectionDate: projectionForm.elements.projectionDate.value,
+      currency: projectionForm.elements.currency.value,
+      sourceType: projectionForm.elements.sourceType.value,
+      sourceDocumentId: projectionForm.elements.sourceDocumentId.value || null,
+      notes: projectionForm.elements.notes.value.trim() || null,
+      points: points
+    };
+    apiJson(editingCashValueProjectionId
+      ? '/api/cash-value-projections/' + encodeURIComponent(editingCashValueProjectionId)
+      : '/api/policies/' + encodeURIComponent(selectedId) + '/cash-value-projections', {
+      method: editingCashValueProjectionId ? 'PATCH' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projection: payload })
+    }).then(function () {
+      document.getElementById('cash-value-projection-dialog').close();
+      showToast(editingCashValueProjectionId ? '未来现金价值预期草稿已更新。' : '未来现金价值预期已保存为草稿。');
+      loadCashValueData(selectedId);
+    }).catch(function (error) {
+      errorMessage.textContent = error.message || '保存未来现金价值预期失败。';
+    }).finally(function () {
+      submit.disabled = false;
+    });
+  }
+
+  function confirmCashValueProjection(projectionId) {
+    if (!window.confirm('确认此未来现金价值预期？确认后不能修改金额，后续请创建新版本。')) return;
+    apiJson('/api/cash-value-projections/' + encodeURIComponent(projectionId) + '/confirm', {
+      method: 'POST'
+    }).then(function () {
+      showToast('未来现金价值预期已确认。');
+      loadCashValueData(selectedId);
+    }).catch(function (error) {
+      showToast(error.message || '确认未来现金价值预期失败。');
+    });
+  }
+
+  function supersedeCashValueProjection(projectionId) {
+    if (!window.confirm('将此未来现金价值预期标记为已替代？原始预期数据会保留。')) return;
+    apiJson('/api/cash-value-projections/' + encodeURIComponent(projectionId), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'superseded' })
+    }).then(function () {
+      showToast('未来现金价值预期已标记为已替代。');
+      loadCashValueData(selectedId);
+    }).catch(function (error) {
+      showToast(error.message || '更新未来现金价值预期状态失败。');
+    });
+  }
+
   function openDetails(policy) {
     if (!policy) return;
     selectedId = policy.id;
@@ -667,27 +1331,21 @@
       (policy.type === '年金险' ? detailRow('领取频次', PAYOUT_FREQUENCY_LABELS[policy.payoutFrequency] || '未填写') + detailRow('每次领取额度', policy.payoutAmount !== '' && policy.payoutAmount != null ? money(policy.payoutAmount) : '未填写') : '') +
       detailRow('记录的预期收益率', policy.returnRate !== '' && policy.returnRate != null ? policy.returnRate + '%（仅供记录，非收益承诺）' : '未填写') +
       detailRow('给家人的备注', policy.notes, true) + '</div></section>' +
+      '<section class="detail-group"><h3>现金价值</h3><div id="cash-value-section" aria-live="polite"></div></section>' +
       '<section class="detail-group"><h3>关联条款</h3>' +
-      '<div id="policy-detail-documents" class="policy-detail-documents"></div>' +
-      (canManageData
-        ? '<div class="policy-document-actions"><button type="button" class="button button-outline" data-manage-policy-documents="' + escapeHtml(policy.id) + '">关联已有条款</button><button type="button" class="button button-primary" data-upload-policy-document="' + escapeHtml(policy.id) + '">上传条款 PDF</button></div>'
-        : '') +
-      '</section>';
+      '<div id="policy-detail-documents" class="policy-detail-documents"></div></section>';
     renderPolicyDocumentsForPolicy(policy.id);
+    loadCashValueData(policy.id);
     detailDialog.showModal();
   }
 
   function renderPolicyDocumentsForPolicy(policyId) {
-    var container = document.getElementById('policy-detail-documents');
-    if (!container) return;
+    var detailContainer = document.getElementById('policy-detail-documents');
+    var editorContainer = document.getElementById('policy-editor-documents');
     var linked = policyDocuments.filter(function (item) {
       return (item.policyIds || []).indexOf(policyId) >= 0;
     });
-    if (!linked.length) {
-      container.innerHTML = '<div class="detail-field"><div class="detail-value subtle">尚未关联产品条款。</div></div>';
-      return;
-    }
-    container.innerHTML = linked.map(function (item) {
+    var documentsHtml = linked.length ? linked.map(function (item) {
       var indexStatus = item.indexStatus === 'indexed'
         ? 'Agent 已索引：' + (item.indexCollection || '知识库')
         : item.indexStatus === 'pending'
@@ -696,7 +1354,15 @@
       return '<div class="policy-detail-document"><a href="/api/policy-documents/' + encodeURIComponent(item.id) + '/file">' +
         escapeHtml(item.filename) + '</a><small>' + escapeHtml(item.pageCount) + ' 页 · ' +
         escapeHtml(indexStatus) + '</small></div>';
-    }).join('');
+    }).join('') : '<div class="detail-field"><div class="detail-value subtle">尚未关联产品条款。</div></div>';
+    if (detailContainer) detailContainer.innerHTML = documentsHtml;
+    if (editorContainer) {
+      editorContainer.innerHTML = documentsHtml + (policyId && canManageData
+        ? '<div class="policy-document-actions"><button type="button" class="button button-outline" data-manage-policy-documents="' +
+          escapeHtml(policyId) + '">关联已有条款</button><button type="button" class="button button-primary" data-upload-policy-document="' +
+          escapeHtml(policyId) + '">上传条款 PDF</button></div>'
+        : '');
+    }
   }
 
   function renderSelectedPolicyDocuments() {
@@ -713,6 +1379,7 @@
       premium: Number(fields.premium.value), frequency: fields.frequency.value, startDate: fields.startDate.value,
       termYears: Number(fields.termYears.value), paidInstallments: Number(fields.paidInstallments.value),
       paidInstallmentsMode: fields.autoPaidInstallments.checked ? 'auto' : 'manual',
+      cashValueStatus: fields.cashValueStatus.value,
       coverageEnd: fields.coverageEnd.value, beneficiary: fields.beneficiary.value.trim(), bonusStart: fields.bonusStart.value,
       payoutFrequency: fields.payoutFrequency.value, payoutAmount: fields.payoutAmount.value,
       returnRate: fields.returnRate.value, notes: fields.notes.value.trim()
@@ -729,7 +1396,9 @@
       else policies.unshift(result.policy);
       persist();
       render();
+      loadCashValueTimeline();
       renderMembers();
+      policyFormDirty = false;
       policyDialog.close();
       showToast(index >= 0 ? '保单信息已更新。' : '保单已保存到本机数据库。');
     }).catch(function (error) {
@@ -1128,8 +1797,8 @@
     }).catch(function (error) { showToast(error.message || '删除成员失败。'); });
   });
 
-  document.getElementById('close-dialog').addEventListener('click', function () { policyDialog.close(); });
-  document.getElementById('cancel-dialog').addEventListener('click', function () { policyDialog.close(); });
+  document.getElementById('close-dialog').addEventListener('click', closePolicyForm);
+  document.getElementById('cancel-dialog').addEventListener('click', closePolicyForm);
   uploadPolicyDocumentButton.addEventListener('click', function () {
     uploadPolicyId = '';
     policyDocumentFile.click();
@@ -1140,7 +1809,43 @@
     uploadPolicyId = '';
     uploadPolicyDocument(file, policyId);
   });
-  document.getElementById('detail-content').addEventListener('click', function (event) {
+  form.addEventListener('click', function (event) {
+    var addCashValue = event.target.closest('[data-add-cash-value]');
+    if (addCashValue) {
+      openCashValueRecordForm(null);
+      return;
+    }
+    var editCashValue = event.target.closest('[data-edit-cash-value]');
+    if (editCashValue) {
+      var record = cashValueState.records.find(function (item) {
+        return item.id === editCashValue.dataset.editCashValue;
+      });
+      if (record) openCashValueRecordForm(record);
+      return;
+    }
+    var addProjection = event.target.closest('[data-add-cash-projection]');
+    if (addProjection) {
+      openCashValueProjectionForm(null);
+      return;
+    }
+    var editProjection = event.target.closest('[data-edit-cash-projection]');
+    if (editProjection) {
+      var projection = cashValueState.projections.find(function (item) {
+        return item.id === editProjection.dataset.editCashProjection;
+      });
+      if (projection && projection.status === 'draft') openCashValueProjectionForm(projection);
+      return;
+    }
+    var confirmProjection = event.target.closest('[data-confirm-cash-projection]');
+    if (confirmProjection) {
+      confirmCashValueProjection(confirmProjection.dataset.confirmCashProjection);
+      return;
+    }
+    var supersedeProjection = event.target.closest('[data-supersede-cash-projection]');
+    if (supersedeProjection) {
+      supersedeCashValueProjection(supersedeProjection.dataset.supersedeCashProjection);
+      return;
+    }
     var manage = event.target.closest('[data-manage-policy-documents]');
     if (manage) {
       openPolicyDocumentLinkDialog(manage.dataset.managePolicyDocuments);
@@ -1155,6 +1860,27 @@
   document.getElementById('close-policy-document-link-dialog').addEventListener('click', function () {
     policyDocumentLinkDialog.close();
   });
+  document.getElementById('close-cash-value-record-dialog').addEventListener('click', function () {
+    document.getElementById('cash-value-record-dialog').close();
+  });
+  document.getElementById('cancel-cash-value-record-dialog').addEventListener('click', function () {
+    document.getElementById('cash-value-record-dialog').close();
+  });
+  document.getElementById('cash-value-record-form').addEventListener('submit', saveCashValueRecord);
+  document.getElementById('close-cash-value-projection-dialog').addEventListener('click', function () {
+    document.getElementById('cash-value-projection-dialog').close();
+  });
+  document.getElementById('cancel-cash-value-projection-dialog').addEventListener('click', function () {
+    document.getElementById('cash-value-projection-dialog').close();
+  });
+  document.getElementById('cash-value-projection-form').addEventListener('submit', saveCashValueProjection);
+  document.getElementById('add-cash-value-point').addEventListener('click', function () {
+    addCashValueProjectionPoint();
+  });
+  document.getElementById('cash-value-projection-points').addEventListener('click', function (event) {
+    var remove = event.target.closest('.remove-cash-value-point');
+    if (remove) remove.closest('tr').remove();
+  });
   document.getElementById('cancel-policy-document-links').addEventListener('click', function () {
     policyDocumentLinkDialog.close();
   });
@@ -1166,7 +1892,24 @@
     if (extractionButton) reextractPolicyDocument(extractionButton.dataset.extractDocument);
   });
   document.getElementById('close-detail').addEventListener('click', function () { detailDialog.close(); });
+  var pendingInvalidTabChange = false;
+  form.addEventListener('invalid', function (event) {
+    if (pendingInvalidTabChange) return;
+    var panel = event.target.closest('[data-policy-tab-panel]');
+    if (panel) {
+      pendingInvalidTabChange = true;
+      activatePolicyTab(panel.dataset.policyTabPanel);
+      window.setTimeout(function () { pendingInvalidTabChange = false; }, 0);
+    }
+  }, true);
+  form.addEventListener('input', function () { policyFormDirty = true; });
+  form.addEventListener('change', function () { policyFormDirty = true; });
   form.addEventListener('submit', saveForm);
+  policyDialog.addEventListener('cancel', function (event) {
+    if (!policyFormDirty) return;
+    event.preventDefault();
+    closePolicyForm();
+  });
   fields.type.addEventListener('change', updateAnnuityFields);
   fields.autoPaidInstallments.addEventListener('change', updatePaidInstallmentEstimate);
   ['startDate', 'frequency', 'termYears'].forEach(function (name) {
@@ -1189,6 +1932,7 @@
       policies = policies.filter(function (policy) { return policy.id !== selectedId; });
       persist();
       render();
+      loadCashValueTimeline();
       renderMembers();
       detailDialog.close();
       showToast('保单档案已删除。');
@@ -1207,6 +1951,57 @@
     render();
     var policySection = document.getElementById('policies');
     window.scrollTo({ top: window.scrollY + policySection.getBoundingClientRect().top, behavior: 'instant' });
+  });
+  document.getElementById('cash-value-timeline-charts').addEventListener('click', function (event) {
+    var column = event.target.closest('[data-cash-value-timeline-year]');
+    if (column) {
+      renderCashValueTimelineBreakdown(
+        column.dataset.cashValueTimelineCurrency,
+        Number(column.dataset.cashValueTimelineYear)
+      );
+    }
+  });
+  document.getElementById('cash-value-projection-timeline-charts').addEventListener('click', function (event) {
+    var column = event.target.closest('[data-cash-value-forecast-year]');
+    if (column) {
+      renderCashValueProjectionBreakdown(
+        column.dataset.cashValueForecastCurrency,
+        Number(column.dataset.cashValueForecastYear),
+        column.dataset.cashValueForecastBasis
+      );
+    }
+  });
+  document.getElementById('cash-value-timeline-breakdown').addEventListener('click', function (event) {
+    var policyButton = event.target.closest('[data-open-cash-value-policy]');
+    if (policyButton) {
+      openDetails(policies.find(function (policy) {
+        return policy.id === policyButton.dataset.openCashValuePolicy;
+      }));
+    }
+  });
+  var policyTabList = document.getElementById('policy-tab-list');
+  policyTabList.addEventListener('click', function (event) {
+    var tab = event.target.closest('[data-policy-tab]');
+    if (tab) activatePolicyTab(tab.dataset.policyTab);
+  });
+  policyTabList.addEventListener('keydown', function (event) {
+    var tabs = Array.prototype.slice.call(policyTabList.querySelectorAll('[data-policy-tab]'));
+    var currentIndex = tabs.indexOf(event.target.closest('[data-policy-tab]'));
+    if (currentIndex < 0) return;
+    var nextIndex = currentIndex;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (currentIndex + 1) % tabs.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (currentIndex + tabs.length - 1) % tabs.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = tabs.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    activatePolicyTab(tabs[nextIndex].dataset.policyTab, true);
   });
   document.getElementById('status-filter').addEventListener('change', render);
   document.getElementById('insured-filter').addEventListener('change', render);
@@ -1228,6 +2023,7 @@
   render();
   setupAuthControls();
   loadPolicies();
+  loadCashValueTimeline();
   loadPolicyDocuments();
   loadMembers();
 })();

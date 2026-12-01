@@ -22,6 +22,20 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit, parse_qs
 from urllib.request import Request, urlopen
 
+from cash_value_store import (
+    CashValueConflictError,
+    CashValueNotFoundError,
+    CashValueValidationError,
+    confirm_cash_value_projection,
+    create_cash_value_projection,
+    create_cash_value_record,
+    get_cash_value_projection,
+    get_cash_value_timeline,
+    list_cash_value_projections,
+    list_cash_value_records,
+    update_cash_value_projection,
+    update_cash_value_record,
+)
 from auth_store import (
     ensure_auth_user,
     initialize_member_roles,
@@ -859,6 +873,36 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             query = parse_qs(urlsplit(self.path).query)
             self.send_json(200, {"policies": list_policies(POLICY_DATABASE, query=query.get("query", [""])[0])})
             return
+        elif path == "/api/cash-value-timeline":
+            self.send_json(200, get_cash_value_timeline(POLICY_DATABASE))
+            return
+        elif path.startswith("/api/policies/") and path.endswith("/cash-values"):
+            policy_id = path.removeprefix("/api/policies/").removesuffix("/cash-values").strip("/")
+            try:
+                self.send_json(200, {
+                    "records": list_cash_value_records(POLICY_DATABASE, policy_id),
+                })
+            except CashValueNotFoundError:
+                self.send_json(404, {"error": "保单不存在。"})
+            return
+        elif path.startswith("/api/policies/") and path.endswith("/cash-value-projections"):
+            policy_id = path.removeprefix("/api/policies/").removesuffix("/cash-value-projections").strip("/")
+            try:
+                self.send_json(200, {
+                    "projections": list_cash_value_projections(POLICY_DATABASE, policy_id),
+                })
+            except CashValueNotFoundError:
+                self.send_json(404, {"error": "保单不存在。"})
+            return
+        elif path.startswith("/api/cash-value-projections/"):
+            projection_id = path.removeprefix("/api/cash-value-projections/").strip("/")
+            try:
+                self.send_json(200, {
+                    "projection": get_cash_value_projection(POLICY_DATABASE, projection_id),
+                })
+            except CashValueNotFoundError:
+                self.send_json(404, {"error": "未来现金价值预期不存在。"})
+            return
         elif path == "/api/policy-documents":
             self.send_json(200, {"documents": list_policy_documents(POLICY_DATABASE)})
             return
@@ -953,7 +997,13 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             admin_write = path in (
                 "/api/policies", "/api/policies/import", "/api/members",
                 "/index-pdf", "/api/policy-documents",
-            ) or path.startswith("/api/policy-documents/")
+            ) or path.startswith("/api/policy-documents/") or (
+                path.startswith("/api/policies/")
+                and path.endswith(("/cash-values", "/cash-value-projections"))
+            ) or (
+                path.startswith("/api/cash-value-projections/")
+                and path.endswith("/confirm")
+            )
             if not self.require_user("POST", path, admin=admin_write):
                 return
         if path == "/rag-search":
@@ -961,6 +1011,18 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/policies":
             self.policy_action("create")
+            return
+        if path.startswith("/api/policies/") and path.endswith("/cash-values"):
+            policy_id = path.removeprefix("/api/policies/").removesuffix("/cash-values").strip("/")
+            self.cash_value_record_action("create", policy_id=policy_id)
+            return
+        if path.startswith("/api/policies/") and path.endswith("/cash-value-projections"):
+            policy_id = path.removeprefix("/api/policies/").removesuffix("/cash-value-projections").strip("/")
+            self.cash_value_projection_action("create", policy_id=policy_id)
+            return
+        if path.startswith("/api/cash-value-projections/") and path.endswith("/confirm"):
+            projection_id = path.removeprefix("/api/cash-value-projections/").removesuffix("/confirm").strip("/")
+            self.cash_value_projection_action("confirm", projection_id=projection_id)
             return
         if path == "/api/policies/import":
             self.policy_action("import")
@@ -1106,7 +1168,94 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "保单不存在。"})
 
     def do_PATCH(self) -> None:
+        path = unquote(urlsplit(self.path).path)
+        if not self.require_user("PATCH", path, admin=True):
+            return
+        if path.startswith("/api/cash-value-records/"):
+            record_id = path.removeprefix("/api/cash-value-records/").strip("/")
+            self.cash_value_record_action("update", record_id=record_id)
+            return
+        if path.startswith("/api/cash-value-projections/"):
+            projection_id = path.removeprefix("/api/cash-value-projections/").strip("/")
+            self.cash_value_projection_action("update", projection_id=projection_id)
+            return
         self.send_error(404)
+
+    def cash_value_record_action(
+        self,
+        action: str,
+        *,
+        policy_id: str = "",
+        record_id: str = "",
+    ) -> None:
+        try:
+            if action == "create":
+                body = self.read_json()
+                record = create_cash_value_record(
+                    POLICY_DATABASE,
+                    policy_id,
+                    body.get("record", body),
+                    created_by=(self.session_user() or {}).get("email") if AUTH_ENABLED else None,
+                )
+                self.send_json(201, {"record": record})
+            elif action == "update":
+                body = self.read_json()
+                self.send_json(200, {
+                    "record": update_cash_value_record(
+                        POLICY_DATABASE, record_id, body.get("record", body)
+                    ),
+                })
+        except CashValueNotFoundError as error:
+            message = "保单不存在。" if action == "create" else "现金价值记录不存在。"
+            self.send_json(404, {"error": message})
+        except PolicyValidationError as error:
+            self.send_json(400, {"error": str(error)})
+        except CashValueValidationError as error:
+            self.send_json(400, {"error": str(error)})
+        except sqlite3.IntegrityError:
+            self.send_json(400, {"error": "现金价值记录违反数据约束。"})
+
+    def cash_value_projection_action(
+        self,
+        action: str,
+        *,
+        policy_id: str = "",
+        projection_id: str = "",
+    ) -> None:
+        try:
+            if action == "create":
+                body = self.read_json()
+                projection = create_cash_value_projection(
+                    POLICY_DATABASE,
+                    policy_id,
+                    body.get("projection", body),
+                    created_by=(self.session_user() or {}).get("email") if AUTH_ENABLED else None,
+                )
+                self.send_json(201, {"projection": projection})
+            elif action == "update":
+                body = self.read_json()
+                self.send_json(200, {
+                    "projection": update_cash_value_projection(
+                        POLICY_DATABASE, projection_id, body.get("projection", body)
+                    ),
+                })
+            elif action == "confirm":
+                self.send_json(200, {
+                    "projection": confirm_cash_value_projection(
+                        POLICY_DATABASE, projection_id
+                    ),
+                })
+        except CashValueNotFoundError:
+            message = "保单不存在。" if action == "create" else "未来现金价值预期不存在。"
+            self.send_json(404, {"error": message})
+        except CashValueConflictError as error:
+            self.send_json(409, {"error": str(error)})
+        except PolicyValidationError as error:
+            self.send_json(400, {"error": str(error)})
+        except CashValueValidationError as error:
+            self.send_json(400, {"error": str(error)})
+        except sqlite3.IntegrityError:
+            self.send_json(400, {"error": "未来现金价值预期违反数据约束。"})
 
     def policy_action(self, action: str, policy_id: str | None = None) -> None:
         try:

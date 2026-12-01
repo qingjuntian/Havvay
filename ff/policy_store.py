@@ -19,9 +19,10 @@ POLICY_FIELDS = (
     "id", "name", "company", "policyNumber", "insured", "insuredMemberId", "type", "coverage",
     "premium", "frequency", "termYears", "startDate", "paidInstallments",
     "paidInstallmentsMode", "coverageEnd", "beneficiary", "bonusStart",
-    "payoutFrequency", "payoutAmount", "returnRate", "notes", "createdAt",
+    "payoutFrequency", "payoutAmount", "returnRate", "cashValueStatus", "notes", "createdAt",
     "updatedAt",
 )
+ALLOWED_CASH_VALUE_STATUSES = {"unknown", "available", "not_available"}
 
 
 class PolicyValidationError(ValueError):
@@ -47,7 +48,9 @@ def initialize_store(database_path: Path) -> None:
                 type TEXT NOT NULL,
                 frequency TEXT NOT NULL,
                 start_date TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                cash_value_status TEXT NOT NULL DEFAULT 'unknown'
+                    CHECK(cash_value_status IN ('unknown', 'available', 'not_available'))
             );
             CREATE INDEX IF NOT EXISTS policies_name ON policies(name);
             CREATE INDEX IF NOT EXISTS policies_company ON policies(company);
@@ -63,6 +66,25 @@ def initialize_store(database_path: Path) -> None:
                 ON policy_document_links(document_id);
             """
         )
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(policies)")}
+        if "cash_value_status" not in columns:
+            connection.execute(
+                """ALTER TABLE policies ADD COLUMN cash_value_status TEXT NOT NULL DEFAULT 'unknown'
+                   CHECK(cash_value_status IN ('unknown', 'available', 'not_available'))"""
+            )
+        for policy_id, data, status in connection.execute(
+            "SELECT id, data, cash_value_status FROM policies"
+        ).fetchall():
+            policy = json.loads(data)
+            policy_status = str(policy.get("cashValueStatus") or status or "unknown")
+            if policy_status not in ALLOWED_CASH_VALUE_STATUSES:
+                policy_status = "unknown"
+            if policy.get("cashValueStatus") != policy_status or status != policy_status:
+                policy["cashValueStatus"] = policy_status
+                connection.execute(
+                    "UPDATE policies SET data = ?, cash_value_status = ? WHERE id = ?",
+                    (json.dumps(policy, ensure_ascii=False), policy_status, policy_id),
+                )
 
 
 def _parse_date(value: Any, field: str, *, required: bool = False) -> str:
@@ -132,9 +154,12 @@ def normalize_policy(value: Any, *, existing: dict[str, Any] | None = None) -> d
         "bonusStart": _parse_date(value.get("bonusStart"), "回馈开始日"),
         "payoutAmount": _number(value.get("payoutAmount", 0), "每次领取额度"),
         "returnRate": _number(value.get("returnRate", 0), "预期收益率"),
+        "cashValueStatus": str(value.get("cashValueStatus", (existing or {}).get("cashValueStatus", "unknown"))).strip(),
         "createdAt": str((existing or {}).get("createdAt") or value.get("createdAt") or now),
         "updatedAt": now,
     }
+    if normalized["cashValueStatus"] not in ALLOWED_CASH_VALUE_STATUSES:
+        raise PolicyValidationError("现金价值状态无效。")
     if normalized["paidInstallmentsMode"] not in {"auto", "manual"}:
         raise PolicyValidationError("已缴期数模式无效。")
     for field, limit in text_limits.items():
@@ -150,8 +175,8 @@ def normalize_policy(value: Any, *, existing: dict[str, Any] | None = None) -> d
 def _write_policy(connection: sqlite3.Connection, policy: dict[str, Any]) -> None:
     connection.execute(
         """
-        INSERT INTO policies(id, data, name, company, policy_number, insured, type, frequency, start_date, updated_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO policies(id, data, name, company, policy_number, insured, type, frequency, start_date, updated_at, cash_value_status)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             data=excluded.data,
             name=excluded.name,
@@ -161,12 +186,14 @@ def _write_policy(connection: sqlite3.Connection, policy: dict[str, Any]) -> Non
             type=excluded.type,
             frequency=excluded.frequency,
             start_date=excluded.start_date,
-            updated_at=excluded.updated_at
+            updated_at=excluded.updated_at,
+            cash_value_status=excluded.cash_value_status
         """,
         (
             policy["id"], json.dumps(policy, ensure_ascii=False), policy["name"],
             policy["company"], policy["policyNumber"], policy["insured"],
             policy["type"], policy["frequency"], policy["startDate"], policy["updatedAt"],
+            policy["cashValueStatus"],
         ),
     )
 
@@ -201,7 +228,25 @@ def update_policy(database_path: Path, policy_id: str, value: Any) -> dict[str, 
 
 def delete_policy(database_path: Path, policy_id: str) -> bool:
     initialize_store(database_path)
+    from cash_value_store import initialize_cash_value_store
+
+    initialize_cash_value_store(database_path)
     with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            """
+            DELETE FROM policy_cash_value_projection_points
+            WHERE projection_id IN (
+                SELECT id FROM policy_cash_value_projections WHERE policy_id = ?
+            )
+            """,
+            (policy_id,),
+        )
+        connection.execute(
+            "DELETE FROM policy_cash_value_projections WHERE policy_id = ?", (policy_id,)
+        )
+        connection.execute(
+            "DELETE FROM policy_cash_value_records WHERE policy_id = ?", (policy_id,)
+        )
         connection.execute(
             "DELETE FROM policy_document_links WHERE policy_id = ?", (policy_id,)
         )

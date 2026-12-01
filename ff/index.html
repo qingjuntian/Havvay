@@ -97,6 +97,18 @@
               <div class="payment-chart" id="payment-chart" role="list" aria-label="未来 24 个月每月计划缴费金额"></div>
             </div>
           </section>
+          <section class="cash-value-timeline-panel" aria-labelledby="cash-value-timeline-title">
+            <div class="payment-chart-heading">
+              <div><h3 id="cash-value-timeline-title">所有保单现金价值年度走势</h3><p>按年末最新实际记录汇总，分币种展示；未知金额不按 0 计入</p></div>
+            </div>
+            <div id="cash-value-timeline-charts" aria-live="polite"></div>
+            <div class="cash-value-forecast-panel">
+              <h4>已确认的未来现金价值预期</h4>
+              <p>与实际历史分开展示；保证和非保证现金价值分别统计。</p>
+              <div id="cash-value-projection-timeline-charts" aria-live="polite"></div>
+            </div>
+            <div class="cash-value-timeline-breakdown" id="cash-value-timeline-breakdown" aria-live="polite">点击年度柱形查看参与统计的保单及估值日期。</div>
+          </section>
           </div>
         </section>
 
@@ -163,40 +175,63 @@
           <div><div class="eyebrow">POLICY RECORD</div><h2 id="dialog-title">新增保单</h2></div>
           <button type="button" class="icon-button" id="close-dialog" aria-label="关闭">×</button>
         </div>
+        <div class="policy-tab-list" id="policy-tab-list" role="tablist" aria-label="保单编辑分类">
+          <button type="button" id="policy-tab-basic" class="policy-tab" role="tab" aria-selected="true" aria-controls="policy-panel-basic" tabindex="0" data-policy-tab="basic">基本信息</button>
+          <button type="button" id="policy-tab-payment" class="policy-tab" role="tab" aria-selected="false" aria-controls="policy-panel-payment" tabindex="-1" data-policy-tab="payment">缴费安排</button>
+          <button type="button" id="policy-tab-benefits" class="policy-tab" role="tab" aria-selected="false" aria-controls="policy-panel-benefits" tabindex="-1" data-policy-tab="benefits">受益与回馈</button>
+          <button type="button" id="policy-tab-cash-value" class="policy-tab" role="tab" aria-selected="false" aria-controls="policy-panel-cash-value" tabindex="-1" data-policy-tab="cash-value">现金价值</button>
+        </div>
         <div class="form-body">
-          <div class="form-section-title">基本信息</div>
-          <div class="form-grid">
-            <label class="field field-wide">产品名称<input name="name" required maxlength="80" placeholder="例如：安心医疗保险" /></label>
-            <label class="field">保险公司<input name="company" maxlength="80" placeholder="保险公司" /></label>
-            <label class="field">保单号<input name="policyNumber" maxlength="80" placeholder="可选填" /></label>
-            <label class="field">被保险人<input name="insured" required maxlength="60" list="member-options" placeholder="选择或输入家庭成员" /><datalist id="member-options"></datalist></label>
-            <input name="insuredMemberId" type="hidden" />
-            <label class="field">险种<select name="type"><option>医疗险</option><option>重疾险</option><option>寿险</option><option>意外险</option><option>年金险</option><option>储蓄险</option><option>其他</option></select></label>
-            <label class="field field-wide">保障概要<textarea name="coverage" rows="2" maxlength="240" placeholder="核心责任、保额或需要留意的除外责任"></textarea></label>
-          </div>
+          <section id="policy-panel-basic" class="policy-tab-panel" role="tabpanel" aria-labelledby="policy-tab-basic" data-policy-tab-panel="basic">
+            <div class="form-section-title">基本信息</div>
+            <div class="form-grid">
+              <label class="field field-wide">产品名称<input name="name" required maxlength="80" placeholder="例如：安心医疗保险" /></label>
+              <label class="field">保险公司<input name="company" maxlength="80" placeholder="保险公司" /></label>
+              <label class="field">保单号<input name="policyNumber" maxlength="80" placeholder="可选填" /></label>
+              <label class="field">被保险人<input name="insured" required maxlength="60" list="member-options" placeholder="选择或输入家庭成员" /><datalist id="member-options"></datalist></label>
+              <input name="insuredMemberId" type="hidden" />
+              <label class="field">险种<select name="type"><option>医疗险</option><option>重疾险</option><option>寿险</option><option>意外险</option><option>年金险</option><option>储蓄险</option><option>其他</option></select></label>
+              <label class="field field-wide">保障概要<textarea name="coverage" rows="2" maxlength="240" placeholder="核心责任、保额或需要留意的除外责任"></textarea></label>
+            </div>
+            <div class="form-section-title">关联产品条款</div>
+            <div id="policy-editor-documents" class="policy-detail-documents"></div>
+          </section>
 
-          <div class="form-section-title">缴费安排</div>
-          <div class="form-grid">
-            <label class="field">每期保费（元）<input name="premium" type="number" min="0" step="0.01" required placeholder="0.00" /></label>
-            <label class="field">缴费频率<select name="frequency"><option value="yearly">每年</option><option value="half-yearly">每半年</option><option value="quarterly">每季度</option><option value="monthly">每月</option></select></label>
-            <label class="field">合同生效 / 首次缴费日<input name="startDate" type="date" required /></label>
-            <label class="field">缴费年限（年）<input name="termYears" type="number" min="1" max="100" step="1" required placeholder="例如 20" /></label>
-            <label class="field">已缴期数（估算）<input name="paidInstallments" type="number" min="0" step="1" value="0" required /></label>
-            <label class="estimate-toggle"><input name="autoPaidInstallments" type="checkbox" checked /><span>按日期自动估算；未实际缴费的期数请取消勾选后修正</span></label>
-            <p class="estimate-note" id="paid-estimate-note">按生效日和缴费频率估算；当前应缴期不计为已缴。请以实际缴费记录核对。</p>
-            <label class="field">保障到期日<input name="coverageEnd" type="date" /></label>
-          </div>
+          <section id="policy-panel-payment" class="policy-tab-panel" role="tabpanel" aria-labelledby="policy-tab-payment" data-policy-tab-panel="payment" hidden>
+            <div class="form-section-title">缴费安排</div>
+            <div class="form-grid">
+              <label class="field">每期保费（元）<input name="premium" type="number" min="0" step="0.01" required placeholder="0.00" /></label>
+              <label class="field">缴费频率<select name="frequency"><option value="yearly">每年</option><option value="half-yearly">每半年</option><option value="quarterly">每季度</option><option value="monthly">每月</option></select></label>
+              <label class="field">合同生效 / 首次缴费日<input name="startDate" type="date" required /></label>
+              <label class="field">缴费年限（年）<input name="termYears" type="number" min="1" max="100" step="1" required placeholder="例如 20" /></label>
+              <label class="field">已缴期数（估算）<input name="paidInstallments" type="number" min="0" step="1" value="0" required /></label>
+              <label class="estimate-toggle"><input name="autoPaidInstallments" type="checkbox" checked /><span>按日期自动估算；未实际缴费的期数请取消勾选后修正</span></label>
+              <p class="estimate-note" id="paid-estimate-note">按生效日和缴费频率估算；当前应缴期不计为已缴。请以实际缴费记录核对。</p>
+              <label class="field">保障到期日<input name="coverageEnd" type="date" /></label>
+            </div>
+          </section>
 
-          <div class="form-section-title">受益与回馈 <span>选填</span></div>
-          <div class="form-grid">
-            <label class="field">受益人<input name="beneficiary" maxlength="100" placeholder="姓名、关系、比例" /></label>
-            <label class="field">分红 / 回馈开始日<input name="bonusStart" type="date" /></label>
-            <label class="field annuity-field" hidden>领取频次<select name="payoutFrequency"><option value="yearly">每年</option><option value="half-yearly">每半年</option><option value="quarterly">每季度</option><option value="monthly">每月</option><option value="once">一次性</option></select></label>
-            <label class="field annuity-field" hidden>每次领取额度（元）<input name="payoutAmount" type="number" min="0" step="0.01" placeholder="按合同约定填写" /></label>
-            <label class="field">预期收益率（%）<input name="returnRate" type="number" min="0" max="100" step="0.01" placeholder="仅供记录，非收益承诺" /></label>
-            <label class="field field-wide">给家人的备注<textarea name="notes" rows="2" maxlength="240" placeholder="例如：希望长期保留给孩子；请核对未成年人受益安排"></textarea></label>
-          </div>
-          <p class="form-disclaimer">收益率和分红信息仅作资料记录。请区分保证利益与非保证演示，并以正式保单及保险公司确认为准。</p>
+          <section id="policy-panel-benefits" class="policy-tab-panel" role="tabpanel" aria-labelledby="policy-tab-benefits" data-policy-tab-panel="benefits" hidden>
+            <div class="form-section-title">受益与回馈 <span>选填</span></div>
+            <div class="form-grid">
+              <label class="field">受益人<input name="beneficiary" maxlength="100" placeholder="姓名、关系、比例" /></label>
+              <label class="field">分红 / 回馈开始日<input name="bonusStart" type="date" /></label>
+              <label class="field annuity-field" hidden>领取频次<select name="payoutFrequency"><option value="yearly">每年</option><option value="half-yearly">每半年</option><option value="quarterly">每季度</option><option value="monthly">每月</option><option value="once">一次性</option></select></label>
+              <label class="field annuity-field" hidden>每次领取额度（元）<input name="payoutAmount" type="number" min="0" step="0.01" placeholder="按合同约定填写" /></label>
+              <label class="field">预期收益率（%）<input name="returnRate" type="number" min="0" max="100" step="0.01" placeholder="仅供记录，非收益承诺" /></label>
+              <label class="field field-wide">给家人的备注<textarea name="notes" rows="2" maxlength="240" placeholder="例如：希望长期保留给孩子；请核对未成年人受益安排"></textarea></label>
+            </div>
+            <p class="form-disclaimer">收益率和分红信息仅作资料记录。请区分保证利益与非保证演示，并以正式保单及保险公司确认为准。</p>
+          </section>
+
+          <section id="policy-panel-cash-value" class="policy-tab-panel" role="tabpanel" aria-labelledby="policy-tab-cash-value" data-policy-tab-panel="cash-value" hidden>
+            <div class="form-section-title">现金价值状态</div>
+            <div class="form-grid">
+              <label class="field">是否有现金价值<select name="cashValueStatus"><option value="unknown">未知</option><option value="available">有现金价值</option><option value="not_available">无现金价值</option></select></label>
+            </div>
+            <div id="policy-cash-value-new-policy" class="cash-value-empty" hidden>保存保单后即可新增实际现金价值记录和未来现金价值预期。</div>
+            <div id="policy-cash-value-section" aria-live="polite"></div>
+          </section>
         </div>
         <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-dialog">取消</button><button type="submit" class="button button-primary">保存保单</button></div>
       </form>
@@ -208,7 +243,7 @@
         <button type="button" class="icon-button" id="close-detail" aria-label="关闭">×</button>
       </div>
       <div id="detail-content" class="detail-content"></div>
-      <div class="dialog-actions"><button type="button" class="button button-danger" id="delete-policy">删除档案</button><span class="action-spacer"></span><button type="button" class="button button-outline" id="edit-policy">编辑信息</button></div>
+      <div class="dialog-actions"><button type="button" class="button button-danger" id="delete-policy">删除保单</button><span class="action-spacer"></span><button type="button" class="button button-outline" id="edit-policy">编辑保单</button></div>
     </dialog>
 
     <dialog id="policy-document-link-dialog" class="detail-dialog policy-document-link-dialog">
@@ -221,6 +256,56 @@
         <div id="policy-document-link-options" class="policy-document-link-options"></div>
       </div>
       <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-policy-document-links">取消</button><span class="action-spacer"></span><button type="button" class="button button-primary" id="save-policy-document-links">保存关联</button></div>
+    </dialog>
+
+    <dialog id="cash-value-record-dialog" class="detail-dialog cash-value-form-dialog">
+      <form id="cash-value-record-form" method="dialog">
+        <div class="dialog-header">
+          <div><div class="eyebrow">ACTUAL VALUE RECORD</div><h2 id="cash-value-record-title">新增实际现金价值</h2></div>
+          <button type="button" class="icon-button" id="close-cash-value-record-dialog" aria-label="关闭">×</button>
+        </div>
+        <div class="detail-content">
+          <div class="cash-value-form-grid">
+            <label class="field">估值日期<input name="valuationDate" type="date" required /></label>
+            <label class="field">币种<select name="currency"><option>CNY</option><option>USD</option><option>HKD</option><option>TWD</option><option>EUR</option><option>GBP</option><option>JPY</option><option>SGD</option><option>AUD</option><option>CAD</option><option>CHF</option></select></label>
+            <label class="field">现金价值<input name="cashValue" type="text" inputmode="decimal" placeholder="可留空" /></label>
+            <label class="field">现金退保价值<input name="surrenderValue" type="text" inputmode="decimal" placeholder="可留空" /></label>
+            <label class="field">来源<select name="sourceType"><option value="manual">手工记录</option><option value="insurer_statement">保险公司对账单</option><option value="insurer_quotation">保险公司查询/报价</option><option value="policy_document">保单文件</option><option value="other">其他</option></select></label>
+            <label class="field">来源文档<select name="sourceDocumentId"><option value="">不关联</option></select></label>
+            <label class="field field-wide">备注<textarea name="notes" rows="2" maxlength="2000"></textarea></label>
+          </div>
+          <p class="cash-value-form-error" id="cash-value-record-error" role="alert"></p>
+        </div>
+        <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-cash-value-record-dialog">取消</button><span class="action-spacer"></span><button type="submit" class="button button-primary">保存实际记录</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="cash-value-projection-dialog" class="detail-dialog cash-value-form-dialog">
+      <form id="cash-value-projection-form" method="dialog">
+        <div class="dialog-header">
+          <div><div class="eyebrow">FUTURE CASH VALUE EXPECTATION</div><h2 id="cash-value-projection-title">新增未来现金价值预期</h2></div>
+          <button type="button" class="icon-button" id="close-cash-value-projection-dialog" aria-label="关闭">×</button>
+        </div>
+        <div class="detail-content">
+          <div class="cash-value-form-grid">
+            <label class="field">演示日期<input name="projectionDate" type="date" required /></label>
+            <label class="field">币种<select name="currency"><option>CNY</option><option>USD</option><option>HKD</option><option>TWD</option><option>EUR</option><option>GBP</option><option>JPY</option><option>SGD</option><option>AUD</option><option>CAD</option><option>CHF</option></select></label>
+            <label class="field">来源<select name="sourceType"><option value="insurer_illustration">保险公司利益演示</option><option value="policy_cash_value_table">保单现金价值表</option><option value="policy_document">保单文件</option><option value="manual">手工录入</option><option value="other">其他</option></select></label>
+            <label class="field">来源文档<select name="sourceDocumentId"><option value="">不关联</option></select></label>
+            <label class="field field-wide">备注<textarea name="notes" rows="2" maxlength="2000"></textarea></label>
+          </div>
+          <div class="cash-value-points-heading"><strong>预期值点</strong><button type="button" class="button button-outline" id="add-cash-value-point">添加一行</button></div>
+          <div class="cash-value-points-wrap">
+            <table class="cash-value-points-table">
+              <thead><tr><th>目标日期</th><th>保单年度</th><th>演示基础</th><th>现金价值</th><th>退保价值</th><th>备注</th><th></th></tr></thead>
+              <tbody id="cash-value-projection-points"></tbody>
+            </table>
+          </div>
+          <p class="cash-value-form-error" id="cash-value-projection-error" role="alert"></p>
+          <p class="cash-value-disclaimer">非保证利益为基于假设的估算，并非保证给付。</p>
+        </div>
+        <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-cash-value-projection-dialog">取消</button><span class="action-spacer"></span><button type="submit" class="button button-primary">保存为草稿</button></div>
+      </form>
     </dialog>
 
     <dialog id="member-dialog" class="member-dialog">

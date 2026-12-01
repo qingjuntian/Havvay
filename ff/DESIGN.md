@@ -116,9 +116,12 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 
 | 表 | 主键 | JSON 主数据 | 查询投影列 | 索引 |
 | --- | --- | --- | --- | --- |
-| `policies` | `id` | `data` 保存规范化后的完整保单对象 | `name`, `company`, `policy_number`, `insured`, `type`, `frequency`, `start_date`, `updated_at` | name、company、insured、start_date |
+| `policies` | `id` | `data` 保存规范化后的完整保单对象 | `name`, `company`, `policy_number`, `insured`, `type`, `frequency`, `start_date`, `cash_value_status`, `updated_at` | name、company、insured、start_date |
 | `policy_documents` | `id` | `extracted_text` 保存 PDF 提取文本；`metadata` 保存可识别的产品元数据 | 原文件名、SHA-256、页数、提取/索引状态与错误 | 主键；创建时间 |
 | `policy_document_links` | `policy_id + document_id` | 无 | 关联时间 | `document_id` |
+| `policy_cash_value_records` | `id` | 实际现金价值与退保价值按估值日期保存，金额以十进制文本存储 | `policy_id`, `valuation_date`, `currency`, 来源、文档引用与时间戳 | policy/date |
+| `policy_cash_value_projections` | `id` | 一份投影版本及币种、状态、来源和演示日期 | `policy_id`, `projection_date`, `status` | policy/date |
+| `policy_cash_value_projection_points` | `id` | 投影中每个未来日期、保证基础及金额 | `projection_id`, `target_date`, `projection_basis` | projection/date；projection/date/basis 唯一 |
 | `members` | `id` | `data` 保存规范化后的完整家庭成员对象 | `name`, `email`, `role`, `relationship`, `birth_date`, `is_primary`, `updated_at` | name、relationship、非空邮箱唯一索引 |
 | `auth_identities` | `issuer + subject` | 无 | `member_id`, `email` | 主键；member_id 唯一 |
 | `auth_users` | 规范化邮箱 | 无 | `display_name`, legacy `role`, `updated_at` | 主键；只供旧角色迁移读取 |
@@ -127,6 +130,10 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 | `bootstrap_admin_members` | 规范化邮箱 | 无 | 初始管理员已关联成员的标记 | 主键 |
 
 保单对象采用 camelCase API 字段，包括 `policyNumber`、`insuredMemberId`、保障/缴费字段及时间戳；成员对象包括可选 `email`、`role`、`birthDate`、`occupationCategory`、`isPrimary` 等字段。JSON `data` 与投影列在事务中同步更新。邮箱用于首次关联并必须唯一；稳定授权键是 OIDC `issuer + sub` 到成员 ID 的映射。首次唯一姓名匹配仅用于建立绑定，绑定之后不再依赖姓名。成员档案中的历史 `relationship` 字段继续存储，但当前 UI 不再显示或编辑该字段。旧 `auth_users` 角色只在一次性迁移中读取，运行时授权以成员记录为准。
+
+现金价值由 `cash_value_store.py` 管理。`cash_value_status` 只表示保单是否具有现金价值，旧保单迁移为 `unknown`。实际历史记录与未来投影使用独立表；金额由 Python `Decimal` 校验后以两位小数十进制文本存储，不参与浮点运算。投影点的币种继承父版本；同一日期的保证/非保证值分别保存。确认后的投影不可编辑，只能保留并标记为已替代。当前不存在家庭现金价值资产汇总，因此投影不会进入当前资产或保费计算。
+
+相关 API：`GET/POST /api/policies/{id}/cash-values`、`PATCH /api/cash-value-records/{id}`、`GET/POST /api/policies/{id}/cash-value-projections`、`GET/PATCH /api/cash-value-projections/{id}`、`POST /api/cash-value-projections/{id}/confirm`。登录家庭成员可读取；新增、修改、确认和替代操作要求管理员权限。现有架构是家庭级共享数据授权，没有逐保单用户所有权或通用审计日志；现金价值记录保留创建人及创建/更新时间，不提供删除实际记录的 API。
 
 ### 条款 PDF 原件与 Agent 索引
 
@@ -140,7 +147,7 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 
 - 保单数据库为空时，前端可提示将旧浏览器 `localStorage` 数据迁入服务端；JSON 导入会替换当前保单列表。
 - “导出备份”生成 JSON；数据库、旧索引和导出文件当前均未加密。备份需限制访问并验证恢复流程。
-- 当前初始化使用 `CREATE TABLE IF NOT EXISTS`，没有独立 schema 版本迁移框架。变更字段时需保持 JSON 规范化、投影列和历史数据兼容。
+- 当前初始化使用 `CREATE TABLE IF NOT EXISTS`，没有独立 schema 版本迁移框架。现金价值状态通过检查现有列后安全 `ALTER TABLE`，并回填旧保单 JSON；现金价值表采用幂等建表，不重建现有数据库或条款附件。
 - `insuredMemberId` 是保单对象中的关联标识；现有 SQLite schema 没有声明跨表外键约束。
 
 ## 5. 接下来建议
