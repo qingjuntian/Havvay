@@ -102,6 +102,9 @@ class Tools:
     def get_member_insurance_summary(self, arguments) -> str:
         return self._query_ff("get_member_insurance_summary", arguments)
 
+    def query_member_policies(self, arguments) -> str:
+        return self._query_ff("query_member_policies", arguments)
+
     def get_upcoming_payments(self, arguments) -> str:
         if not isinstance(arguments, dict):
             arguments = {}

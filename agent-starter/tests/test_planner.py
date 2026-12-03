@@ -1,8 +1,11 @@
+import io
+import json
 import pytest
 
 from src.agent import Agent
 from src.planner import Executor, PlanStep, Planner, PlannerExecutor
 from src.safety import UnsafePromptError
+from src.tools import Tools
 
 
 class FakeTools:
@@ -115,7 +118,47 @@ def test_agent_exposes_planner_executor(monkeypatch):
 def test_planner_selects_ff_policy_tools():
     assert Planner().plan("我下个月要交哪些保费？")[0].tool == "get_upcoming_payments"
     assert Planner().plan("查看家庭保险概览")[0].tool == "get_family_summary"
-    assert Planner().plan("查询林先生的保单")[0].tool == "query_policies"
+    assert Planner().plan("查询林先生的保单")[0].tool == "query_member_policies"
+
+
+def test_fallback_planner_routes_member_policy_questions():
+    step = Planner().plan("请问林先生有哪些重疾险？")[0]
+
+    assert step.action == "tool"
+    assert step.tool == "query_member_policies"
+    assert step.arguments == {
+        "memberName": "林先生",
+        "policyType": "重疾险",
+        "limit": 50,
+    }
+
+
+def test_member_policy_tool_calls_ff_internal_endpoint(monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        calls.append((request, timeout))
+        return io.BytesIO(b'{"sourceType":"structured_policy","policies":[]}')
+
+    monkeypatch.setenv("FF_BASE_URL", "http://ff.test")
+    monkeypatch.setenv("FF_AGENT_TOKEN", "test-token")
+    monkeypatch.setattr("src.tools.urlopen", fake_urlopen)
+
+    response = Tools().query_member_policies({
+        "memberName": "林先生",
+        "policyType": "重疾险",
+    })
+
+    request, timeout = calls[0]
+    assert request.full_url == "http://ff.test/api/internal/tools/query_member_policies"
+    assert request.get_method() == "POST"
+    assert request.get_header("Authorization") == "Bearer test-token"
+    assert json.loads(request.data) == {
+        "memberName": "林先生",
+        "policyType": "重疾险",
+    }
+    assert timeout == 15
+    assert json.loads(response)["sourceType"] == "structured_policy"
 
 
 def test_executor_summarizes_ff_tool_output():
@@ -128,6 +171,22 @@ def test_executor_summarizes_ff_tool_output():
     result = PlannerExecutor(agent).run("我下个月要交哪些保费？")
 
     assert "sourceType" in agent.calls[-1][0]
+    assert result.response.startswith("answer: 用户问题")
+
+
+def test_executor_uses_member_policy_tool_and_summarizes_results():
+    class PolicyTools(FakeTools):
+        def query_member_policies(self, arguments):
+            self.arguments = arguments
+            return '{"sourceType":"structured_policy","memberMatch":"matched","policies":[{"name":"安心重大疾病保险","type":"重疾险"}],"totalCount":1}'
+
+    agent = FakeAgent()
+    agent.tools = PolicyTools()
+    result = PlannerExecutor(agent).run("林先生有哪些重疾险？")
+
+    assert result.steps[0].tool == "query_member_policies"
+    assert agent.tools.arguments["memberName"] == "林先生"
+    assert "安心重大疾病保险" in agent.calls[-1][0]
     assert result.response.startswith("answer: 用户问题")
 
 

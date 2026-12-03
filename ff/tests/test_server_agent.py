@@ -124,6 +124,56 @@ def test_internal_policy_tools_require_agent_token(monkeypatch):
     })]
 
 
+def test_internal_member_policy_tool_returns_structured_policy_details(monkeypatch, tmp_path):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    monkeypatch.setattr(server, "FF_AGENT_TOKEN", "shared-secret")
+    create_member(database, {
+        "id": "member-1",
+        "name": "林先生",
+        "relationship": "本人",
+        "birthDate": "1990-05-20",
+        "isPrimary": True,
+    })
+    create_policy(database, {
+        "id": "policy-critical",
+        "name": "安心重大疾病保险",
+        "company": "甲保险",
+        "insured": "林先生",
+        "insuredMemberId": "member-1",
+        "type": "重疾险",
+        "coverage": "重大疾病保障",
+        "startDate": "2021-01-01",
+    })
+    handler = FakeHandler(
+        {"memberName": "林先生", "policyType": "重疾险"},
+        headers={"Authorization": "Bearer shared-secret"},
+    )
+
+    handler.internal_tool("query_member_policies")
+
+    assert handler.responses == [(200, {
+        "sourceType": "structured_policy",
+        "memberMatch": "matched",
+        "member": {
+            "id": "member-1",
+            "name": "林先生",
+            "relationship": "本人",
+        },
+        "candidates": [],
+        "policies": [{
+            "id": "policy-critical",
+            "name": "安心重大疾病保险",
+            "company": "甲保险",
+            "type": "重疾险",
+            "coverage": "重大疾病保障",
+            "startDate": "2021-01-01",
+        }],
+        "totalCount": 1,
+        "truncated": False,
+    })]
+
+
 def test_send_document_to_agent_posts_page_text_and_metadata(monkeypatch):
     calls = []
 

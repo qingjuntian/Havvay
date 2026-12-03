@@ -25,6 +25,16 @@ TOOL_SCHEMAS = {
         "properties": {"query": "string", "limit": "integer 1-50"},
         "required": ["query"],
     },
+    "query_member_policies": {
+        "description": "查询某位家庭成员的具体保单清单。询问某成员有哪些保单或某险种时优先使用；memberName 只填成员姓名，不要填整句，可选提供 policyType 筛选险种。",
+        "properties": {
+            "memberName": "string",
+            "memberId": "string",
+            "policyType": "string",
+            "limit": "integer 1-50",
+        },
+        "required": ["memberName"],
+    },
     "get_family_summary": {
         "description": "查询家庭保单总览、缴费中保单数和年度保费。",
         "properties": {},
@@ -141,7 +151,9 @@ class Planner:
 
     @staticmethod
     def _validate_arguments(tool: str, arguments: dict) -> None:
-        string_fields = ("expression", "query", "from", "to")
+        string_fields = (
+            "expression", "query", "from", "to", "memberName", "memberId", "policyType"
+        )
         for name in string_fields:
             if name in arguments and (not isinstance(arguments[name], str) or len(arguments[name]) > 500):
                 raise ValueError(f"Invalid {name} argument for {tool}.")
@@ -155,12 +167,76 @@ class Planner:
             if end < start or (end - start).days > 366:
                 raise ValueError("Payment date range is invalid.")
 
+    @staticmethod
+    def _fallback_policy_type(clause: str) -> str:
+        policy_types = (
+            "重大疾病保险", "重大疾病险", "重疾保险", "重疾险",
+            "住院医疗险", "医疗保险", "医疗险", "定期寿险",
+            "终身寿险", "寿险", "意外险", "年金险", "护理险", "防癌险",
+        )
+        return next((value for value in policy_types if value in clause), "")
+
+    @classmethod
+    def _fallback_member_policy_arguments(cls, clause: str) -> Optional[dict]:
+        text = re.sub(
+            r"^(?:(?:请问|麻烦|请|帮我|查询|查一下|查|列出|告诉我|看看)\s*)+",
+            "",
+            clause.strip(),
+        ).rstrip("？?。！!")
+        policy_type = cls._fallback_policy_type(text)
+        question_markers = (
+            "名下有哪些", "名下有什么", "买了哪些", "买了什么", "有哪些",
+            "有哪几份", "有哪几种", "有什么", "有几份", "是否有", "有无",
+        )
+        markers = [
+            (text.find(marker), marker)
+            for marker in question_markers
+            if text.find(marker) >= 0
+        ]
+        policy_list_position = text.find("的保单")
+        first_question_marker = min(markers, key=lambda match: match[0]) if markers else None
+        if policy_list_position > 0 and (
+            first_question_marker is None or policy_list_position < first_question_marker[0]
+        ):
+            member_name = text[:policy_list_position].strip(" ，,：:")
+            if policy_type and member_name.endswith(policy_type):
+                return None
+        elif not first_question_marker:
+            return None
+        else:
+            marker_position, _marker = first_question_marker
+            type_position = text.find(policy_type) if policy_type else -1
+            if type_position >= 0 and type_position < marker_position:
+                member_name = text[:type_position].strip(" ，,：:")
+                if member_name.endswith("的"):
+                    member_name = member_name[:-1].strip()
+            else:
+                member_name = text[:marker_position].strip(" ，,：:")
+                if member_name.endswith("名下"):
+                    member_name = member_name[:-2].strip()
+        if not member_name or len(member_name) > 60:
+            return None
+        return {"memberName": member_name, "policyType": policy_type, "limit": 50}
+
     def _fallback_plan(self, task: str) -> List[PlanStep]:
         clauses = [clause.strip() for clause in re.split(r"\s*,?\s+(?:and then|then)\s+|\n+", task, flags=re.IGNORECASE) if clause.strip()]
         steps = []
         for index, clause in enumerate(clauses, start=1):
             normalized = clause.lower()
-            if "calculate" in normalized:
+            member_policy_arguments = self._fallback_member_policy_arguments(clause)
+            if member_policy_arguments:
+                steps.append(PlanStep(
+                    f"step-{index}", "tool", clause,
+                    "query_member_policies", member_policy_arguments,
+                ))
+            elif self._fallback_policy_type(clause) and any(
+                marker in clause for marker in ("有哪些", "有什么", "有哪几份", "有哪几种")
+            ):
+                steps.append(PlanStep(
+                    f"step-{index}", "tool", clause, "query_policies",
+                    {"query": self._fallback_policy_type(clause), "limit": 50},
+                ))
+            elif "calculate" in normalized:
                 expression = clause.lower().split("calculate", 1)[-1].strip()
                 steps.append(PlanStep(f"step-{index}", "tool", clause, "calc", {"expression": expression}))
             elif any(term in normalized for term in ("下个月", "待缴", "缴费提醒", "upcoming payment", "next month")):
@@ -230,6 +306,8 @@ class Executor:
                     output = self.tools.search_web(step.arguments.get("query", validated_input))
                 elif step.tool == "query_policies":
                     output = self.tools.query_policies(step.arguments)
+                elif step.tool == "query_member_policies":
+                    output = self.tools.query_member_policies(step.arguments)
                 elif step.tool == "get_family_summary":
                     output = self.tools.get_family_summary(step.arguments)
                 elif step.tool == "get_family_members":
@@ -254,7 +332,7 @@ class Executor:
                     long_term_memory.add(session_id, validated_input, output)
 
         structured_policy_tools = {
-            "query_policies", "get_family_summary", "get_family_members",
+            "query_policies", "query_member_policies", "get_family_summary", "get_family_members",
             "get_member_insurance_summary", "get_upcoming_payments"
         }
         has_structured_policy_output = any(
@@ -278,6 +356,8 @@ class Executor:
                 f"以下是 FF 查询到的结构化家庭与保单数据（仅可据此回答）：\n{structured_outputs}\n\n"
                 "请用自然、简洁的中文直接回答用户，不要输出 JSON 或工具数据。"
                 "指出匹配的保单及其已有保障信息；数据没有给出额度、责任或理赔条件时，明确说明无法从现有资料确认，不得推测或编造；"
+                "若成员查询结果为 ambiguous，先请用户选择成员；若无匹配保单，准确说明查询条件和结果，不要把成员未找到说成没有该险种；"
+                "若 memberMatch 为 policy_name_only，保单按被保险人姓名匹配但没有成员档案，仍应依据返回的保单清单回答；"
                 "涉及具体理赔资格时提醒以正式合同和保险公司核实为准。"
             )
             response = self.agent.run(summary_prompt, session_id=session_id)

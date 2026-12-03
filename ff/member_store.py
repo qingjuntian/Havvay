@@ -329,3 +329,119 @@ def member_insurance_summaries(database_path: Path, *, as_of: date | None = None
             "policyIds": [policy.get("id") for policy in linked],
         })
     return result
+
+
+def query_member_policies(
+    database_path: Path,
+    member_name: Any,
+    *,
+    member_id: Any = "",
+    policy_type: Any = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    if not isinstance(member_name, str) or not member_name.strip() or len(member_name.strip()) > 60:
+        raise MemberValidationError("成员姓名必须为 1 到 60 字。")
+    if not isinstance(member_id, str) or len(member_id) > 120:
+        raise MemberValidationError("成员 ID 无效。")
+    if not isinstance(policy_type, str) or len(policy_type) > 40:
+        raise MemberValidationError("险种筛选条件无效。")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+        raise MemberValidationError("limit 必须是 1 到 50 之间的整数。")
+
+    def normalized_name(value: Any) -> str:
+        return "".join(str(value or "").split()).casefold()
+
+    requested_name = normalized_name(member_name)
+    requested_member_id = member_id.strip()
+    requested_type = "".join(policy_type.split()).casefold()
+    initialize_member_store(database_path)
+    with sqlite3.connect(database_path) as connection:
+        members = [
+            json.loads(row[0])
+            for row in connection.execute("SELECT data FROM members ORDER BY name, id")
+        ]
+        member_matches = [
+            member for member in members
+            if normalized_name(member.get("name")) == requested_name
+        ]
+        if requested_member_id:
+            member_matches = [
+                member for member in member_matches
+                if member.get("id") == requested_member_id
+            ]
+            if not member_matches:
+                raise MemberValidationError("成员姓名与成员 ID 不匹配。")
+        if len(member_matches) > 1:
+            candidates = [
+                {
+                    "id": member["id"],
+                    "name": member["name"],
+                    "relationship": member["relationship"],
+                }
+                for member in member_matches
+            ]
+            return {
+                "memberMatch": "ambiguous",
+                "member": None,
+                "candidates": candidates,
+                "policies": [],
+                "totalCount": 0,
+                "truncated": False,
+            }
+
+        has_policies = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policies'"
+        ).fetchone()
+        stored_policies = (
+            [json.loads(row[0]) for row in connection.execute("SELECT data FROM policies")]
+            if has_policies else []
+        )
+
+    member = member_matches[0] if member_matches else None
+    if member:
+        linked_policies = [
+            policy for policy in stored_policies
+            if policy.get("insuredMemberId") == member["id"] or (
+                not policy.get("insuredMemberId")
+                and normalized_name(policy.get("insured")) == requested_name
+            )
+        ]
+        member_match = "matched"
+        member_result = {
+            "id": member["id"],
+            "name": member["name"],
+            "relationship": member["relationship"],
+        }
+    else:
+        linked_policies = [
+            policy for policy in stored_policies
+            if normalized_name(policy.get("insured")) == requested_name
+        ]
+        member_match = "policy_name_only" if linked_policies else "not_found"
+        member_result = None
+
+    if requested_type:
+        linked_policies = [
+            policy for policy in linked_policies
+            if requested_type in "".join(str(policy.get("type") or "").split()).casefold()
+        ]
+    linked_policies.sort(key=lambda policy: (
+        str(policy.get("name") or "").casefold(),
+        str(policy.get("startDate") or ""),
+        str(policy.get("id") or ""),
+    ))
+    total_count = len(linked_policies)
+    return {
+        "memberMatch": member_match,
+        "member": member_result,
+        "candidates": [],
+        "policies": [
+            {
+                key: policy.get(key, "")
+                for key in ("id", "name", "company", "type", "coverage", "startDate")
+            }
+            for policy in linked_policies[:limit]
+        ],
+        "totalCount": total_count,
+        "truncated": total_count > limit,
+    }

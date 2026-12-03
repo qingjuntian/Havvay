@@ -15,6 +15,7 @@ from member_store import (
     get_member,
     initialize_member_store,
     member_insurance_summaries,
+    query_member_policies,
     update_member,
 )
 from policy_store import create_policy
@@ -121,6 +122,84 @@ class MemberStoreTests(unittest.TestCase):
         self.assertEqual(summary["policyCount"], 2)
         self.assertEqual(summary["annualPremium"], 12500)
         self.assertEqual(summary["policyTypes"], ["医疗险", "寿险"])
+
+    def test_query_member_policies_filters_by_member_and_policy_type(self):
+        create_member(self.database_path, self.member)
+        create_member(self.database_path, {
+            **self.member,
+            "id": "member-2",
+            "name": "王女士",
+            "relationship": "配偶",
+            "birthDate": "1992-06-15",
+            "isPrimary": False,
+        })
+        create_policy(self.database_path, {
+            "id": "policy-critical",
+            "name": "安心重大疾病保险",
+            "company": "甲保险",
+            "insured": "林先生",
+            "insuredMemberId": "member-1",
+            "type": "重疾险",
+            "startDate": "2021-01-01",
+        })
+        create_policy(self.database_path, {
+            "id": "policy-medical",
+            "name": "医疗保障计划",
+            "insured": "林先生",
+            "insuredMemberId": "member-1",
+            "type": "医疗险",
+            "startDate": "2022-01-01",
+        })
+        create_policy(self.database_path, {
+            "id": "policy-spouse",
+            "name": "王女士重疾保障",
+            "insured": "王女士",
+            "insuredMemberId": "member-2",
+            "type": "重疾险",
+            "startDate": "2023-01-01",
+        })
+
+        result = query_member_policies(
+            self.database_path,
+            " 林 先生 ",
+            policy_type="重疾险",
+        )
+
+        self.assertEqual(result["memberMatch"], "matched")
+        self.assertEqual(result["member"]["id"], "member-1")
+        self.assertEqual(result["totalCount"], 1)
+        self.assertEqual(
+            [policy["id"] for policy in result["policies"]],
+            ["policy-critical"],
+        )
+        self.assertNotIn("policyNumber", result["policies"][0])
+
+    def test_query_member_policies_handles_legacy_names_and_ambiguous_names(self):
+        create_member(self.database_path, self.member)
+        create_policy(self.database_path, {
+            "id": "policy-legacy",
+            "name": "旧版重疾险",
+            "insured": "林先生",
+            "type": "重疾险",
+            "startDate": "2020-01-01",
+        })
+
+        legacy = query_member_policies(self.database_path, "林先生")
+        self.assertEqual(legacy["policies"][0]["id"], "policy-legacy")
+
+        create_member(self.database_path, {**self.member, "id": "member-duplicate"})
+        ambiguous = query_member_policies(self.database_path, "林先生")
+        self.assertEqual(ambiguous["memberMatch"], "ambiguous")
+        self.assertEqual(
+            {candidate["id"] for candidate in ambiguous["candidates"]},
+            {"member-1", "member-duplicate"},
+        )
+        selected = query_member_policies(
+            self.database_path,
+            "林先生",
+            member_id="member-1",
+        )
+        self.assertEqual(selected["member"]["id"], "member-1")
 
 
 if __name__ == "__main__":

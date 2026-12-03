@@ -93,6 +93,7 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 | Endpoint | 请求字段 | 结果字段 | 当前 Agent Planner 是否使用 |
 | --- | --- | --- | --- |
 | `POST /api/internal/tools/query_policies` | `query`, `limit` | `policies` | 是 |
+| `POST /api/internal/tools/query_member_policies` | `memberName`, optional `memberId`, `policyType`, `limit` | member match status, candidates, matching `policies` | 是 |
 | `POST /api/internal/tools/get_family_summary` | 无 | `summary` | 是 |
 | `POST /api/internal/tools/get_family_members` | 无 | `members` | 是 |
 | `POST /api/internal/tools/get_member_insurance_summary` | `memberId` | `member` | 是 |
@@ -101,6 +102,8 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 | `POST /api/internal/tools/get_payment_schedule` | `policyId` | `schedule` | 当前 Agent 客户端未注册 |
 
 结构化工具只返回计算和回答所需的数据；`get_family_members` 使用年龄摘要，不返回出生日期。该接口应只在 Agent 可访问的受控网络中开放，Bearer token 不得进入浏览器代码或日志。
+
+`query_member_policies` 对姓名做规范化后的精确匹配；同名成员返回候选项，不合并其保单。按 `insuredMemberId` 关联保单，并兼容无成员 ID 的旧保单姓名字段；可按险种子串筛选，只返回保单名称、公司、险种、保障概要和生效日期等必要字段。
 
 ### 已知接口差异
 
@@ -116,12 +119,10 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 
 | 表 | 主键 | JSON 主数据 | 查询投影列 | 索引 |
 | --- | --- | --- | --- | --- |
-| `policies` | `id` | `data` 保存规范化后的完整保单对象 | `name`, `company`, `policy_number`, `insured`, `type`, `frequency`, `start_date`, `cash_value_status`, `updated_at` | name、company、insured、start_date |
+| `policies` | `id` | `data` 保存规范化后的完整保单对象 | `name`, `company`, `policy_number`, `insured`, `type`, `frequency`, `start_date`, `updated_at` | name、company、insured、start_date |
 | `policy_documents` | `id` | `extracted_text` 保存 PDF 提取文本；`metadata` 保存可识别的产品元数据 | 原文件名、SHA-256、页数、提取/索引状态与错误 | 主键；创建时间 |
 | `policy_document_links` | `policy_id + document_id` | 无 | 关联时间 | `document_id` |
-| `policy_cash_value_records` | `id` | 实际现金价值与退保价值按估值日期保存，金额以十进制文本存储 | `policy_id`, `valuation_date`, `currency`, 来源、文档引用与时间戳 | policy/date |
-| `policy_cash_value_projections` | `id` | 一份投影版本及币种、状态、来源和演示日期 | `policy_id`, `projection_date`, `status` | policy/date |
-| `policy_cash_value_projection_points` | `id` | 投影中每个未来日期、保证基础及金额 | `projection_id`, `target_date`, `projection_basis` | projection/date；projection/date/basis 唯一 |
+| `policy_cash_value_records` | `id` | 保底现金价值按估值日期保存，金额以十进制文本存储 | `policy_id`, `valuation_date`, `currency`, 来源、文档引用与时间戳 | policy/date |
 | `members` | `id` | `data` 保存规范化后的完整家庭成员对象 | `name`, `email`, `role`, `relationship`, `birth_date`, `is_primary`, `updated_at` | name、relationship、非空邮箱唯一索引 |
 | `auth_identities` | `issuer + subject` | 无 | `member_id`, `email` | 主键；member_id 唯一 |
 | `auth_users` | 规范化邮箱 | 无 | `display_name`, legacy `role`, `updated_at` | 主键；只供旧角色迁移读取 |
@@ -129,11 +130,11 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 | `bootstrap_admin_emails` | 规范化邮箱 | 无 | 初次迁移时的白名单管理员快照 | 主键 |
 | `bootstrap_admin_members` | 规范化邮箱 | 无 | 初始管理员已关联成员的标记 | 主键 |
 
-保单对象采用 camelCase API 字段，包括 `policyNumber`、`insuredMemberId`、保障/缴费字段及时间戳；成员对象包括可选 `email`、`role`、`birthDate`、`occupationCategory`、`isPrimary` 等字段。JSON `data` 与投影列在事务中同步更新。邮箱用于首次关联并必须唯一；稳定授权键是 OIDC `issuer + sub` 到成员 ID 的映射。首次唯一姓名匹配仅用于建立绑定，绑定之后不再依赖姓名。成员档案中的历史 `relationship` 字段继续存储，但当前 UI 不再显示或编辑该字段。旧 `auth_users` 角色只在一次性迁移中读取，运行时授权以成员记录为准。
+保单对象采用 camelCase API 字段，包括 `policyNumber`、`insuredMemberId`、保障/缴费字段及时间戳；成员对象包括可选 `email`、`role`、`birthDate`、`occupationCategory`、`isPrimary` 等字段。JSON `data` 与查询投影列在事务中同步更新。邮箱用于首次关联并必须唯一；稳定授权键是 OIDC `issuer + sub` 到成员 ID 的映射。首次唯一姓名匹配仅用于建立绑定，绑定之后不再依赖姓名。成员档案中的历史 `relationship` 字段继续存储，但当前 UI 不再显示或编辑该字段。旧 `auth_users` 角色只在一次性迁移中读取，运行时授权以成员记录为准。
 
-现金价值由 `cash_value_store.py` 管理。`cash_value_status` 只表示保单是否具有现金价值，旧保单迁移为 `unknown`。实际历史记录与未来投影使用独立表；金额由 Python `Decimal` 校验后以两位小数十进制文本存储，不参与浮点运算。投影点的币种继承父版本；同一日期的保证/非保证值分别保存。确认后的投影不可编辑，只能保留并标记为已替代。当前不存在家庭现金价值资产汇总，因此投影不会进入当前资产或保费计算。
+现金价值由 `cash_value_store.py` 管理，单一记录表按估值日期保存保底现金价值；金额由 Python `Decimal` 校验后以两位小数十进制文本存储，不参与浮点运算。首次访问旧数据库时会迁移每份保单、币种和目标日期对应的最新已确认保证值，目标日期转为估值日期，并保留来源、文档、备注和创建信息；未确认、非保证及纯退保金额不迁入。迁移事务完成后删除旧投影表，同时移除现金价值状态字段及旧记录中的退保价值列。现金价值记录可在保单现金价值页后续编辑，也可从两列 CSV（`年度,现金价值`）导入；年度按当年 12 月 31 日作为估值日期，币种使用页面当前筛选值，同保单、币种和日期的记录会覆盖金额，导入在单个数据库事务中完成。当前不存在家庭现金价值资产汇总。
 
-相关 API：`GET/POST /api/policies/{id}/cash-values`、`PATCH /api/cash-value-records/{id}`、`GET/POST /api/policies/{id}/cash-value-projections`、`GET/PATCH /api/cash-value-projections/{id}`、`POST /api/cash-value-projections/{id}/confirm`。登录家庭成员可读取；新增、修改、确认和替代操作要求管理员权限。现有架构是家庭级共享数据授权，没有逐保单用户所有权或通用审计日志；现金价值记录保留创建人及创建/更新时间，不提供删除实际记录的 API。
+当前使用的现金价值 API：`GET/POST /api/policies/{id}/cash-values`、`POST /api/policies/{id}/cash-values/import`、`PATCH /api/cash-value-records/{id}`。旧版投影 API 已删除。登录家庭成员可读取；新增、修改和导入操作要求管理员权限。现有架构是家庭级共享数据授权，没有逐保单用户所有权或通用审计日志；现金价值记录保留创建人及创建/更新时间，不提供删除实际记录的 API。
 
 ### 条款 PDF 原件与 Agent 索引
 

@@ -5,23 +5,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from cash_value_store import (
-    CashValueConflictError,
     CashValueValidationError,
-    confirm_cash_value_projection,
-    create_cash_value_projection,
     create_cash_value_record,
     get_cash_value_timeline,
-    list_cash_value_projections,
+    import_cash_value_records,
+    initialize_cash_value_store,
     list_cash_value_records,
-    update_cash_value_projection,
+    update_cash_value_record,
 )
 from policy_store import (
     create_policy,
     delete_policy,
     family_summary,
     get_policy,
-    initialize_store,
-    update_policy,
 )
 
 
@@ -29,7 +25,7 @@ class CashValueStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = TemporaryDirectory()
         self.database_path = Path(self.temp_dir.name) / "ff.sqlite3"
-        self.policy = create_policy(self.database_path, {
+        create_policy(self.database_path, {
             "id": "policy-1",
             "name": "储蓄保险",
             "insured": "林先生",
@@ -39,254 +35,104 @@ class CashValueStoreTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def test_policy_status_defaults_and_can_be_updated(self):
-        self.assertEqual(self.policy["cashValueStatus"], "unknown")
-        updated = update_policy(
-            self.database_path, "policy-1", {"cashValueStatus": "available"}
-        )
-        self.assertEqual(updated["cashValueStatus"], "available")
-        with self.assertRaisesRegex(ValueError, "现金价值状态"):
-            update_policy(self.database_path, "policy-1", {"cashValueStatus": "yes"})
-
-    def test_existing_policy_migrates_with_unknown_status(self):
-        legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
-        legacy_data = {
-            "id": "legacy-policy",
-            "name": "旧保单",
-            "company": "",
-            "policyNumber": "",
-            "insured": "林先生",
-            "type": "储蓄险",
-            "frequency": "yearly",
-            "startDate": "2020-01-01",
-            "createdAt": "2020-01-01T00:00:00+00:00",
-            "updatedAt": "2020-01-01T00:00:00+00:00",
-        }
-        with sqlite3.connect(legacy_path) as connection:
-            connection.execute(
-                """CREATE TABLE policies (
-                    id TEXT PRIMARY KEY, data TEXT NOT NULL, name TEXT NOT NULL,
-                    company TEXT NOT NULL, policy_number TEXT NOT NULL,
-                    insured TEXT NOT NULL, type TEXT NOT NULL, frequency TEXT NOT NULL,
-                    start_date TEXT NOT NULL, updated_at TEXT NOT NULL
-                )"""
-            )
-            connection.execute(
-                "INSERT INTO policies VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    "legacy-policy", json.dumps(legacy_data), "旧保单", "", "",
-                    "林先生", "储蓄险", "yearly", "2020-01-01",
-                    "2020-01-01T00:00:00+00:00",
-                ),
-            )
-
-        initialize_store(legacy_path)
-
-        self.assertEqual(get_policy(legacy_path, "legacy-policy")["cashValueStatus"], "unknown")
-        with sqlite3.connect(legacy_path) as connection:
-            self.assertEqual(
-                connection.execute(
-                    "SELECT cash_value_status FROM policies WHERE id = 'legacy-policy'"
-                ).fetchone()[0],
-                "unknown",
-            )
-
-    def test_actual_records_accept_optional_values_and_preserve_history(self):
-        cash_only = create_cash_value_record(self.database_path, "policy-1", {
+    def test_records_can_be_created_listed_and_edited(self):
+        first = create_cash_value_record(self.database_path, "policy-1", {
             "valuationDate": "2025-01-01",
             "currency": "CNY",
-            "cashValue": "0",
-            "sourceType": "manual",
+            "cashValue": "1234.5",
+            "sourceType": "policy_cash_value_table",
+            "notes": "现有备注保留",
         })
-        surrender_only = create_cash_value_record(self.database_path, "policy-1", {
+        second = create_cash_value_record(self.database_path, "policy-1", {
             "valuationDate": "2026-01-01",
             "currency": "USD",
-            "surrenderValue": "1234.50",
-            "sourceType": "insurer_statement",
+            "cashValue": 2000,
         })
 
-        records = list_cash_value_records(self.database_path, "policy-1")
+        updated = update_cash_value_record(self.database_path, first["id"], {
+            "valuationDate": "2025-02-01",
+            "cashValue": "2345.67",
+        })
 
-        self.assertEqual([record["id"] for record in records], [surrender_only["id"], cash_only["id"]])
-        self.assertEqual(cash_only["cashValue"], "0.00")
-        self.assertIsNone(cash_only["surrenderValue"])
-        self.assertIsNone(surrender_only["cashValue"])
-        self.assertEqual(surrender_only["surrenderValue"], "1234.50")
-        self.assertNotEqual(cash_only["id"], surrender_only["id"])
+        self.assertEqual(updated["cashValue"], "2345.67")
+        self.assertEqual(updated["valuationDate"], "2025-02-01")
+        self.assertEqual(updated["sourceType"], "policy_cash_value_table")
+        self.assertEqual(updated["notes"], "现有备注保留")
+        self.assertEqual(second["sourceType"], "manual")
+        self.assertEqual([item["id"] for item in list_cash_value_records(
+            self.database_path, "policy-1"
+        )], [second["id"], first["id"]])
+        self.assertNotIn("surrenderValue", updated)
         with sqlite3.connect(self.database_path) as connection:
             self.assertEqual(
                 connection.execute(
                     "SELECT typeof(cash_value) FROM policy_cash_value_records WHERE id = ?",
-                    (cash_only["id"],),
+                    (first["id"],),
                 ).fetchone()[0],
                 "text",
             )
 
-    def test_cash_value_timeline_uses_year_end_values_and_keeps_null_unknown(self):
-        create_policy(self.database_path, {
-            "id": "policy-2",
-            "name": "医疗储蓄险",
-            "insured": "林先生",
-            "startDate": "2021-01-01",
-        })
-        create_policy(self.database_path, {
-            "id": "policy-3",
-            "name": "美元保单",
-            "insured": "林先生",
-            "startDate": "2022-01-01",
-        })
-        create_cash_value_record(self.database_path, "policy-1", {
-            "valuationDate": "2024-12-01",
+    def test_import_upserts_year_end_records_for_selected_currency(self):
+        existing = create_cash_value_record(self.database_path, "policy-1", {
+            "valuationDate": "2025-12-31",
             "currency": "CNY",
-            "cashValue": "100.10",
-            "sourceType": "manual",
+            "cashValue": "123.45",
+            "sourceType": "policy_cash_value_table",
+            "notes": "手工维护的说明",
         })
-        create_cash_value_record(self.database_path, "policy-1", {
-            "valuationDate": "2025-03-01",
-            "currency": "CNY",
-            "cashValue": "120.10",
-            "sourceType": "manual",
-        })
-        create_cash_value_record(self.database_path, "policy-2", {
-            "valuationDate": "2024-06-01",
-            "currency": "CNY",
-            "cashValue": "200.20",
-            "sourceType": "manual",
-        })
-        create_cash_value_record(self.database_path, "policy-2", {
-            "valuationDate": "2025-07-01",
-            "currency": "CNY",
-            "surrenderValue": "210.00",
-            "sourceType": "manual",
-        })
-        create_cash_value_record(self.database_path, "policy-3", {
-            "valuationDate": "2025-09-01",
+        other_currency = create_cash_value_record(self.database_path, "policy-1", {
+            "valuationDate": "2025-12-31",
             "currency": "USD",
-            "cashValue": "50.25",
-            "sourceType": "manual",
+            "cashValue": "50",
         })
 
-        timeline = get_cash_value_timeline(self.database_path, through_year=2025)
-        currencies = {item["currency"]: item["points"] for item in timeline["currencies"]}
-        cny_2024 = currencies["CNY"][0]
-        cny_2025 = currencies["CNY"][1]
-        usd_2025 = currencies["USD"][1]
-        policy_points = {
-            item["policyId"]: {point["year"]: point for point in item["points"]}
-            for item in timeline["policies"]
-        }
-
-        self.assertEqual(timeline["firstYear"], 2024)
-        self.assertEqual(timeline["lastYear"], 2025)
-        self.assertEqual(cny_2024["total"], "300.30")
-        self.assertEqual(cny_2024["policyCount"], 2)
-        self.assertEqual(cny_2025["total"], "120.10")
-        self.assertEqual(cny_2025["policyCount"], 1)
-        self.assertEqual(cny_2025["unknownPolicies"][0]["policyId"], "policy-2")
-        self.assertEqual(cny_2025["unknownPolicies"][0]["valuationDate"], "2025-07-01")
-        self.assertEqual(usd_2025["total"], "50.25")
-        self.assertIsNone(policy_points["policy-2"][2025]["cashValue"])
-        self.assertEqual(policy_points["policy-2"][2025]["valuationDate"], "2025-07-01")
-
-    def test_cash_value_timeline_includes_latest_confirmed_forecasts_separately(self):
-        create_policy(self.database_path, {
-            "id": "policy-2",
-            "name": "另一份保单",
-            "insured": "林先生",
-            "startDate": "2021-01-01",
-        })
-        first_version = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "insurer_illustration",
-            "points": [
-                {"targetDate": "2030-01-01", "projectionBasis": "guaranteed", "cashValue": "1000"},
-                {"targetDate": "2030-12-01", "projectionBasis": "guaranteed", "cashValue": "1100"},
-                {"targetDate": "2031-12-01", "projectionBasis": "guaranteed", "cashValue": "1300"},
-            ],
-        })
-        confirm_cash_value_projection(self.database_path, first_version["id"])
-        second_version = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-02-01",
-            "sourceType": "insurer_illustration",
-            "points": [
-                {"targetDate": "2030-01-01", "projectionBasis": "guaranteed", "cashValue": "1150"},
-                {"targetDate": "2030-12-01", "projectionBasis": "guaranteed", "cashValue": "1200"},
-                {"targetDate": "2031-12-01", "projectionBasis": "guaranteed", "cashValue": "1400"},
-                {"targetDate": "2031-12-01", "projectionBasis": "non_guaranteed", "surrenderValue": "1800"},
-            ],
-        })
-        confirm_cash_value_projection(self.database_path, second_version["id"])
-        third_version = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-03-01",
-            "sourceType": "manual",
-            "points": [{
-                "targetDate": "2032-12-01",
-                "projectionBasis": "guaranteed",
-                "cashValue": "1700",
-            }],
-        })
-        confirm_cash_value_projection(self.database_path, third_version["id"])
-        other_policy_version = create_cash_value_projection(self.database_path, "policy-2", {
-            "currency": "CNY",
-            "projectionDate": "2026-02-15",
-            "sourceType": "manual",
-            "points": [{
-                "targetDate": "2030-11-01",
-                "projectionBasis": "non_guaranteed",
-                "cashValue": "600.25",
-            }],
-        })
-        confirm_cash_value_projection(self.database_path, other_policy_version["id"])
-        draft = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-04-01",
-            "sourceType": "manual",
-            "points": [{
-                "targetDate": "2033-12-31",
-                "projectionBasis": "guaranteed",
-                "cashValue": "9999",
-            }],
-        })
-
-        timeline = get_cash_value_timeline(self.database_path, through_year=2026)
-        cny = timeline["projectionCurrencies"][0]
-        points_by_year = {point["year"]: point for point in cny["points"]}
-        year_2030 = points_by_year[2030]
-        year_2031 = points_by_year[2031]
-        year_2032 = points_by_year[2032]
-
-        self.assertEqual(timeline["currencies"], [])
-        self.assertEqual(cny["currency"], "CNY")
-        self.assertEqual(year_2030["guaranteed"]["total"], "1200.00")
-        self.assertEqual(year_2030["guaranteed"]["policyCount"], 1)
-        self.assertEqual(year_2030["non_guaranteed"]["total"], "600.25")
-        self.assertEqual(year_2030["non_guaranteed"]["policyCount"], 1)
-        self.assertEqual(year_2031["guaranteed"]["total"], "1400.00")
-        self.assertIsNone(year_2031["non_guaranteed"]["total"])
-        self.assertEqual(year_2031["non_guaranteed"]["policyCount"], 0)
-        self.assertEqual(
-            year_2031["non_guaranteed"]["unknownPolicies"][0]["policyId"],
+        result = import_cash_value_records(
+            self.database_path,
             "policy-1",
+            "CNY",
+            [
+                {"valuationDate": "2025-12-31", "cashValue": "200"},
+                {"valuationDate": "2026-12-31", "cashValue": "300.50"},
+            ],
+            created_by="admin@example.com",
         )
-        self.assertEqual(year_2032["guaranteed"]["total"], "1700.00")
 
-    def test_actual_record_can_store_both_values_in_the_same_currency(self):
-        record = create_cash_value_record(self.database_path, "policy-1", {
-            "valuationDate": "2026-03-01",
-            "currency": "HKD",
-            "cashValue": "1200.25",
-            "surrenderValue": "999.99",
-            "sourceType": "insurer_quotation",
-        })
+        records = list_cash_value_records(self.database_path, "policy-1")
+        by_date_currency = {
+            (record["valuationDate"], record["currency"]): record for record in records
+        }
+        updated = by_date_currency[("2025-12-31", "CNY")]
+        created = by_date_currency[("2026-12-31", "CNY")]
+        self.assertEqual(result, {"created": 1, "updated": 1})
+        self.assertEqual(updated["id"], existing["id"])
+        self.assertEqual(updated["cashValue"], "200.00")
+        self.assertEqual(updated["sourceType"], "policy_cash_value_table")
+        self.assertEqual(updated["notes"], "手工维护的说明")
+        self.assertEqual(by_date_currency[("2025-12-31", "USD")]["id"], other_currency["id"])
+        self.assertEqual(created["cashValue"], "300.50")
+        self.assertEqual(created["createdBy"], "admin@example.com")
 
-        self.assertEqual(record["currency"], "HKD")
-        self.assertEqual(record["cashValue"], "1200.25")
-        self.assertEqual(record["surrenderValue"], "999.99")
+    def test_import_rejects_duplicate_or_non_year_end_rows_without_changes(self):
+        with self.assertRaises(CashValueValidationError):
+            import_cash_value_records(
+                self.database_path,
+                "policy-1",
+                "CNY",
+                [
+                    {"valuationDate": "2025-12-31", "cashValue": "100"},
+                    {"valuationDate": "2025-12-31", "cashValue": "200"},
+                ],
+            )
+        with self.assertRaises(CashValueValidationError):
+            import_cash_value_records(
+                self.database_path,
+                "policy-1",
+                "CNY",
+                [{"valuationDate": "2026-01-01", "cashValue": "200"}],
+            )
+        self.assertEqual(list_cash_value_records(self.database_path, "policy-1"), [])
 
-    def test_actual_record_rejects_missing_negative_and_invalid_amounts(self):
+    def test_records_require_valid_cash_value_currency_date_and_policy(self):
         base = {
             "valuationDate": "2026-01-01",
             "currency": "CNY",
@@ -299,21 +145,17 @@ class CashValueStoreTests(unittest.TestCase):
             {"cashValue": "NaN"},
             {"cashValue": 0.1},
             {"cashValue": "1", "currency": "ZZZ"},
+            {"cashValue": "1", "valuationDate": "2026-02-29"},
         ):
             with self.subTest(values=values), self.assertRaises(CashValueValidationError):
                 create_cash_value_record(self.database_path, "policy-1", {**base, **values})
 
-    def test_actual_record_accepts_integer_amount_without_float_conversion(self):
-        record = create_cash_value_record(self.database_path, "policy-1", {
-            "valuationDate": "2026-01-01",
-            "currency": "CNY",
-            "cashValue": 1000,
-            "sourceType": "manual",
-        })
+        with self.assertRaises(KeyError):
+            create_cash_value_record(self.database_path, "missing", {
+                **base, "cashValue": "1",
+            })
 
-        self.assertEqual(record["cashValue"], "1000.00")
-
-    def test_database_rejects_actual_records_without_amounts(self):
+    def test_database_requires_cash_value(self):
         create_cash_value_record(self.database_path, "policy-1", {
             "valuationDate": "2026-01-01",
             "currency": "CNY",
@@ -325,177 +167,195 @@ class CashValueStoreTests(unittest.TestCase):
                 connection.execute(
                     """INSERT INTO policy_cash_value_records(
                         id, policy_id, valuation_date, currency, cash_value,
-                        surrender_value, source_type, created_at, updated_at
+                        source_type, created_at, updated_at
                     ) VALUES('invalid', 'policy-1', '2026-02-01', 'CNY',
-                        NULL, NULL, 'manual', 'now', 'now')"""
+                        NULL, 'manual', 'now', 'now')"""
                 )
 
-    def test_actual_records_require_real_currency_and_existing_policy(self):
-        with self.assertRaises(CashValueValidationError):
-            create_cash_value_record(self.database_path, "policy-1", {
-                "valuationDate": "2026-02-29",
-                "currency": "CNY",
-                "cashValue": "1",
+    def test_timeline_sums_latest_annual_values_by_currency(self):
+        create_policy(self.database_path, {
+            "id": "policy-2",
+            "name": "医疗储蓄险",
+            "insured": "林先生",
+            "startDate": "2021-01-01",
+        })
+        create_policy(self.database_path, {
+            "id": "policy-3",
+            "name": "美元保单",
+            "insured": "林先生",
+            "startDate": "2022-01-01",
+        })
+        for policy_id, valuation_date, currency, cash_value in (
+            ("policy-1", "2024-12-01", "CNY", "100.10"),
+            ("policy-1", "2025-03-01", "CNY", "120.10"),
+            ("policy-2", "2024-06-01", "CNY", "200.20"),
+            ("policy-2", "2025-07-01", "CNY", "210.20"),
+            ("policy-3", "2025-09-01", "USD", "50.25"),
+        ):
+            create_cash_value_record(self.database_path, policy_id, {
+                "valuationDate": valuation_date,
+                "currency": currency,
+                "cashValue": cash_value,
                 "sourceType": "manual",
             })
-        with self.assertRaises(KeyError):
-            list_cash_value_records(self.database_path, "missing")
 
-    def test_projection_versions_keep_guaranteed_and_non_guaranteed_points_separate(self):
-        shared_date_points = [
-            {
-                "targetDate": "2030-01-01",
-                "policyYear": 10,
-                "projectionBasis": "guaranteed",
-                "cashValue": "1000.00",
-            },
-            {
-                "targetDate": "2030-01-01",
-                "policyYear": 10,
-                "projectionBasis": "non_guaranteed",
-                "surrenderValue": "1800.00",
-            },
-        ]
-        first = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "insurer_illustration",
-            "points": shared_date_points,
-        })
-        second = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "USD",
-            "projectionDate": "2026-02-01",
-            "sourceType": "manual",
-            "points": [shared_date_points[0]],
-        })
+        timeline = get_cash_value_timeline(self.database_path, through_year=2025)
+        currencies = {item["currency"]: item["points"] for item in timeline["currencies"]}
+        cny_2024, cny_2025 = currencies["CNY"]
+        usd_2024, usd_2025 = currencies["USD"]
 
-        projections = list_cash_value_projections(self.database_path, "policy-1")
+        self.assertEqual(timeline["firstYear"], 2024)
+        self.assertEqual(timeline["lastYear"], 2025)
+        self.assertEqual((cny_2024["total"], cny_2024["policyCount"]), ("300.30", 2))
+        self.assertEqual((cny_2025["total"], cny_2025["policyCount"]), ("330.30", 2))
+        self.assertIsNone(usd_2024["total"])
+        self.assertEqual(usd_2025["total"], "50.25")
+        self.assertNotIn("projectionCurrencies", timeline)
 
-        self.assertEqual([item["id"] for item in projections], [second["id"], first["id"]])
-        self.assertEqual(
-            {point["projectionBasis"] for point in first["points"]},
-            {"guaranteed", "non_guaranteed"},
-        )
-        self.assertEqual(first["status"], "draft")
-
-    def test_projection_cannot_be_created_as_confirmed_without_confirmation_action(self):
-        projection = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "manual",
-            "status": "confirmed",
-            "points": [{
-                "targetDate": "2030-01-01",
-                "projectionBasis": "guaranteed",
-                "cashValue": "10",
-            }],
-        })
-
-        self.assertEqual(projection["status"], "draft")
-
-    def test_projection_duplicate_points_and_invalid_amounts_are_rejected(self):
-        duplicate = {
-            "targetDate": "2030-01-01",
-            "projectionBasis": "guaranteed",
-            "cashValue": "10",
-        }
-        base = {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "manual",
-        }
-        with self.assertRaisesRegex(CashValueValidationError, "不能重复"):
-            create_cash_value_projection(self.database_path, "policy-1", {
-                **base, "points": [duplicate, duplicate],
-            })
-        with self.assertRaises(CashValueValidationError):
-            create_cash_value_projection(self.database_path, "policy-1", {
-                **base,
-                "points": [{
-                    "targetDate": "2030-01-01",
-                    "projectionBasis": "guaranteed",
-                    "cashValue": "-1",
-                }],
-            })
-
-    def test_database_enforces_projection_point_uniqueness(self):
-        projection = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "manual",
-            "points": [{
-                "targetDate": "2030-01-01",
-                "projectionBasis": "guaranteed",
-                "cashValue": "10",
-            }],
-        })
+    def test_legacy_projection_and_redundant_columns_migrate_to_one_cash_value_table(self):
         with sqlite3.connect(self.database_path) as connection:
-            with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute("DROP TABLE policies")
+            connection.execute(
+                """CREATE TABLE policies (
+                    id TEXT PRIMARY KEY, data TEXT NOT NULL, name TEXT NOT NULL,
+                    company TEXT NOT NULL, policy_number TEXT NOT NULL,
+                    insured TEXT NOT NULL, type TEXT NOT NULL, frequency TEXT NOT NULL,
+                    start_date TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    cash_value_status TEXT NOT NULL DEFAULT 'unknown'
+                        CHECK(cash_value_status IN ('unknown', 'available', 'not_available'))
+                )"""
+            )
+            for policy_id, name in (("policy-1", "一号保单"), ("policy-2", "二号保单")):
+                data = {
+                    "id": policy_id, "name": name, "insured": "林先生",
+                    "startDate": "2020-01-01", "cashValueStatus": "available",
+                }
                 connection.execute(
-                    """INSERT INTO policy_cash_value_projection_points(
-                        id, projection_id, target_date, projection_basis,
-                        cash_value
-                    ) VALUES('duplicate', ?, '2030-01-01', 'guaranteed', '20.00')""",
-                    (projection["id"],),
+                    """INSERT INTO policies VALUES(?, ?, ?, '', '', ?, '', 'yearly',
+                        '2020-01-01', '2026-01-01', 'available')""",
+                    (policy_id, json.dumps(data, ensure_ascii=False), name, "林先生"),
+                )
+            connection.executescript(
+                """
+                CREATE TABLE policy_cash_value_records (
+                    id TEXT PRIMARY KEY, policy_id TEXT NOT NULL,
+                    valuation_date TEXT NOT NULL, currency TEXT NOT NULL,
+                    cash_value TEXT, surrender_value TEXT,
+                    source_type TEXT NOT NULL, source_document_id TEXT, notes TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, created_by TEXT
+                );
+                CREATE TABLE policy_cash_value_projections (
+                    id TEXT PRIMARY KEY, policy_id TEXT NOT NULL, currency TEXT NOT NULL,
+                    projection_date TEXT NOT NULL, source_type TEXT NOT NULL,
+                    source_document_id TEXT, status TEXT NOT NULL, notes TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, created_by TEXT
+                );
+                CREATE TABLE policy_cash_value_projection_points (
+                    id TEXT PRIMARY KEY, projection_id TEXT NOT NULL,
+                    target_date TEXT NOT NULL, policy_year INTEGER,
+                    projection_basis TEXT NOT NULL, cash_value TEXT,
+                    surrender_value TEXT, notes TEXT
+                );
+                """
+            )
+            connection.executemany(
+                """INSERT INTO policy_cash_value_records VALUES(
+                    ?, 'policy-1', ?, 'CNY', ?, ?, 'manual', NULL, NULL,
+                    '2025-01-01', '2025-01-01', NULL)""",
+                [
+                    ("existing-cash", "2025-01-01", "50.00", "40.00"),
+                    ("surrender-only", "2025-02-01", None, "45.00"),
+                ],
+            )
+            projections = (
+                ("old", "policy-1", "2026-01-01", "confirmed", "旧版本"),
+                ("new", "policy-1", "2026-06-01", "confirmed", "最新版本"),
+                ("draft", "policy-1", "2026-10-01", "draft", "未确认版本"),
+                ("other-policy", "policy-2", "2026-02-01", "confirmed", None),
+            )
+            for projection_id, policy_id, projection_date, status, notes in projections:
+                connection.execute(
+                    """INSERT INTO policy_cash_value_projections VALUES(
+                        ?, ?, 'CNY', ?, 'insurer_illustration', NULL, ?, ?,
+                        ?, ?, NULL)""",
+                    (
+                        projection_id, policy_id, projection_date, status, notes,
+                        projection_date, projection_date,
+                    ),
+                )
+            points = (
+                ("old-2030", "old", "2030-01-01", 10, "guaranteed", "100.00", None),
+                ("old-2031", "old", "2031-01-01", 11, "guaranteed", "150.00", None),
+                ("old-nonguaranteed", "old", "2030-01-01", 10, "non_guaranteed", "999.00", None),
+                ("new-2030", "new", "2030-01-01", 10, "guaranteed", "120.00", "点备注"),
+                ("draft-2030", "draft", "2030-01-01", 10, "guaranteed", "9999.00", None),
+                ("other-2030", "other-policy", "2030-01-01", 10, "guaranteed", "200.00", None),
+            )
+            for point_id, projection_id, target_date, year, basis, value, notes in points:
+                connection.execute(
+                    """INSERT INTO policy_cash_value_projection_points VALUES(
+                        ?, ?, ?, ?, ?, ?, NULL, ?)""",
+                    (point_id, projection_id, target_date, year, basis, value, notes),
                 )
 
-    def test_confirmed_projection_is_immutable_and_can_be_superseded(self):
-        projection = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "policy_cash_value_table",
-            "points": [{
-                "targetDate": "2030-01-01",
-                "projectionBasis": "guaranteed",
-                "cashValue": "100",
-            }],
-        })
-        confirmed = confirm_cash_value_projection(self.database_path, projection["id"])
-        self.assertEqual(confirmed["status"], "confirmed")
-        with self.assertRaises(CashValueConflictError):
-            update_cash_value_projection(
-                self.database_path, projection["id"], {"notes": "silent overwrite"}
+        initialize_cash_value_store(self.database_path)
+
+        records = list_cash_value_records(self.database_path, "policy-1")
+        migrated = {item["valuationDate"]: item for item in records}
+        self.assertEqual(migrated["2025-01-01"]["cashValue"], "50.00")
+        self.assertEqual(migrated["2030-01-01"]["cashValue"], "120.00")
+        self.assertEqual(migrated["2031-01-01"]["cashValue"], "150.00")
+        self.assertEqual(migrated["2030-01-01"]["sourceType"], "insurer_illustration")
+        self.assertIn("旧版本", migrated["2031-01-01"]["notes"])
+        self.assertIn("点备注", migrated["2030-01-01"]["notes"])
+        self.assertEqual(
+            [item["cashValue"] for item in list_cash_value_records(
+                self.database_path, "policy-2"
+            )],
+            ["200.00"],
+        )
+        self.assertNotIn("cashValueStatus", get_policy(self.database_path, "policy-1"))
+        with sqlite3.connect(self.database_path) as connection:
+            tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            record_columns = {
+                row[1] for row in connection.execute(
+                    "PRAGMA table_info(policy_cash_value_records)"
+                )
+            }
+            policy_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(policies)")
+            }
+            self.assertNotIn("policy_cash_value_projections", tables)
+            self.assertNotIn("policy_cash_value_projection_points", tables)
+            self.assertNotIn("surrender_value", record_columns)
+            self.assertNotIn("cash_value_status", policy_columns)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM policy_cash_value_records"
+                ).fetchone()[0],
+                4,
             )
 
-        superseded = update_cash_value_projection(
-            self.database_path, projection["id"], {"status": "superseded"}
+        initialize_cash_value_store(self.database_path)
+        self.assertEqual(
+            len(list_cash_value_records(self.database_path, "policy-1")), 3
         )
 
-        self.assertEqual(superseded["status"], "superseded")
-        self.assertEqual(superseded["points"][0]["cashValue"], "100.00")
-
-    def test_projection_cannot_be_confirmed_without_points(self):
-        projection = create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "manual",
-            "points": [],
-        })
-        with self.assertRaisesRegex(CashValueValidationError, "至少需要一个"):
-            confirm_cash_value_projection(self.database_path, projection["id"])
-
-    def test_cash_values_and_projections_do_not_enter_existing_asset_summary(self):
+    def test_cash_values_do_not_enter_existing_asset_summary(self):
         create_cash_value_record(self.database_path, "policy-1", {
             "valuationDate": "2026-01-01",
             "currency": "USD",
             "cashValue": "5000",
             "sourceType": "manual",
         })
-        create_cash_value_projection(self.database_path, "policy-1", {
-            "currency": "CNY",
-            "projectionDate": "2026-01-01",
-            "sourceType": "manual",
-            "points": [{
-                "targetDate": "2030-01-01",
-                "projectionBasis": "non_guaranteed",
-                "cashValue": "9000",
-            }],
-        })
 
         summary = family_summary(self.database_path)
 
         self.assertNotIn("cashValueAssets", summary)
-        self.assertNotIn("projectedCashValue", summary)
 
     def test_policy_deletion_removes_values_but_does_not_remove_documents(self):
         from document_store import create_document, get_document
