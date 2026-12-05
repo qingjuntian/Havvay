@@ -572,6 +572,7 @@
 
   function renderCashValueDashboardChart() {
     var container = document.getElementById('cash-value-timeline-charts');
+    var currentYear = new Date().getFullYear();
     var message = cashValueTimelineError
       ? '<p class="cash-value-timeline-error">保底现金价值年度图读取失败：' + escapeHtml(cashValueTimelineError) + '</p>'
       : '';
@@ -583,10 +584,13 @@
       container.innerHTML = message + '<div class="cash-value-empty">还没有可展示的现金价值记录。</div>';
     } else {
       container.innerHTML = message + cashValueTimeline.currencies.map(function (series) {
+        var points = series.points.filter(function (point) {
+          return point.year >= currentYear;
+        });
         return '<section class="cash-value-timeline-currency"><h4>' + escapeHtml(series.currency) +
           ' <span>保底现金价值合计</span></h4><div class="cash-value-timeline-scroll">' +
           renderCashValueLineChart(
-            series.points, 'total', series.currency, true,
+            points, 'total', series.currency, true,
             series.currency + ' 各保单保底现金价值年度合计'
           ) + '</div></section>';
       }).join('');
