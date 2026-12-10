@@ -1,0 +1,30 @@
+version: "3.8"
+
+services:
+  bookview:
+    image: bookview:2026-12-10-tanshu-image-signature
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BOOKVIEW_DATABASE_PATH: /app/data/bookview-v2.sqlite3
+      BOOKVIEW_ENABLE_API_DOCS: "false"
+    expose:
+      - "8766"
+    volumes:
+      - ./data:/app/data
+    networks:
+      - proxy
+      - data-network
+
+networks:
+  proxy:
+    external: true
+    name: proxy
+  data-network:
+    external: true
+    name: data-network
