@@ -1,6 +1,7 @@
 """Bookview catalog API and Authentik OIDC integration."""
 
 import hmac
+import json
 import logging
 import os
 import re
@@ -68,6 +69,18 @@ class CategoryCreate(StrictModel):
         return value
 
 
+class CategoryDelete(StrictModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    replacement: str = Field(..., min_length=1, max_length=60)
+
+    @validator("name", "replacement")
+    def normalize_category_names(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("category names must not be blank")
+        return value
+
+
 def _validated_tanshu_cover_image_url(value: str) -> str:
         try:
             parts = urlsplit(value.strip())
@@ -102,6 +115,7 @@ class BookCreate(StrictModel):
     description: str = Field("", max_length=199)
     douban_url: str = Field("", max_length=1000)
     cover_image_url: str = Field("", max_length=2000)
+    sharing_level: Literal["family", "guest"] = "guest"
 
     @validator("title")
     def title_is_not_blank(cls, value: str) -> str:
@@ -124,8 +138,12 @@ class BookCreate(StrictModel):
             raise ValueError("categories must be non-empty strings of at most 60 characters")
         return list(dict.fromkeys(categories))
 
-    @validator("description", "douban_url")
-    def trim_book_text(cls, value: str) -> str:
+    @validator("description")
+    def clean_book_description(cls, value: str) -> str:
+        return store.clean_description(value)
+
+    @validator("douban_url")
+    def trim_douban_url(cls, value: str) -> str:
         return value.strip()
 
     @validator("cover_image_url")
@@ -143,6 +161,7 @@ class BookUpdate(StrictModel):
     categories: Optional[list[str]] = Field(None, max_items=20)
     description: Optional[str] = Field(None, max_length=199)
     douban_url: Optional[str] = Field(None, max_length=1000)
+    sharing_level: Optional[Literal["family", "guest"]] = None
 
     @validator("title")
     def normalize_title(cls, value: str | None) -> str | None:
@@ -171,11 +190,15 @@ class BookUpdate(StrictModel):
             raise ValueError("categories must be non-empty strings of at most 60 characters")
         return list(dict.fromkeys(categories))
 
-    @validator("description", "douban_url")
-    def trim_optional_book_text(cls, value: str | None) -> str | None:
+    @validator("description")
+    def clean_optional_book_description(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return value.strip()
+        return store.clean_description(value)
+
+    @validator("douban_url")
+    def trim_optional_douban_url(cls, value: str | None) -> str | None:
+        return value.strip() if value is not None else None
 
     @validator("douban_url")
     def validate_douban_url(cls, value: str | None) -> str | None:
@@ -275,13 +298,13 @@ class BatchImportRequest(StrictModel):
 
 
 class ReadingFootprintCreate(StrictModel):
-    event_type: Literal["purchase", "started", "reflection"]
+    event_type: Literal["purchase", "started", "finished", "reflection"]
     occurred_on: date
-    purchase_mood: str = Field("", max_length=500)
-    problem_to_solve: str = Field("", max_length=2000)
+    purchase_story: str = Field("", max_length=2000)
     reflection: str = Field("", max_length=2000)
+    sharing_level: Literal["self", "family", "guest"] = "self"
 
-    @validator("purchase_mood", "problem_to_solve", "reflection")
+    @validator("purchase_story", "reflection")
     def trim_footprint_text(cls, value: str) -> str:
         return value.strip()
 
@@ -290,13 +313,31 @@ class ReadingFootprintCreate(StrictModel):
         event_type = values.get("event_type")
         if event_type == "reflection" and not values.get("reflection"):
             raise ValueError("A reflection footprint needs a reflection.")
-        if event_type != "purchase" and (
-            values.get("purchase_mood") or values.get("problem_to_solve")
-        ):
-            raise ValueError("Purchase details can only be used for a purchase footprint.")
+        if event_type != "purchase" and values.get("purchase_story"):
+            raise ValueError("Purchase stories can only be used for a purchase footprint.")
         if event_type != "reflection" and values.get("reflection"):
             raise ValueError("Reflection text can only be used for a reflection footprint.")
         return values
+
+
+class ReadingStorySharingUpdate(StrictModel):
+    sharing_level: Literal["self", "family", "guest"]
+
+
+class ReadingCommentCreate(StrictModel):
+    body: str = Field(..., min_length=1, max_length=2000)
+    parent_comment_id: Optional[str] = Field(None, max_length=100)
+
+    @validator("body")
+    def trim_comment_body(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("A comment cannot be blank.")
+        return value
+
+
+class MessageClear(StrictModel):
+    notification_ids: list[str] = Field(default_factory=list, max_items=500)
 
 
 def _database_path() -> Path:
@@ -461,6 +502,8 @@ def _oidc_client():
 
 
 def require_user(request: Request) -> dict:
+    if request.session.get("guest_mode") is True:
+        raise HTTPException(status_code=403, detail="Guest access is read-only.")
     user = request.session.get("user")
     if not isinstance(user, dict) or not user.get("email"):
         raise HTTPException(status_code=401, detail="Authentik login is required.")
@@ -468,7 +511,26 @@ def require_user(request: Request) -> dict:
     if email not in _allowed_users():
         request.session.clear()
         raise HTTPException(status_code=403, detail="This account is not allowed to use Bookview.")
+    member_id = str(user.get("sub") or email)
+    store.register_member(
+        _database_path(),
+        member_id,
+        email,
+        str(user.get("name") or email),
+    )
     return user
+
+
+def require_reader(request: Request) -> dict:
+    if request.session.get("guest_mode") is True:
+        return {
+            "sub": "guest",
+            "name": "访客",
+            "email": "",
+            "guest": True,
+        }
+    user = require_user(request)
+    return {**user, "guest": False}
 
 
 def require_agent_token(authorization: str | None = Header(default=None)) -> None:
@@ -494,7 +556,10 @@ def initialize_database() -> None:
 
 
 @app.get("/", response_class=HTMLResponse)
-def library_ui() -> FileResponse:
+def library_ui(request: Request) -> FileResponse:
+    if request.query_params.get("guest") == "true":
+        request.session.clear()
+        request.session["guest_mode"] = True
     return FileResponse(Path(__file__).parent / "static" / "index.html")
 
 
@@ -504,9 +569,14 @@ def legacy_demo_redirect() -> RedirectResponse:
 
 
 @app.get("/book-import-prompt", response_class=PlainTextResponse)
-def book_import_prompt() -> str:
+def book_import_prompt(_: dict = Depends(require_user)) -> str:
     prompt_path = Path(__file__).resolve().parents[1] / "BOOK_IMPORT_PROMPT.md"
-    return prompt_path.read_text(encoding="utf-8")
+    prompt = prompt_path.read_text(encoding="utf-8")
+    categories = json.dumps(
+        store.list_categories(_database_path()),
+        ensure_ascii=False,
+    )
+    return prompt.replace("{{AVAILABLE_CATEGORIES_JSON}}", categories)
 
 
 @app.get("/health")
@@ -516,6 +586,7 @@ def health() -> dict:
 
 @app.get("/auth/login")
 async def login(request: Request):
+    request.session.clear()
     client = _oidc_client()
     return await client.authorize_redirect(
         request,
@@ -1009,27 +1080,44 @@ def get_books(
     category: Optional[str] = Query(None, max_length=60),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    _: dict = Depends(require_user),
+    user: dict = Depends(require_reader),
 ) -> list[dict]:
     return store.list_books(
-        _database_path(), query, category, limit, offset, include_readers=True
+        _database_path(),
+        query,
+        category,
+        limit,
+        offset,
+        include_readers=True,
+        is_guest=user["guest"],
+        member_id=user["sub"],
     )
 
 
 @app.get("/api/books/{book_id}")
-def get_book(book_id: str, _: dict = Depends(require_user)) -> dict:
+def get_book(book_id: str, user: dict = Depends(require_reader)) -> dict:
     try:
-        return store.get_book(_database_path(), book_id)
+        return store.get_book(_database_path(), book_id, is_guest=user["guest"])
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Book not found.") from exc
 
 
+@app.delete("/api/books/{book_id}")
+def delete_book(book_id: str, _: dict = Depends(require_user)) -> dict:
+    try:
+        store.delete_book(_database_path(), book_id)
+    except store.BookNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Book not found.") from exc
+    return {"id": book_id, "deleted": True}
+
+
 @app.get("/api/me")
-def get_current_user(user: dict = Depends(require_user)) -> dict:
+def get_current_user(user: dict = Depends(require_reader)) -> dict:
     return {
         "sub": str(user.get("sub") or user["email"]),
-        "name": str(user.get("name") or user["email"]),
-        "email": str(user["email"]),
+        "name": str(user.get("name") or user["email"] or "访客"),
+        "email": str(user.get("email") or ""),
+        "guest": user["guest"],
     }
 
 
@@ -1059,9 +1147,11 @@ async def upload_book_cover(
 
 
 @app.get("/api/books/{book_id}/cover/image")
-def get_book_cover(book_id: str, _: dict = Depends(require_user)):
+def get_book_cover(book_id: str, user: dict = Depends(require_reader)):
     try:
-        path, media_type = store.get_book_cover(_database_path(), book_id)
+        path, media_type = store.get_book_cover(
+            _database_path(), book_id, is_guest=user["guest"]
+        )
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Book not found.") from exc
     except FileNotFoundError as exc:
@@ -1085,9 +1175,16 @@ def delete_book_cover(book_id: str, _: dict = Depends(require_user)) -> dict:
 
 
 @app.get("/api/books/{book_id}/reading-footprints")
-def get_reading_footprints(book_id: str, _: dict = Depends(require_user)) -> list[dict]:
+def get_reading_footprints(
+    book_id: str, user: dict = Depends(require_reader)
+) -> list[dict]:
     try:
-        return store.list_reading_footprints(_database_path(), book_id)
+        return store.list_reading_footprints(
+            _database_path(),
+            book_id,
+            is_guest=user["guest"],
+            member_id=user["sub"],
+        )
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Book not found.") from exc
 
@@ -1097,9 +1194,142 @@ def get_reading_stories(
     query: str = Query("", max_length=250),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    _: dict = Depends(require_user),
+    user: dict = Depends(require_reader),
 ) -> dict:
-    return store.list_reading_stories(_database_path(), query, limit, offset)
+    return store.list_reading_stories(
+        _database_path(),
+        query,
+        limit,
+        offset,
+        is_guest=user["guest"],
+        member_id=user["sub"],
+    )
+
+
+@app.get("/api/reading-stories/{story_id}/comments")
+def get_story_comments(
+    story_id: str, user: dict = Depends(require_reader)
+) -> list[dict]:
+    try:
+        return store.list_story_comments(
+            _database_path(),
+            story_id,
+            str(user.get("sub") or user.get("email") or "guest"),
+            is_guest=user["guest"],
+        )
+    except store.ReadingStoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Reading story not found.") from exc
+
+
+@app.post("/api/reading-stories/{story_id}/comments", status_code=201)
+def post_story_comment(
+    story_id: str,
+    payload: ReadingCommentCreate,
+    user: dict = Depends(require_user),
+) -> dict:
+    email = str(user["email"]).strip().lower()
+    member_id = str(user.get("sub") or email)
+    member_name = str(user.get("name") or email).strip()[:120] or email
+    try:
+        return store.create_story_comment(
+            _database_path(),
+            story_id,
+            member_id,
+            member_name,
+            payload.body,
+            payload.parent_comment_id,
+        )
+    except store.ReadingStoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Reading story not found.") from exc
+    except store.ReadingCommentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Parent comment not found.") from exc
+
+
+@app.put("/api/reading-stories/{story_id}/like")
+def like_reading_story(
+    story_id: str, user: dict = Depends(require_user)
+) -> dict:
+    email = str(user["email"]).strip().lower()
+    member_id = str(user.get("sub") or email)
+    member_name = str(user.get("name") or email).strip()[:120] or email
+    try:
+        store.set_story_like(
+            _database_path(), story_id, member_id, member_name, True
+        )
+        return {"liked": True}
+    except store.ReadingStoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Reading story not found.") from exc
+
+
+@app.delete("/api/reading-stories/{story_id}/like")
+def unlike_reading_story(
+    story_id: str, user: dict = Depends(require_user)
+) -> dict:
+    email = str(user["email"]).strip().lower()
+    member_id = str(user.get("sub") or email)
+    member_name = str(user.get("name") or email).strip()[:120] or email
+    try:
+        store.set_story_like(
+            _database_path(), story_id, member_id, member_name, False
+        )
+        return {"liked": False}
+    except store.ReadingStoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Reading story not found.") from exc
+
+
+@app.put("/api/reading-comments/{comment_id}/like")
+def like_reading_comment(
+    comment_id: str, user: dict = Depends(require_user)
+) -> dict:
+    email = str(user["email"]).strip().lower()
+    member_id = str(user.get("sub") or email)
+    member_name = str(user.get("name") or email).strip()[:120] or email
+    try:
+        store.set_comment_like(
+            _database_path(), comment_id, member_id, member_name, True
+        )
+        return {"liked": True}
+    except store.ReadingCommentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Comment not found.") from exc
+
+
+@app.delete("/api/reading-comments/{comment_id}/like")
+def unlike_reading_comment(
+    comment_id: str, user: dict = Depends(require_user)
+) -> dict:
+    email = str(user["email"]).strip().lower()
+    member_id = str(user.get("sub") or email)
+    member_name = str(user.get("name") or email).strip()[:120] or email
+    try:
+        store.set_comment_like(
+            _database_path(), comment_id, member_id, member_name, False
+        )
+        return {"liked": False}
+    except store.ReadingCommentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Comment not found.") from exc
+
+
+@app.get("/api/messages/count")
+def get_unread_message_count(user: dict = Depends(require_user)) -> dict:
+    recipient_id = str(user["email"]).strip().lower()
+    return {"count": store.count_notifications(_database_path(), recipient_id)}
+
+
+@app.get("/api/messages")
+def get_messages(user: dict = Depends(require_user)) -> list[dict]:
+    recipient_id = str(user["email"]).strip().lower()
+    return store.list_notifications(_database_path(), recipient_id)
+
+
+@app.post("/api/messages/clear")
+def clear_messages(
+    payload: MessageClear, user: dict = Depends(require_user)
+) -> dict:
+    recipient_id = str(user["email"]).strip().lower()
+    deleted = store.clear_notifications(
+        _database_path(), recipient_id, payload.notification_ids
+    )
+    return {"deleted": deleted}
 
 
 @app.post("/api/books/{book_id}/reading-footprints", status_code=201)
@@ -1119,9 +1349,32 @@ def post_reading_footprint(
             member_id,
             member_name,
             values,
+            _allowed_users(),
         )
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Book not found.") from exc
+
+
+@app.patch("/api/books/{book_id}/reading-footprints/{footprint_id}")
+def patch_reading_story_sharing(
+    book_id: str,
+    footprint_id: str,
+    payload: ReadingStorySharingUpdate,
+    user: dict = Depends(require_user),
+) -> dict:
+    try:
+        updated = store.update_reading_footprint_sharing_level(
+            _database_path(),
+            book_id,
+            footprint_id,
+            payload.sharing_level,
+            str(user.get("sub") or user.get("email") or ""),
+            str(user.get("name") or user.get("email") or "")[:120],
+            _allowed_users(),
+        )
+        return {"id": updated["id"], "sharing_level": updated["sharing_level"]}
+    except store.BookNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Reading story not found.") from exc
 
 
 @app.patch("/api/books/{book_id}")
@@ -1146,8 +1399,8 @@ def patch_book(
 
 
 @app.get("/api/categories")
-def get_categories(_: dict = Depends(require_user)) -> list[str]:
-    return store.list_categories(_database_path())
+def get_categories(user: dict = Depends(require_reader)) -> list[str]:
+    return store.list_categories(_database_path(), is_guest=user["guest"])
 
 
 @app.post("/api/categories", status_code=201)
@@ -1161,13 +1414,35 @@ def create_category(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.delete("/api/categories")
+def remove_category(
+    payload: CategoryDelete,
+    _: dict = Depends(require_user),
+) -> list[str]:
+    try:
+        return store.delete_category(
+            _database_path(),
+            payload.name,
+            payload.replacement,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.get("/api/catalog/search")
 def search_catalog(
     query: str = Query("", max_length=250),
     limit: int = Query(50, ge=1, le=100),
-    _: dict = Depends(require_user),
+    user: dict = Depends(require_reader),
 ) -> list[dict]:
-    return store.list_books(_database_path(), query, None, limit)
+    return store.list_books(
+        _database_path(),
+        query,
+        None,
+        limit,
+        is_guest=user["guest"],
+        member_id=user["sub"],
+    )
 
 
 @app.get("/api/internal/catalog/search", dependencies=[Depends(require_agent_token)])

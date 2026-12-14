@@ -2,7 +2,7 @@ version: "3.8"
 
 services:
   bookview:
-    image: bookview:2026-12-10-tanshu-image-signature
+    image: bookview:2026-12-10-guest-sharing-stories
     build:
       context: .
       dockerfile: Dockerfile

@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from src.main import app, require_user
+from src.main import app, require_reader, require_user
 from src import store
 import src.main as main_module
 
@@ -16,12 +16,14 @@ import src.main as main_module
 def _authenticated_client(monkeypatch, tmp_path):
     monkeypatch.setenv("BOOKVIEW_DATABASE_PATH", str(tmp_path / "bookview.sqlite3"))
     monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", "agent-secret-" + "x" * 32)
-    app.dependency_overrides[require_user] = lambda: {
+    user = {
         "sub": "authentik-user",
         "email": "reader@example.com",
         "name": "Reader",
     }
-    return TestClient(app)
+    app.dependency_overrides[require_user] = lambda: user
+    app.dependency_overrides[require_reader] = lambda: {**user, "guest": False}
+    return TestClient(app, base_url="https://testserver")
 
 
 def test_app_startup_creates_missing_database_parent(monkeypatch, tmp_path):
@@ -35,14 +37,23 @@ def test_app_startup_creates_missing_database_parent(monkeypatch, tmp_path):
 
     assert database_path.is_file()
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
         tables = {
             row[0]
             for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-    assert tables == {"books", "catalog_categories", "reading_footprints"}
+    assert tables == {
+        "books",
+        "catalog_categories",
+        "reading_footprints",
+        "members",
+        "story_comments",
+        "story_likes",
+        "comment_likes",
+        "notifications",
+    }
 
 
 def test_demo_ui_and_current_user(monkeypatch, tmp_path):
@@ -77,22 +88,34 @@ def test_demo_ui_and_current_user(monkeypatch, tmp_path):
     assert '"douban_url"' in prompt.text
     assert '"cover_image_url"' in prompt.text
     assert "少于 200 字" in prompt.text
+    assert "先逐本转录封面，再搜索" in prompt.text
+    assert "实际打开豆瓣页面" in prompt.text
+    assert "严禁根据记忆、搜索摘要或猜测的 subject 号填写链接" in prompt.text
+    assert "现存分类" in prompt.text
+    assert '"历史"' in prompt.text
+    assert "{{AVAILABLE_CATEGORIES_JSON}}" not in prompt.text
     assert '"isbn"' in prompt.text
+    assert '"sharing_level"' in prompt.text
+    assert '"guest"' in prompt.text
     assert '"series_name"' not in prompt.text
     assert 'id="book-detail-view"' in page.text
     assert 'id="back-to-shelf"' in page.text
-    assert "家人阅读足迹" in page.text
+    assert 'id="delete-book" class="delete-book-button" data-family-only' in page.text
+    assert 'id="delete-book-dialog" class="delete-book-dialog" data-family-only' in page.text
+    assert "家人阅读故事" in page.text
     assert '<dialog id="detail-dialog">' not in page.text
     assert 'id="batch-import"' not in page.text
     assert 'id="single-entry-tab"' in page.text
     assert 'id="batch-entry-tab"' in page.text
     assert 'id="batch-entry-panel"' in page.text
     assert 'id="book-motion"' in page.text
-    assert 'id="book-motion-hand"' in page.text
+    assert 'id="book-motion"' in page.text
+    assert "book-motion-hand" not in page.text
     assert "prefers-reduced-motion: reduce" in page.text
     assert 'id="batch-import-dialog"' not in page.text
-    assert "家人阅读足迹" in page.text
-    assert "买书时的心情" in page.text
+    assert "家人阅读故事" in page.text
+    assert "买书故事" in page.text
+    assert "阅读完毕" in page.text
     assert 'id="reading-footprint-form"' in page.text
     assert 'id="isbn"' not in page.text
     assert "权威书评" not in page.text
@@ -100,6 +123,7 @@ def test_demo_ui_and_current_user(monkeypatch, tmp_path):
         "sub": "authentik-user",
         "name": "Reader",
         "email": "reader@example.com",
+        "guest": False,
     }
     app.dependency_overrides.clear()
 
@@ -126,8 +150,9 @@ def test_book_metadata_is_minimal_and_deduplicated_by_title_and_authors(monkeypa
         assert book["douban_url"] == "https://book.douban.com/subject/12345678/"
         assert set(book) == {
             "id", "title", "authors", "categories", "description", "douban_url",
-            "cover_image_url", "created_at",
+            "cover_image_url", "sharing_level", "created_at",
         }
+        assert book["sharing_level"] == "guest"
         assert client.get("/api/categories").json() == [
             "历史", "心理学", "小说", "经济学", "散文", "自传", "工具", "百科", "科普", "奇幻文学"
         ]
@@ -138,6 +163,18 @@ def test_book_metadata_is_minimal_and_deduplicated_by_title_and_authors(monkeypa
         )
         assert updated.status_code == 200
         assert updated.json()["categories"] == ["小说", "奇幻文学", "历史"]
+        douban_updated = client.patch(
+            f"/api/books/{book['id']}",
+            json={"douban_url": "https://book.douban.com/subject/23456789/"},
+        )
+        assert douban_updated.status_code == 200
+        assert douban_updated.json()["douban_url"] == "https://book.douban.com/subject/23456789/"
+        douban_cleared = client.patch(
+            f"/api/books/{book['id']}",
+            json={"douban_url": ""},
+        )
+        assert douban_cleared.status_code == 200
+        assert douban_cleared.json()["douban_url"] == ""
         duplicate = client.post(
             "/api/books",
             json={"title": "The Hobbit", "authors": ["J. R. R. Tolkien"]},
@@ -161,6 +198,41 @@ def test_book_metadata_is_minimal_and_deduplicated_by_title_and_authors(monkeypa
     app.dependency_overrides.clear()
 
 
+def test_delete_book_removes_footprints_and_managed_cover(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    database_path = tmp_path / "bookview.sqlite3"
+    with client:
+        book = client.post("/api/books", json={"title": "Wrong import"}).json()
+        footprint = client.post(
+            f"/api/books/{book['id']}/reading-footprints",
+            json={
+                "event_type": "reflection",
+                "occurred_on": "2025-01-03",
+                "reflection": "A story to cascade with the book",
+            },
+        )
+        assert footprint.status_code == 201
+        store.save_book_cover(database_path, book["id"], b"cover bytes", ".png")
+        cover_path, _ = store.get_book_cover(database_path, book["id"])
+        assert cover_path.is_file()
+
+        deleted = client.delete(f"/api/books/{book['id']}")
+        missing_book = client.get(f"/api/books/{book['id']}")
+        missing_stories = client.get(f"/api/books/{book['id']}/reading-footprints")
+        repeated_delete = client.delete(f"/api/books/{book['id']}")
+
+    assert deleted.status_code == 200
+    assert deleted.json() == {"id": book["id"], "deleted": True}
+    assert missing_book.status_code == 404
+    assert missing_stories.status_code == 404
+    assert repeated_delete.status_code == 404
+    assert not cover_path.exists()
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM reading_footprints").fetchone()[0] == 0
+    app.dependency_overrides.clear()
+
+
 
 def test_custom_categories_can_be_added_and_are_persistent(monkeypatch, tmp_path):
     client = _authenticated_client(monkeypatch, tmp_path)
@@ -168,6 +240,7 @@ def test_custom_categories_can_be_added_and_are_persistent(monkeypatch, tmp_path
         created = client.post("/api/categories", json={"name": "  奇幻文学 "})
         duplicate = client.post("/api/categories", json={"name": "奇幻文学"})
         categories = client.get("/api/categories")
+        prompt = client.get("/book-import-prompt")
         blank = client.post("/api/categories", json={"name": "   "})
 
     assert created.status_code == 201
@@ -175,6 +248,7 @@ def test_custom_categories_can_be_added_and_are_persistent(monkeypatch, tmp_path
     assert duplicate.status_code == 201
     assert duplicate.json().count("奇幻文学") == 1
     assert categories.json().count("奇幻文学") == 1
+    assert '"奇幻文学"' in prompt.text
     assert blank.status_code == 422
     with sqlite3.connect(tmp_path / "bookview.sqlite3") as connection:
         assert connection.execute(
@@ -183,18 +257,149 @@ def test_custom_categories_can_be_added_and_are_persistent(monkeypatch, tmp_path
     app.dependency_overrides.clear()
 
 
-def test_book_list_supports_offset_for_shelf_pagination(monkeypatch, tmp_path):
+def test_category_delete_replaces_book_categories_and_stays_deleted(
+    monkeypatch, tmp_path
+):
     client = _authenticated_client(monkeypatch, tmp_path)
     with client:
+        first = client.post(
+            "/api/books",
+            json={"title": "Category merge one", "categories": ["历史", "小说"]},
+        ).json()
+        second = client.post(
+            "/api/books",
+            json={"title": "Category merge two", "categories": ["历史", "自传"]},
+        ).json()
+        deleted = client.request(
+            "DELETE",
+            "/api/categories",
+            json={"name": "历史", "replacement": "小说"},
+        )
+        first_after = client.get(f"/api/books/{first['id']}")
+        second_after = client.get(f"/api/books/{second['id']}")
+        categories = client.get("/api/categories")
+        same_category = client.request(
+            "DELETE",
+            "/api/categories",
+            json={"name": "小说", "replacement": "小说"},
+        )
+        unknown_replacement = client.request(
+            "DELETE",
+            "/api/categories",
+            json={"name": "自传", "replacement": "不存在"},
+        )
+
+    assert deleted.status_code == 200
+    assert "历史" not in deleted.json()
+    assert first_after.json()["categories"] == ["小说"]
+    assert second_after.json()["categories"] == ["小说", "自传"]
+    assert "历史" not in categories.json()
+    assert same_category.status_code == 422
+    assert unknown_replacement.status_code == 422
+    store.initialize_store(tmp_path / "bookview.sqlite3")
+    assert "历史" not in store.list_categories(tmp_path / "bookview.sqlite3")
+    app.dependency_overrides.clear()
+
+
+def test_book_list_supports_offset_for_shelf_pagination(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    books = {}
+    with client:
         for title in ("A Book", "B Book", "C Book"):
-            assert client.post("/api/books", json={"title": title}).status_code == 201
+            response = client.post("/api/books", json={"title": title})
+            assert response.status_code == 201
+            books[title] = response.json()
+        with sqlite3.connect(tmp_path / "bookview.sqlite3") as connection:
+            for title, created_at in (
+                ("A Book", "2024-01-01T00:00:00Z"),
+                ("B Book", "2024-01-02T00:00:00Z"),
+                ("C Book", "2024-01-03T00:00:00Z"),
+            ):
+                connection.execute(
+                    "UPDATE books SET created_at = ? WHERE id = ?",
+                    (created_at, books[title]["id"]),
+                )
         first_page = client.get("/api/books", params={"limit": 2, "offset": 0})
         second_page = client.get("/api/books", params={"limit": 2, "offset": 2})
         invalid_offset = client.get("/api/books", params={"offset": -1})
 
-    assert [book["title"] for book in first_page.json()] == ["A Book", "B Book"]
-    assert [book["title"] for book in second_page.json()] == ["C Book"]
+    assert [book["title"] for book in first_page.json()] == ["C Book", "B Book"]
+    assert [book["title"] for book in second_page.json()] == ["A Book"]
     assert invalid_offset.status_code == 422
+    app.dependency_overrides.clear()
+
+
+def test_book_list_prioritizes_member_reading_then_recent_shelf_time(
+    monkeypatch, tmp_path
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    database_path = tmp_path / "bookview.sqlite3"
+    with client:
+        books = {
+            title: client.post("/api/books", json={"title": title}).json()
+            for title in (
+                "Reading older",
+                "Reading newer",
+                "Finished",
+                "Other member reading",
+                "Unread",
+            )
+        }
+        with sqlite3.connect(database_path) as connection:
+            for title, created_at in (
+                ("Reading older", "2024-01-01T00:00:00Z"),
+                ("Reading newer", "2024-01-03T00:00:00Z"),
+                ("Finished", "2024-01-05T00:00:00Z"),
+                ("Other member reading", "2024-01-06T00:00:00Z"),
+                ("Unread", "2024-01-04T00:00:00Z"),
+            ):
+                connection.execute(
+                    "UPDATE books SET created_at = ? WHERE id = ?",
+                    (created_at, books[title]["id"]),
+                )
+
+        for event_type, occurred_on in (
+            ("started", "2024-01-01"),
+            ("finished", "2024-01-02"),
+        ):
+            store.create_reading_footprint(
+                database_path,
+                books["Finished"]["id"],
+                "authentik-user",
+                "Reader",
+                {"event_type": event_type, "occurred_on": occurred_on},
+            )
+        store.create_reading_footprint(
+            database_path,
+            books["Reading older"]["id"],
+            "authentik-user",
+            "Reader",
+            {"event_type": "started", "occurred_on": "2024-01-03"},
+        )
+        store.create_reading_footprint(
+            database_path,
+            books["Reading newer"]["id"],
+            "authentik-user",
+            "Reader",
+            {"event_type": "started", "occurred_on": "2024-01-04"},
+        )
+        store.create_reading_footprint(
+            database_path,
+            books["Other member reading"]["id"],
+            "another-member",
+            "Another reader",
+            {"event_type": "started", "occurred_on": "2024-01-05"},
+        )
+        response = client.get("/api/books")
+
+    assert response.status_code == 200
+    assert [book["title"] for book in response.json()] == [
+        "Reading newer",
+        "Reading older",
+        "Other member reading",
+        "Finished",
+        "Unread",
+    ]
     app.dependency_overrides.clear()
 
 
@@ -232,7 +437,7 @@ def test_batch_book_import_downloads_cover_and_skips_duplicates(monkeypatch, tmp
                     "title": "Batch Import Book",
                     "categories": ["历史"],
                     "authors": ["Batch Author"],
-                    "description": "A concise description.",
+                    "description": "A concise [citation:11] description.",
                     "douban_url": "https://book.douban.com/subject/12345678/",
                     "cover_image_url": "https://img1.doubanio.com/view/subject/l/public/example.jpg",
                 },
@@ -271,7 +476,20 @@ def test_batch_book_import_downloads_cover_and_skips_duplicates(monkeypatch, tmp
         tmp_path / "bookview.sqlite3", result["results"][0]["book_id"]
     )
     assert imported_book["authors"] == ["Batch Author"]
+    assert imported_book["description"] == "A concise description."
     assert imported_book["douban_url"] == "https://book.douban.com/subject/12345678/"
+    assert imported_book["sharing_level"] == "guest"
+    with sqlite3.connect(tmp_path / "bookview.sqlite3") as connection:
+        stored_description = connection.execute(
+            "SELECT description FROM books WHERE id = ?", (imported_book["id"],)
+        ).fetchone()[0]
+        connection.execute(
+            "UPDATE books SET description = ? WHERE id = ?",
+            ("Legacy description [citation: 11].", imported_book["id"]),
+        )
+    assert stored_description == "A concise description."
+    legacy_book_response = client.get(f"/api/books/{imported_book['id']}")
+    assert legacy_book_response.json()["description"] == "Legacy description."
     cover = client.get(imported_book["cover_image_url"])
     assert cover.status_code == 200
     assert cover.content == png_data
@@ -780,10 +998,12 @@ def test_book_cover_upload_and_removal(monkeypatch, tmp_path):
             f"/api/books/{book_id}/cover",
             files={"file": ("cover.png", png_data, "image/png")},
         )
+        refreshed_book = client.get(f"/api/books/{book_id}")
         assert uploaded.status_code == 200
-        local_url = f"/api/books/{book_id}/cover/image"
-        assert uploaded.json()["cover_image_url"] == local_url
+        local_url = uploaded.json()["cover_image_url"]
+        assert local_url.startswith(f"/api/books/{book_id}/cover/image?v=")
         assert "cover_image_file" not in uploaded.json()
+        assert refreshed_book.json()["cover_image_url"] == local_url
 
         image = client.get(local_url)
         assert image.status_code == 200
@@ -802,9 +1022,21 @@ def test_book_cover_upload_and_removal(monkeypatch, tmp_path):
 
         uploaded_again = client.post(
             f"/api/books/{book_id}/cover",
-            files={"file": ("cover.png", png_data, "image/png")},
+            files={
+                "file": (
+                    "replacement.png",
+                    b"\x89PNG\r\n\x1a\nreplacement-cover",
+                    "image/png",
+                )
+            },
         )
         assert uploaded_again.status_code == 200
+        replacement_url = uploaded_again.json()["cover_image_url"]
+        assert replacement_url != local_url
+        refreshed_replacement = client.get(f"/api/books/{book_id}")
+        assert refreshed_replacement.json()["cover_image_url"] == replacement_url
+        replacement_image = client.get(replacement_url)
+        assert replacement_image.content == b"\x89PNG\r\n\x1a\nreplacement-cover"
         deleted = client.delete(f"/api/books/{book_id}/cover")
         assert deleted.status_code == 200
         assert deleted.json()["cover_image_url"] == ""
@@ -824,17 +1056,44 @@ def test_reading_footprints_capture_purchase_start_and_reflection(monkeypatch, t
             json={
                 "event_type": "purchase",
                 "occurred_on": "2024-01-02",
-                "purchase_mood": "想找些灵感",
-                "problem_to_solve": "最近不知道怎么开始写作",
+                "purchase_story": "想找些灵感，也不知道怎么开始写作。",
+                "sharing_level": "family",
             },
         )
         purchase_without_context = client.post(
             f"/api/books/{book_id}/reading-footprints",
-            json={"event_type": "purchase", "occurred_on": "2024-01-03"},
+            json={
+                "event_type": "purchase",
+                "occurred_on": "2024-01-03",
+                "sharing_level": "family",
+            },
         )
         started = client.post(
             f"/api/books/{book_id}/reading-footprints",
-            json={"event_type": "started", "occurred_on": "2024-01-10"},
+            json={
+                "event_type": "started",
+                "occurred_on": "2024-01-10",
+                "sharing_level": "family",
+            },
+        )
+        finished = client.post(
+            f"/api/books/{book_id}/reading-footprints",
+            json={
+                "event_type": "finished",
+                "occurred_on": "2024-01-20",
+                "sharing_level": "family",
+            },
+        )
+        finished_only_book = client.post(
+            "/api/books", json={"title": "Finished-only book"}
+        ).json()
+        finished_only_story = client.post(
+            f"/api/books/{finished_only_book['id']}/reading-footprints",
+            json={
+                "event_type": "finished",
+                "occurred_on": "2024-01-21",
+                "sharing_level": "family",
+            },
         )
         reflection = client.post(
             f"/api/books/{book_id}/reading-footprints",
@@ -842,6 +1101,7 @@ def test_reading_footprints_capture_purchase_start_and_reflection(monkeypatch, t
                 "event_type": "reflection",
                 "occurred_on": "2024-02-01",
                 "reflection": "把复杂的事情拆开之后，似乎就没那么难了。",
+                "sharing_level": "family",
             },
         )
         invalid_reflection = client.post(
@@ -849,19 +1109,29 @@ def test_reading_footprints_capture_purchase_start_and_reflection(monkeypatch, t
             json={"event_type": "reflection", "occurred_on": "2024-02-02"},
         )
 
-        app.dependency_overrides[require_user] = lambda: {
+        buyer = {
             "sub": "purchase-only-member",
             "email": "buyer@example.com",
             "name": "Purchase Only",
         }
+        app.dependency_overrides[require_user] = lambda: buyer
+        app.dependency_overrides[require_reader] = lambda: {**buyer, "guest": False}
         buyer_purchase = client.post(
             f"/api/books/{book_id}/reading-footprints",
-            json={"event_type": "purchase", "occurred_on": "2024-02-02"},
+            json={
+                "event_type": "purchase",
+                "occurred_on": "2024-02-02",
+                "sharing_level": "family",
+            },
         )
-        app.dependency_overrides[require_user] = lambda: {
+        another_member = {
             "sub": "another-family-member",
             "email": "another@example.com",
             "name": "Another Reader",
+        }
+        app.dependency_overrides[require_user] = lambda: another_member
+        app.dependency_overrides[require_reader] = lambda: {
+            **another_member, "guest": False
         }
         theirs = client.post(
             f"/api/books/{book_id}/reading-footprints",
@@ -869,6 +1139,7 @@ def test_reading_footprints_capture_purchase_start_and_reflection(monkeypatch, t
                 "event_type": "reflection",
                 "occurred_on": "2024-02-03",
                 "reflection": "换个角度看问题。",
+                "sharing_level": "family",
             },
         )
         catalog_books = client.get("/api/books")
@@ -877,21 +1148,27 @@ def test_reading_footprints_capture_purchase_start_and_reflection(monkeypatch, t
 
     assert purchase.status_code == 201
     assert purchase.json()["member_id"] == "authentik-user"
-    assert purchase.json()["purchase_mood"] == "想找些灵感"
+    assert purchase.json()["purchase_story"] == "想找些灵感，也不知道怎么开始写作。"
     assert purchase_without_context.status_code == 201
     assert started.status_code == 201
+    assert finished.status_code == 201
     assert reflection.status_code == 201
     assert invalid_reflection.status_code == 422
     assert buyer_purchase.status_code == 201
     assert theirs.status_code == 201
     assert {item["event_type"] for item in footprints.json()} == {
-        "purchase", "started", "reflection",
+        "purchase", "started", "finished", "reflection",
     }
     assert {item["member_id"] for item in footprints.json()} == {
         "authentik-user", "another-family-member", "purchase-only-member",
     }
     listed_book = next(book for book in catalog_books.json() if book["id"] == book_id)
     assert set(listed_book["read_by"]) == {"Reader", "Another Reader"}
+    assert finished_only_story.status_code == 201
+    finished_only_listed = next(
+        book for book in catalog_books.json() if book["id"] == finished_only_book["id"]
+    )
+    assert finished_only_listed["read_by"] == ["Reader"]
     assert missing.status_code == 404
 
     app.dependency_overrides.clear()
@@ -925,7 +1202,7 @@ def test_reading_story_feed_is_newest_first_searchable_and_links_books(monkeypat
             json={
                 "event_type": "purchase",
                 "occurred_on": "2025-01-02",
-                "purchase_mood": "想找点灵感",
+                "purchase_story": "想找点灵感",
             },
         ).json()
         feed = client.get("/api/reading-stories", params={"limit": 2})
@@ -942,6 +1219,387 @@ def test_reading_story_feed_is_newest_first_searchable_and_links_books(monkeypat
     assert remaining.json()["items"][0]["id"] == reflection["id"]
     assert matching.json()["total"] == 1
     assert matching.json()["items"][0]["id"] == purchase["id"]
+    app.dependency_overrides.clear()
+
+
+def test_story_discussions_likes_and_burn_after_read_notifications(monkeypatch, tmp_path):
+    monkeypatch.setenv(
+        "BOOKVIEW_OIDC_ALLOWED_USERS",
+        "reader@example.com,other@example.com,new@example.com",
+    )
+    client = _authenticated_client(monkeypatch, tmp_path)
+    database_path = tmp_path / "bookview.sqlite3"
+    other_member = {
+        "sub": "other-member",
+        "email": "other@example.com",
+        "name": "Other Reader",
+    }
+    new_member = {
+        "sub": "new-member",
+        "email": "new@example.com",
+        "name": "New Reader",
+    }
+    store.initialize_store(database_path)
+    store.register_member(database_path, "authentik-user", "reader@example.com", "Reader")
+    store.register_member(database_path, "other-member", "other@example.com", "Other Reader")
+    with client:
+        book = client.post("/api/books", json={"title": "Shared story"}).json()
+        story = client.post(
+            f"/api/books/{book['id']}/reading-footprints",
+            json={
+                "event_type": "reflection",
+                "occurred_on": "2025-01-03",
+                "reflection": "A story for the family.",
+                "sharing_level": "family",
+            },
+        ).json()
+        assert client.get("/api/messages/count").json() == {"count": 0}
+
+        app.dependency_overrides[require_user] = lambda: new_member
+        app.dependency_overrides[require_reader] = lambda: {
+            **new_member,
+            "guest": False,
+        }
+        new_member_message = client.get("/api/messages")
+        assert client.get("/api/messages/count").json() == {"count": 1}
+        new_member_clear = client.post(
+            "/api/messages/clear",
+            json={"notification_ids": [item["id"] for item in new_member_message.json()]},
+        )
+        app.dependency_overrides[require_user] = lambda: other_member
+        app.dependency_overrides[require_reader] = lambda: {
+            **other_member,
+            "guest": False,
+        }
+        assert client.get("/api/messages/count").json() == {"count": 1}
+        shared_message = client.get("/api/messages")
+        assert client.get("/api/messages/count").json() == {"count": 1}
+        shared_clear = client.post(
+            "/api/messages/clear",
+            json={"notification_ids": [item["id"] for item in shared_message.json()]},
+        )
+        assert client.get("/api/messages/count").json() == {"count": 0}
+        story_like = client.put(f"/api/reading-stories/{story['id']}/like")
+        duplicate_like = client.put(f"/api/reading-stories/{story['id']}/like")
+        comment = client.post(
+            f"/api/reading-stories/{story['id']}/comments",
+            json={"body": "I enjoyed this story."},
+        )
+
+        app.dependency_overrides[require_user] = lambda: {
+            "sub": "authentik-user",
+            "email": "reader@example.com",
+            "name": "Reader",
+        }
+        app.dependency_overrides[require_reader] = lambda: {
+            "sub": "authentik-user",
+            "email": "reader@example.com",
+            "name": "Reader",
+            "guest": False,
+        }
+        author_messages = client.get("/api/messages")
+        author_clear = client.post(
+            "/api/messages/clear",
+            json={"notification_ids": [item["id"] for item in author_messages.json()]},
+        )
+        reply = client.post(
+            f"/api/reading-stories/{story['id']}/comments",
+            json={
+                "body": "Thanks for reading!",
+                "parent_comment_id": comment.json()["id"],
+            },
+        )
+        comment_like = client.put(
+            f"/api/reading-comments/{comment.json()['id']}/like"
+        )
+
+        app.dependency_overrides[require_user] = lambda: other_member
+        app.dependency_overrides[require_reader] = lambda: {
+            **other_member,
+            "guest": False,
+        }
+        discussion = client.get(
+            f"/api/reading-stories/{story['id']}/comments"
+        )
+        commenter_messages = client.get("/api/messages")
+        commenter_clear = client.post(
+            "/api/messages/clear",
+            json={"notification_ids": [item["id"] for item in commenter_messages.json()]},
+        )
+        burned_messages = client.get("/api/messages")
+
+    assert shared_message.status_code == 200
+    assert [item["event_type"] for item in shared_message.json()] == ["story_shared"]
+    assert [item["event_type"] for item in new_member_message.json()] == ["story_shared"]
+    assert new_member_clear.json() == {"deleted": 1}
+    assert shared_clear.json() == {"deleted": 1}
+    assert shared_message.json()[0]["story_preview"] == "A story for the family."
+    assert story_like.json() == duplicate_like.json() == {"liked": True}
+    assert comment.status_code == 201
+    assert [item["event_type"] for item in author_messages.json()] == [
+        "story_liked",
+        "story_commented",
+    ]
+    assert author_messages.json()[0]["book_title"] == "Shared story"
+    assert author_messages.json()[0]["story_preview"] == "A story for the family."
+    assert author_clear.json() == {"deleted": 2}
+    assert reply.status_code == 201
+    assert comment_like.json() == {"liked": True}
+    assert discussion.status_code == 200
+    assert discussion.json()[0]["body"] == "I enjoyed this story."
+    assert discussion.json()[0]["like_count"] == 1
+    assert discussion.json()[0]["replies"][0]["body"] == "Thanks for reading!"
+    assert [item["event_type"] for item in commenter_messages.json()] == [
+        "comment_replied",
+        "comment_liked",
+    ]
+    assert commenter_clear.json() == {"deleted": 2}
+    assert burned_messages.json() == []
+    assert store.count_notifications(database_path, "other@example.com") == 0
+    app.dependency_overrides.clear()
+
+
+def test_private_story_discussion_is_not_visible_to_other_members(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    with client:
+        book = client.post("/api/books", json={"title": "Private story"}).json()
+        story = client.post(
+            f"/api/books/{book['id']}/reading-footprints",
+            json={
+                "event_type": "reflection",
+                "occurred_on": "2025-01-03",
+                "reflection": "Only for me.",
+            },
+        ).json()
+        app.dependency_overrides[require_user] = lambda: {
+            "sub": "other-member",
+            "email": "other@example.com",
+            "name": "Other Reader",
+        }
+        app.dependency_overrides[require_reader] = lambda: {
+            "sub": "other-member",
+            "email": "other@example.com",
+            "name": "Other Reader",
+            "guest": False,
+        }
+        comments = client.get(f"/api/reading-stories/{story['id']}/comments")
+        comment = client.post(
+            f"/api/reading-stories/{story['id']}/comments",
+            json={"body": "Can I see this?"},
+        )
+        like = client.put(f"/api/reading-stories/{story['id']}/like")
+
+    assert comments.status_code == 404
+    assert comment.status_code == 404
+    assert like.status_code == 404
+    app.dependency_overrides.clear()
+
+
+def test_guest_mode_filters_books_stories_search_and_associated_metadata(
+    monkeypatch, tmp_path
+):
+    family = _authenticated_client(monkeypatch, tmp_path)
+    with family:
+        guest_book = family.post(
+            "/api/books",
+            json={"title": "Shared title", "categories": ["Guest category"]},
+        ).json()
+        family_book = family.post(
+            "/api/books",
+            json={
+                "title": "Private title",
+                "categories": ["Private category"],
+                "sharing_level": "family",
+            },
+        ).json()
+        guest_story = family.post(
+            f"/api/books/{guest_book['id']}/reading-footprints",
+            json={
+                "event_type": "started",
+                "occurred_on": "2025-01-03",
+                "sharing_level": "guest",
+            },
+        ).json()
+        family.post(
+            f"/api/books/{family_book['id']}/reading-footprints",
+            json={
+                "event_type": "started",
+                "occurred_on": "2025-01-04",
+                "sharing_level": "guest",
+            },
+        )
+        store.create_reading_footprint(
+            tmp_path / "bookview.sqlite3",
+            guest_book["id"],
+            "private-reader",
+            "Private Reader",
+            {
+                "event_type": "reflection",
+                "occurred_on": "2025-01-05",
+                "reflection": "Family-only story",
+                "sharing_level": "family",
+            },
+        )
+        guest_story_on_private_book = family.post(
+            f"/api/books/{family_book['id']}/reading-footprints",
+            json={
+                "event_type": "reflection",
+                "occurred_on": "2025-01-06",
+                "reflection": "Guest-level story on a private book",
+                "sharing_level": "guest",
+            },
+        ).json()
+
+    app.dependency_overrides.clear()
+    guest = TestClient(app, base_url="https://testserver")
+    with guest:
+        entry = guest.get("/?guest=true", follow_redirects=False)
+        current_user = guest.get("/api/me")
+        books = guest.get("/api/books")
+        categories = guest.get("/api/categories")
+        search = guest.get("/api/catalog/search", params={"query": "Private title"})
+        shared_detail = guest.get(f"/api/books/{guest_book['id']}")
+        private_detail = guest.get(f"/api/books/{family_book['id']}")
+        private_cover = guest.get(f"/api/books/{family_book['id']}/cover/image")
+        footprints = guest.get(
+            f"/api/books/{guest_book['id']}/reading-footprints"
+        )
+        stories = guest.get("/api/reading-stories")
+
+    assert entry.status_code == 200
+    assert entry.history == []
+    assert current_user.json() == {
+        "sub": "guest",
+        "name": "访客",
+        "email": "",
+        "guest": True,
+    }
+    assert [book["id"] for book in books.json()] == [guest_book["id"]]
+    assert books.json()[0]["read_by"] == ["Reader"]
+    assert "Guest category" in categories.json()
+    assert "Private category" not in categories.json()
+    assert search.json() == []
+    assert shared_detail.status_code == 200
+    assert private_detail.status_code == 404
+    assert private_cover.status_code == 404
+    assert [item["id"] for item in footprints.json()] == [guest_story["id"]]
+    assert stories.json()["total"] == 1
+    assert [item["id"] for item in stories.json()["items"]] == [guest_story["id"]]
+    assert stories.json()["items"][0]["book_title"] == "Shared title"
+    assert guest_story_on_private_book["id"] not in {
+        item["id"] for item in stories.json()["items"]
+    }
+
+
+def test_guest_mode_rejects_every_catalog_mutation_route(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    with client:
+        book = client.post("/api/books", json={"title": "Shared book"}).json()
+        footprint = client.post(
+            f"/api/books/{book['id']}/reading-footprints",
+            json={
+                "event_type": "reflection",
+                "occurred_on": "2025-01-03",
+                "reflection": "Shared story",
+            },
+        ).json()
+
+    app.dependency_overrides.clear()
+    guest = TestClient(app, base_url="https://testserver")
+    with guest:
+        guest.get("/?guest=true")
+        mutations = [
+            guest.post("/api/books", json={"title": "No"}),
+            guest.post("/api/books/import", json={"books": [{"title": "No"}]}),
+            guest.post(
+                "/api/books/import/preview", json={"books": [{"title": "No"}]}
+            ),
+            guest.post("/api/categories", json={"name": "No"}),
+            guest.request(
+                "DELETE",
+                "/api/categories",
+                json={"name": "历史", "replacement": "小说"},
+            ),
+            guest.get("/book-import-prompt"),
+            guest.post(
+                f"/api/books/{book['id']}/cover",
+                files={"file": ("cover.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+            ),
+            guest.delete(f"/api/books/{book['id']}/cover"),
+            guest.delete(f"/api/books/{book['id']}"),
+            guest.post(
+                f"/api/books/{book['id']}/reading-footprints",
+                json={
+                    "event_type": "started",
+                    "occurred_on": "2025-01-04",
+                },
+            ),
+            guest.patch(
+                f"/api/books/{book['id']}/reading-footprints/{footprint['id']}",
+                json={"sharing_level": "guest"},
+            ),
+            guest.patch(
+                f"/api/books/{book['id']}",
+                json={"sharing_level": "family"},
+            ),
+        ]
+
+    assert [response.status_code for response in mutations] == [403] * len(mutations)
+
+
+def test_family_members_can_change_book_and_story_sharing_levels(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    first_member = {
+        "sub": "first-member",
+        "email": "first@example.com",
+        "name": "First",
+    }
+    second_member = {
+        "sub": "second-member",
+        "email": "second@example.com",
+        "name": "Second",
+    }
+    with client:
+        book = client.post("/api/books", json={"title": "Shared controls"}).json()
+        story = client.post(
+            f"/api/books/{book['id']}/reading-footprints",
+            json={
+                "event_type": "reflection",
+                "occurred_on": "2025-01-03",
+                "reflection": "Private by default",
+            },
+        ).json()
+        assert book["sharing_level"] == "guest"
+        assert story["sharing_level"] == "self"
+
+        app.dependency_overrides[require_user] = lambda: second_member
+        app.dependency_overrides[require_reader] = lambda: {
+            **second_member,
+            "guest": False,
+        }
+        hidden_stories = client.get(
+            f"/api/books/{book['id']}/reading-footprints"
+        )
+        hidden_story_feed = client.get("/api/reading-stories")
+        updated_book = client.patch(
+            f"/api/books/{book['id']}",
+            json={"sharing_level": "family"},
+        )
+        updated_story = client.patch(
+            f"/api/books/{book['id']}/reading-footprints/{story['id']}",
+            json={"sharing_level": "family"},
+        )
+        visible_stories = client.get(
+            f"/api/books/{book['id']}/reading-footprints"
+        )
+    assert hidden_stories.json() == []
+    assert story["id"] not in {
+        item["id"] for item in hidden_story_feed.json()["items"]
+    }
+    assert updated_book.status_code == 200
+    assert updated_book.json()["sharing_level"] == "family"
+    assert updated_story.json() == {"id": story["id"], "sharing_level": "family"}
+    assert [item["id"] for item in visible_stories.json()] == [story["id"]]
     app.dependency_overrides.clear()
 
 

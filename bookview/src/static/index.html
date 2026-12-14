@@ -132,6 +132,7 @@
     }
     .side-category:hover, .side-category.active { background: rgba(255,255,255,.1); color: white; }
     .side-bottom { margin-top: auto; border-top: 1px solid rgba(255,255,255,.13); padding: 17px 8px 0; color: #b4c0b5; font-size: 12px; }
+    .guest-mode [data-family-only] { display: none !important; }
     .main { min-width: 0; padding: 26px clamp(22px, 4vw, 58px) 60px; }
     .topbar {
       display: flex; justify-content: space-between; align-items: center; gap: 18px;
@@ -148,6 +149,18 @@
     .library-total span { color: var(--muted); font-size: 11px; }
     .account-menu { position: relative; }
     .account-menu[hidden] { display: none; }
+    .messages-trigger {
+      position: relative; display: inline-grid; place-items: center; width: 36px; height: 36px;
+      padding: 0; border: 1px solid var(--line); border-radius: 50%;
+      background: var(--card); color: var(--green-dark);
+    }
+    .messages-trigger:hover { border-color: var(--focus-border); background: var(--green-soft); }
+    .messages-trigger svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .messages-badge {
+      position: absolute; top: -4px; right: -5px; display: grid; place-items: center; min-width: 16px;
+      height: 16px; padding: 0 4px; border: 1px solid var(--paper); border-radius: 999px;
+      background: #a94737; color: white; font-size: 9px; line-height: 1;
+    }
     .account-trigger {
       display: flex; min-height: 38px; align-items: center; gap: 9px;
       max-width: 210px; padding: 3px 5px 3px 8px; border: 0; border-radius: 999px;
@@ -213,8 +226,10 @@
       background: transparent; color: var(--muted); font-size: 13px; font-weight: 600;
     }
     .view-switch-icon { width: 17px; height: 17px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-    .icon-book { color: var(--green); }
-    .icon-footprints { color: var(--orange); }
+    .icon-book { width: 20px; height: 20px; color: #193c5b; stroke-width: 4.5; }
+    .icon-book-accent { fill: none; stroke: #78c9df; stroke-width: 4.5; }
+    .icon-book-dot { fill: #78c9df; stroke: none; }
+    .icon-coffee { color: var(--orange); }
     .view-switch-btn:focus-visible { outline: 2px solid var(--focus-border); outline-offset: 2px; }
     .view-switch-btn[aria-pressed="true"] { background: var(--card); color: var(--green-dark); box-shadow: 0 1px 5px rgba(32,46,37,.1); }
     .search {
@@ -250,6 +265,37 @@
     .story-type { padding: 3px 8px; border-radius: 999px; background: var(--green-soft); color: var(--tag-text); font-size: 10px; }
     .story-copy { margin: 11px 0 0; color: var(--detail-copy); white-space: pre-wrap; overflow-wrap: anywhere; }
     .story-date { display: block; margin-top: 9px; color: var(--muted); font-size: 11px; }
+    .story-social-actions, .discussion-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 11px; }
+    .social-action {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px;
+      border: 1px solid var(--line); border-radius: 999px; background: transparent;
+      color: var(--muted); font-size: 11px;
+    }
+    .social-action:hover, .social-action[aria-pressed="true"] { border-color: var(--focus-border); color: var(--green-dark); background: var(--green-soft); }
+    .discussion-dialog, .messages-dialog {
+      width: min(600px, calc(100vw - 32px)); max-width: none; max-height: min(82dvh, 760px);
+      padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 16px;
+      background: var(--paper); color: var(--ink); box-shadow: var(--shadow);
+    }
+    .discussion-dialog::backdrop, .messages-dialog::backdrop { background: rgba(21,34,26,.42); backdrop-filter: blur(2px); }
+    .discussion-content, .messages-content { display: grid; gap: 15px; max-height: calc(82dvh - 64px); overflow-y: auto; padding: 18px; }
+    .discussion-comments { display: grid; gap: 12px; }
+    .discussion-empty, .messages-empty { margin: 0; color: var(--muted); font-size: 13px; }
+    .discussion-comment { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+    .discussion-comment-head { display: flex; align-items: center; justify-content: space-between; gap: 9px; }
+    .discussion-comment-head strong { font-size: 12px; }
+    .discussion-comment time { color: var(--muted); font-size: 10px; }
+    .discussion-comment-copy { margin: 8px 0 0; font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .discussion-actions { margin-top: 8px; }
+    .discussion-replies { display: grid; gap: 8px; margin: 11px 0 0 13px; padding-left: 12px; border-left: 1px solid var(--line); }
+    .discussion-comment-form { display: grid; gap: 9px; }
+    .discussion-comment-form .text-field { min-height: 76px; }
+    .discussion-reply-form { display: grid; gap: 7px; margin-top: 10px; }
+    .discussion-reply-form .text-field { min-height: 62px; }
+    .messages-list { display: grid; gap: 8px; }
+    .message-item { padding: 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--card); font-size: 13px; line-height: 1.6; }
+    .message-item strong { color: var(--green-dark); }
+    .message-preview { margin: 6px 0 0; color: var(--detail-copy); font-size: 12px; }
     .story-book-link {
       display: flex; align-items: center; gap: 11px; width: 100%; min-width: 0; padding: 9px;
       border: 1px solid var(--line); border-radius: 11px; background: var(--surface-bg);
@@ -258,13 +304,60 @@
     .story-book-link:hover { border-color: var(--focus-border); background: var(--green-soft); }
     .story-book-cover, .story-cover-placeholder {
       width: 48px; height: 64px; flex: 0 0 auto; border-radius: 5px;
-      background: var(--detail-cover-bg); object-fit: contain;
+      background: #fff; object-fit: contain;
     }
     .story-cover-placeholder { display: grid; place-items: center; color: var(--green-dark); font: 500 20px Georgia, serif; }
     .story-book-meta { display: grid; gap: 3px; min-width: 0; }
     .story-book-meta strong, .story-book-meta small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .story-book-meta strong { font-size: 12px; }
     .story-book-meta small { color: var(--muted); font-size: 10px; }
+    .story-book-drawer {
+      position: fixed; inset: 0 0 0 auto; margin: 0; width: min(440px, 94vw);
+      height: 100dvh; max-width: none; max-height: 100dvh; overflow-y: auto;
+      border-left: 1px solid var(--line); border-radius: 18px 0 0 18px;
+      background: var(--paper); box-shadow: -16px 0 48px rgba(20,32,24,.18);
+    }
+    .story-book-drawer[open] { animation: story-drawer-enter .22s ease-out both; }
+    .story-book-drawer::backdrop { background: rgba(21,34,26,.42); backdrop-filter: blur(2px); }
+    @keyframes story-drawer-enter {
+      from { transform: translateX(24px); opacity: .7; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+    .story-drawer-head {
+      position: sticky; top: 0; z-index: 1; display: flex; align-items: center;
+      justify-content: space-between; padding: 16px 20px; border-bottom: 1px solid var(--line);
+      background: var(--paper);
+    }
+    .story-drawer-head strong { font: 500 17px Georgia, "Noto Serif SC", serif; }
+    .story-drawer-content { padding: 22px; }
+    .story-drawer-book-head {
+      display: grid; grid-template-columns: 118px minmax(0, 1fr);
+      align-items: start; gap: 17px;
+    }
+    .story-drawer-cover, .story-drawer-cover-placeholder {
+      width: 118px; height: 164px; border-radius: 8px; object-fit: contain;
+      background: #fff; box-shadow: 0 8px 18px rgba(31,45,36,.12);
+    }
+    .story-drawer-cover-placeholder { display: grid; place-items: center; color: var(--green-dark); }
+    .story-drawer-title { margin: 2px 0 9px; font: 500 21px/1.4 Georgia, "Noto Serif SC", serif; overflow-wrap: anywhere; }
+    .story-drawer-authors { margin: 0 0 12px; color: var(--green); font-size: 13px; overflow-wrap: anywhere; }
+    .story-drawer-section { margin-top: 23px; padding-top: 18px; border-top: 1px solid var(--line); }
+    .story-drawer-section h3 { margin: 0 0 10px; font: 500 16px Georgia, "Noto Serif SC", serif; }
+    .story-drawer-section p { margin: 0; color: var(--detail-copy); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .story-drawer-douban { display: inline-block; margin-top: 16px; color: var(--green); font-size: 13px; }
+    .reading-footprints-drawer {
+      position: fixed; inset: 0 0 0 auto; margin: 0; padding: 0; width: min(460px, 94vw);
+      height: 100dvh; max-width: none; max-height: 100dvh; overflow: hidden;
+      border-left: 1px solid var(--line); border-radius: 18px 0 0 18px;
+      background: var(--paper); box-shadow: -16px 0 48px rgba(20,32,24,.18);
+    }
+    .reading-footprints-drawer[open] { animation: story-drawer-enter .22s ease-out both; }
+    .reading-footprints-drawer::backdrop { background: rgba(21,34,26,.42); backdrop-filter: blur(2px); }
+    .reading-footprints-drawer .story-drawer-content { height: calc(100dvh - 60px); overflow-y: auto; }
+    .reading-footprints-drawer .story-drawer-head strong { font-family: inherit; font-size: 15px; font-weight: 600; }
+    .reading-footprint-card { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 0; margin-bottom: 12px; }
+    .footprint-drawer-trigger { border: 1px solid var(--line); background: var(--green-soft); color: var(--muted); }
+    .footprint-drawer-trigger:hover { background: var(--card); color: var(--green-dark); box-shadow: 0 1px 5px rgba(32,46,37,.1); }
     .book-pagination { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 24px 0 0; }
     .pagination-status { color: var(--muted); font-size: 12px; }
     .pagination-controls { display: flex; align-items: center; gap: 5px; }
@@ -283,8 +376,13 @@
     .book-card:hover { transform: translateY(-4px); box-shadow: var(--shadow); }
     .shelf-book-item { position: relative; min-width: 0; }
     .shelf-book-item:hover, .shelf-book-item:focus-within { z-index: 5; }
-    .book-cover { aspect-ratio: .74; position: relative; overflow: hidden; display: grid; place-items: center; }
+    .book-cover { aspect-ratio: .74; position: relative; overflow: hidden; display: grid; place-items: center; background: #fff; }
     .book-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+    .book-cover img.cover-image.is-portrait,
+    .detail-cover:not(.detail-cover-with-upload) img.cover-image.is-portrait {
+      inset: auto; top: 50%; left: 50%; width: 84%; height: 84%;
+      max-width: 84%; transform: translate(-50%, -50%);
+    }
     .cover-placeholder {
       width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
       padding: 25px; text-align: center; position: relative; color: var(--green-dark);
@@ -320,6 +418,18 @@
     .series-volume-badge { position: absolute; z-index: 1; top: 9px; left: 9px; padding: 4px 8px; border-radius: 999px; background: var(--series-badge-bg); color: white; font-size: 10px; }
     .tag-row { display: flex; flex-wrap: wrap; gap: 5px; }
     .tag { border-radius: 999px; background: var(--green-soft); color: var(--tag-text); padding: 3px 8px; font-size: 10px; }
+    .detail-category-list { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 10px; }
+    .detail-category-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px 3px 9px; border-radius: 999px; background: var(--green-soft); color: var(--tag-text); font-size: 11px; }
+    .detail-category-remove { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); }
+    .detail-category-remove:hover { background: rgba(0,0,0,.08); color: var(--ink); }
+    .detail-category-remove svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+    .detail-category-picker { position: relative; }
+    .detail-category-picker summary { display: grid; place-items: center; width: 26px; height: 26px; border: 1px dashed var(--line); border-radius: 50%; color: var(--green); cursor: pointer; list-style: none; font-size: 17px; line-height: 1; }
+    .detail-category-picker summary::-webkit-details-marker { display: none; }
+    .detail-category-menu { position: absolute; z-index: 4; top: calc(100% + 6px); left: 0; display: grid; gap: 2px; min-width: 150px; max-height: 220px; overflow-y: auto; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); box-shadow: var(--shadow); }
+    .detail-category-add-option { padding: 7px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--ink); text-align: left; font-size: 12px; }
+    .detail-category-add-option:hover { background: var(--green-soft); }
+    .detail-category-empty { color: var(--muted); font-size: 11px; padding: 7px 9px; }
     .empty-state { text-align: center; grid-column: 1/-1; padding: 56px 20px; color: var(--muted); background: rgba(255,254,250,.6); border: 1px dashed var(--line); border-radius: 14px; }
     .book-card.is-opening { transform: translateY(-3px) scale(1.015); box-shadow: 0 16px 36px rgba(32,46,37,.16); transition-duration: .42s; }
     .book-card.is-in-transition { opacity: 0; pointer-events: none; }
@@ -409,28 +519,33 @@
       font: 500 clamp(13px, 2vw, 22px)/1.5 Georgia, "Noto Serif SC", serif;
     }
     .book-motion-cover-inside small { color: var(--muted); font: 600 9px/1.4 sans-serif; letter-spacing: .2em; }
-    .book-motion-hand {
-      position: absolute; z-index: 4; width: clamp(120px, 18vw, 190px); height: auto;
-      opacity: 0; pointer-events: none; filter: drop-shadow(0 8px 8px rgba(52,37,24,.16));
-      transform-origin: 80% 55%;
-    }
-    .book-motion-hand.is-moving {
-      transition: left 1.17s cubic-bezier(.22,.72,.2,1), top 1.17s cubic-bezier(.22,.72,.2,1), opacity .2s ease;
-      transition-delay: .11s;
-    }
-    .book-motion.is-closing .book-motion-hand.is-moving {
-      transition-delay: 0s;
-      transition-duration: 1.25s;
-    }
-    .book-motion-hand-arm { fill: #d3a27e; }
-    .book-motion-hand-palm { fill: #e2b792; stroke: #b9825c; stroke-width: 2; stroke-linejoin: round; }
-    .book-motion-hand-line { fill: none; stroke: rgba(130,79,51,.55); stroke-width: 2; stroke-linecap: round; }
     html.book-motion-lock { overflow: hidden; }
     .detail-page-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; margin: 8px 0 28px; }
     .detail-page-heading .eyebrow { margin-bottom: 8px; }
     .detail-title { margin: 0; font: 500 clamp(26px, 3vw, 36px)/1.3 Georgia, "Noto Serif SC", serif; letter-spacing: -.02em; }
+    .detail-title-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 12px; }
+    .detail-douban-link { color: var(--green); font-size: 12px; text-decoration: none; white-space: nowrap; }
+    .detail-douban-link:hover { text-decoration: underline; }
+    .detail-link-edit { border: 0; padding: 3px 6px; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; }
+    .detail-link-edit:hover { background: var(--green-soft); color: var(--green-dark); }
+    .detail-link-form { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; max-width: 620px; margin-top: 10px; }
+    .detail-link-form .field { min-width: min(320px, 60vw); flex: 1 1 260px; }
+    .detail-link-form .secondary-btn, .detail-link-form .primary-btn { padding: 8px 11px; font-size: 12px; }
     .back-to-shelf { flex: 0 0 auto; border: 1px solid var(--line); border-radius: 999px; background: rgba(255,254,250,.7); color: var(--green); padding: 9px 15px; }
     .back-to-shelf:hover { border-color: var(--back-border); background: var(--card); }
+    .detail-page-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+    .story-drawer-trigger { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; }
+    .delete-book-button { display: inline-flex; align-items: center; justify-content: center; border: 1px solid rgba(164,74,66,.34); border-radius: 999px; padding: 9px 15px; background: rgba(164,74,66,.06); color: #a44a42; font-size: 12px; font-weight: 600; }
+    .delete-book-button:hover { border-color: #a44a42; background: rgba(164,74,66,.12); }
+    .delete-book-dialog { width: min(440px, calc(100vw - 30px)); }
+    .delete-book-dialog .dialog-body { padding: 20px 22px; }
+    .delete-book-warning { color: var(--muted); font-size: 13px; line-height: 1.6; }
+    .confirm-delete-book { border: 0; border-radius: 9px; padding: 9px 13px; background: #a44a42; color: white; }
+    .confirm-delete-book:hover { background: #873a34; }
+    .book-sharing-control { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 16px 0; color: var(--form-label); font-size: 12px; }
+    .book-sharing-control .field { width: auto; min-width: 210px; padding: 8px 32px 8px 10px; border-radius: 999px; cursor: pointer; transition: border-color .15s, box-shadow .15s, background-color .15s; }
+    .book-sharing-control .field:hover { border-color: var(--focus-border); background-color: var(--card); }
+    .book-sharing-control .field:focus, .book-sharing-control .field:focus-visible { border-color: var(--green); box-shadow: 0 0 0 2px var(--green-soft); outline: none; }
     .detail-body { max-width: 960px; }
     dialog {
       border: 0; padding: 0; width: min(820px, calc(100vw - 30px)); max-height: min(88vh, 900px);
@@ -442,13 +557,21 @@
     .close-btn { border: 0; border-radius: 50%; width: 32px; height: 32px; background: var(--close-bg); color: var(--close-text); font-size: 20px; }
     .dialog-body { padding: 24px; overflow-y: auto; max-height: calc(88vh - 65px); }
     .detail-top { display: grid; grid-template-columns: 210px 1fr; gap: 27px; }
-    .detail-cover { height: 280px; position: relative; border-radius: 10px; overflow: hidden; background: var(--detail-cover-bg); box-shadow: 0 10px 20px rgba(31,45,36,.12); }
+    .detail-cover { height: 280px; position: relative; border-radius: 10px; overflow: hidden; background: #fff; box-shadow: 0 10px 20px rgba(31,45,36,.12); }
     .detail-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+    .detail-cover-with-upload img.cover-image.is-portrait {
+      position: relative; inset: auto; grid-row: 1; align-self: center; justify-self: center;
+      width: 84%; height: 84%; min-height: 0; object-fit: contain; transform: none;
+    }
     .detail-cover-with-upload { display: grid; grid-template-rows: minmax(0, 1fr) 34px 8px; }
     .detail-cover-with-upload img { position: relative; inset: auto; grid-row: 1; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
     .detail-cover-with-upload .cover-placeholder { grid-row: 1; width: auto; height: auto; min-height: 0; }
     .detail-cover-column { display: grid; align-content: start; gap: 10px; }
-    .cover-upload { display: inline-flex; align-items: center; border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 9px; padding: 7px 10px; font-size: 11px; cursor: pointer; }
+    .story-book-cover.is-portrait { background-color: #fff; }
+    .story-drawer-cover.is-portrait { width: 84%; height: 84%; justify-self: center; align-self: center; }
+    .cover-upload { position: relative; display: inline-flex; align-items: center; border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 9px; padding: 7px 10px; font-size: 11px; cursor: pointer; }
+    .cover-upload input[type="file"] { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+    .cover-upload:focus-within { outline: 2px solid var(--focus-border); outline-offset: 2px; }
     .cover-upload-in-frame { grid-row: 2; justify-content: center; width: 100%; height: 100%; box-sizing: border-box; border: 0; border-radius: 0; background: var(--detail-cover-bg); color: var(--green-dark); }
     .detail-authors { color: var(--green); margin: 0 0 15px; }
     .metadata { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px 18px; margin: 18px 0; }
@@ -468,7 +591,9 @@
     .source-item a { color: var(--green); font-size: 12px; overflow-wrap: anywhere; }
     .source-item small { color: var(--muted); display: block; margin-top: 4px; }
     .review-block .byline { color: var(--muted); font-size: 11px; margin-bottom: 7px; }
-    .family-review-form { display: grid; gap: 15px; margin-top: 18px; max-width: 760px; }
+    .family-review-form { display: grid; gap: 13px; margin-top: 18px; max-width: 860px; }
+    .footprint-meta-row { display: grid; grid-template-columns: minmax(110px, .75fr) minmax(145px, .85fr) minmax(180px, 1.4fr); gap: 10px; }
+    .footprint-meta-row .field { box-sizing: border-box; height: 40px; min-height: 40px; padding: 8px 9px; font-size: 12px; }
     .review-tags { display: flex; flex-wrap: wrap; gap: 9px; }
     .review-tags label { background: var(--review-tag-bg); border-radius: 99px; padding: 6px 10px; font-size: 12px; }
     .review-tags input { accent-color: var(--green); }
@@ -537,25 +662,34 @@
       .library-total strong { font-size: 21px; }
       .account-trigger { max-width: 148px; gap: 6px; padding-right: 2px; padding-left: 2px; }
       .account-name { max-width: 120px; font-size: 12px; }
+      .messages-trigger { width: 32px; height: 32px; }
       .toolbar { margin: 18px 0 14px; }
       .toolbar-actions { align-items: stretch; gap: 7px; }
       .search { width: auto; flex: 1 1 170px; }
       .book-pagination { align-items: flex-start; flex-direction: column; }
       .story-card { grid-template-columns: 1fr; gap: 13px; }
+      .story-book-drawer { width: min(440px, 100vw); border-radius: 0; }
+      .reading-footprints-drawer { width: min(460px, 100vw); border-radius: 0; }
       .book-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; }
       .book-cover { aspect-ratio: .74; }
       .book-info { padding: 9px; }
       .book-title { font-size: 14px; }
       .detail-top { grid-template-columns: 1fr; }
-      .detail-page-heading { align-items: flex-start; flex-direction: column-reverse; margin: 0 0 22px; }
+      .detail-page-heading { align-items: flex-start; flex-direction: column; margin: 0 0 22px; }
+      .detail-page-actions { align-items: flex-start; }
+      .footprint-meta-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .footprint-meta-row .form-label:last-child { grid-column: 1 / -1; }
       .detail-cover { width: 180px; height: 235px; margin: auto; }
       .metadata { gap: 10px; }
       .dialog-body { padding: 18px; }
       .form-grid { grid-template-columns: 1fr; }
       .book-motion-stage { filter: drop-shadow(0 12px 14px rgba(33,39,32,.2)); }
       .book-motion-page { gap: 7px; padding: 12px; }
-      .book-motion-hand { width: 118px; }
       .form-label.full { grid-column: auto; }
+    }
+    @media (max-width: 380px) {
+      .footprint-meta-row { grid-template-columns: 1fr; }
+      .footprint-meta-row .form-label:last-child { grid-column: auto; }
     }
   </style>
 </head>
@@ -582,7 +716,7 @@
         <button id="all-nav" class="nav-link active" type="button"><span class="nav-icon">▤</span><span>全部藏书</span></button>
         <div class="nav-section-heading">
           <p class="nav-label">分类浏览</p>
-          <button id="add-category-nav" class="nav-add-button" type="button" aria-label="添加分类" title="添加分类">＋</button>
+          <button id="add-category-nav" class="nav-add-button" type="button" aria-label="添加分类" title="添加分类" data-family-only>＋</button>
         </div>
         <div id="side-categories" class="side-categories"></div>
       </nav>
@@ -596,6 +730,13 @@
           <div class="library-total" aria-label="家庭藏书总数"><strong id="book-count">—</strong><span>本藏书</span></div>
         </div>
         <div class="topbar-actions">
+          <button id="messages-trigger" class="messages-trigger" type="button" aria-label="查看新消息" title="查看新消息" data-family-only hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+              <rect x="2.5" y="4" width="15" height="12" rx="2"></rect>
+              <path d="m3.5 5 6.5 5 6.5-5"></path>
+            </svg>
+            <span id="messages-badge" class="messages-badge"></span>
+          </button>
           <details class="account-menu" id="account-menu" hidden>
             <summary class="account-trigger" aria-label="账户菜单">
               <span id="user-name" class="account-name">家庭成员</span>
@@ -609,7 +750,7 @@
                   <button class="theme-option" data-theme-option="lamp" type="button" aria-pressed="false">台灯</button>
                 </div>
               </details>
-              <a class="logout-link" href="/auth/logout">退出登录</a>
+              <a id="logout-link" class="logout-link" href="/auth/logout">退出登录</a>
             </div>
           </details>
         </div>
@@ -620,28 +761,25 @@
         <div class="toolbar-actions">
           <div class="view-switch" role="group" aria-label="切换书架视图">
             <button id="books-view-toggle" class="view-switch-btn" type="button" aria-pressed="true">
-              <svg class="view-switch-icon icon-book" viewBox="0 0 16 16" focusable="false" aria-hidden="true">
-                <path d="M2.25 3.25c2-.55 4.1-.2 5.75 1v9c-1.65-1.2-3.75-1.55-5.75-1zM13.75 3.25c-2-.55-4.1-.2-5.75 1v9c1.65-1.2 3.75-1.55 5.75-1z"></path>
-                <path d="M8 4.25v9"></path>
+              <svg class="view-switch-icon icon-book" viewBox="0 0 64 64" focusable="false" aria-hidden="true">
+                <path d="M11 45V14a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v31M27 18h10v27m2-33 10-2 8 34-10 2zM8 45h49v9H8z"></path>
+                <path class="icon-book-accent" d="M14 24h10m-10 8h10m5-8h6m-6 8h6m8-5 10-2m-8 10 10-2"></path>
+                <circle class="icon-book-dot" cx="21" cy="38" r="1.8"></circle>
               </svg>
-              <span>书</span>
+              <span>书架</span>
             </button>
             <button id="stories-view-toggle" class="view-switch-btn" type="button" aria-pressed="false">
-              <svg class="view-switch-icon icon-footprints" viewBox="0 0 16 16" focusable="false" aria-hidden="true">
-                <path d="M4.3 8.15c-1.2.35-1.8 1.75-1.3 2.95.45 1.05 1.8 1.45 2.85.8 1.05-.65 1.25-2.05.55-3.05-.5-.7-1.2-.9-2.1-.7z"></path>
-                <ellipse cx="3.3" cy="6.25" rx=".55" ry=".8" transform="rotate(-25 3.3 6.25)"></ellipse>
-                <ellipse cx="4.55" cy="5.6" rx=".65" ry=".9" transform="rotate(-12 4.55 5.6)"></ellipse>
-                <ellipse cx="5.85" cy="6.05" rx=".55" ry=".75" transform="rotate(10 5.85 6.05)"></ellipse>
-                <path d="M11.5 7.7c1.2.35 1.8 1.75 1.3 2.95-.45 1.05-1.8 1.45-2.85.8-1.05-.65-1.25-2.05-.55-3.05.5-.7 1.2-.9 2.1-.7z"></path>
-                <ellipse cx="12.5" cy="5.8" rx=".55" ry=".8" transform="rotate(25 12.5 5.8)"></ellipse>
-                <ellipse cx="11.25" cy="5.15" rx=".65" ry=".9" transform="rotate(12 11.25 5.15)"></ellipse>
-                <ellipse cx="9.95" cy="5.6" rx=".55" ry=".75" transform="rotate(-10 9.95 5.6)"></ellipse>
+              <svg class="view-switch-icon icon-coffee" viewBox="0 0 16 16" focusable="false" aria-hidden="true">
+                <path d="M3 5.5h8v4a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z"></path>
+                <path d="M11 6.5h1.25a1.75 1.75 0 0 1 0 3.5H11"></path>
+                <path d="M2.5 13.5h10"></path>
+                <path d="M5 3.5c-.7-.65.7-.85 0-1.5m3 1.5c-.7-.65.7-.85 0-1.5"></path>
               </svg>
               <span>故事</span>
             </button>
           </div>
           <input id="search" class="search" type="search" placeholder="搜索书名、作者或简介" aria-label="搜索书名、作者或简介">
-          <button id="add-book" class="primary-btn" type="button">＋ 录入书籍</button>
+          <button id="add-book" class="primary-btn" type="button" data-family-only>＋ 录入书籍</button>
         </div>
       </section>
 
@@ -650,20 +788,90 @@
       <nav id="book-pagination" class="book-pagination" aria-label="书籍分页"></nav>
       </section>
 
+      <dialog id="story-book-drawer" class="story-book-drawer" aria-labelledby="story-book-drawer-title">
+        <div class="story-drawer-head">
+          <strong id="story-book-drawer-title">相关书籍</strong>
+          <button id="close-story-book-drawer" class="close-btn" data-close="story-book-drawer" type="button" aria-label="关闭书籍信息">×</button>
+        </div>
+        <div id="story-book-drawer-content" class="story-drawer-content"></div>
+      </dialog>
+      <dialog id="reading-footprints-drawer" class="reading-footprints-drawer" aria-labelledby="reading-footprints-drawer-title">
+        <div class="story-drawer-head">
+          <strong id="reading-footprints-drawer-title">家人阅读故事</strong>
+          <button class="close-btn" data-close="reading-footprints-drawer" type="button" aria-label="关闭家人阅读故事">×</button>
+        </div>
+        <div id="reading-footprints-drawer-content" class="story-drawer-content"></div>
+      </dialog>
+      <dialog id="story-discussion-dialog" class="discussion-dialog" aria-labelledby="story-discussion-title">
+        <div class="story-drawer-head">
+          <strong id="story-discussion-title">故事讨论</strong>
+          <button class="close-btn" data-close="story-discussion-dialog" type="button" aria-label="关闭故事讨论">×</button>
+        </div>
+        <div class="discussion-content">
+          <div id="discussion-comments" class="discussion-comments"></div>
+          <form id="discussion-comment-form" class="discussion-comment-form" data-family-only>
+            <textarea id="discussion-comment-input" class="text-field" maxlength="2000" required placeholder="写下评论…"></textarea>
+            <button class="primary-btn" type="submit">发表评论</button>
+          </form>
+        </div>
+      </dialog>
+      <dialog id="messages-dialog" class="messages-dialog" aria-labelledby="messages-title">
+        <div class="story-drawer-head">
+          <strong id="messages-title">新消息</strong>
+          <button class="close-btn" data-close="messages-dialog" type="button" aria-label="关闭新消息">×</button>
+        </div>
+        <div id="messages-content" class="messages-content"></div>
+      </dialog>
+
       <section id="book-detail-view" class="book-detail-view" hidden>
         <div class="detail-page-heading">
-          <div>
+          <div class="detail-heading-copy">
             <p class="eyebrow">家庭书架 · 阅读时光</p>
-            <h1 id="detail-heading" class="detail-title">书籍详情</h1>
+            <div class="detail-title-row">
+              <h1 id="detail-heading" class="detail-title">书籍详情</h1>
+              <a id="detail-douban-link" class="detail-douban-link" href="" target="_blank" rel="noopener noreferrer" hidden>豆瓣 ↗</a>
+              <button id="edit-douban-link" class="detail-link-edit" data-family-only type="button" aria-label="编辑豆瓣链接">添加链接</button>
+            </div>
+            <form id="detail-douban-form" class="detail-link-form" data-family-only hidden>
+              <input id="detail-douban-input" class="field" type="url" maxlength="1000" aria-label="豆瓣读书链接" placeholder="https://book.douban.com/subject/...">
+              <button class="primary-btn" type="submit">保存</button>
+              <button id="cancel-douban-edit" class="secondary-btn" type="button">取消</button>
+            </form>
           </div>
-          <button id="back-to-shelf" class="back-to-shelf" type="button">← 放回书架</button>
+          <div class="detail-page-actions">
+            <button id="back-to-shelf" class="back-to-shelf" type="button">← 放回书架</button>
+            <button id="show-reading-footprints" class="back-to-shelf story-drawer-trigger" type="button" aria-haspopup="dialog" aria-controls="reading-footprints-drawer">
+              <svg class="view-switch-icon icon-coffee" viewBox="0 0 16 16" focusable="false" aria-hidden="true">
+                <path d="M3 5.5h8v4a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z"></path>
+                <path d="M11 6.5h1.25a1.75 1.75 0 0 1 0 3.5H11"></path>
+                <path d="M2.5 13.5h10"></path>
+                <path d="M5 3.5c-.7-.65.7-.85 0-1.5m3 1.5c-.7-.65.7-.85 0-1.5"></path>
+              </svg>
+              <span>故事</span>
+            </button>
+          </div>
         </div>
         <div id="detail-body" class="detail-body"></div>
       </section>
     </main>
   </div>
 
-  <dialog id="add-dialog" class="entry-dialog">
+  <dialog id="delete-book-dialog" class="delete-book-dialog" data-family-only aria-labelledby="delete-book-title">
+    <div class="dialog-head">
+      <strong id="delete-book-title">删除这本书？</strong>
+      <button class="close-btn" data-close="delete-book-dialog" type="button" aria-label="关闭删除确认">×</button>
+    </div>
+    <div class="dialog-body">
+      <p>确定删除《<strong id="delete-book-name"></strong>》吗？</p>
+      <p class="delete-book-warning">这本书的阅读故事和封面也会一并删除，且无法恢复。</p>
+      <div class="form-foot">
+        <button class="secondary-btn" data-close="delete-book-dialog" type="button">取消</button>
+        <button id="confirm-delete-book" class="confirm-delete-book" type="button">确认删除</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="add-dialog" class="entry-dialog" data-family-only>
     <div class="dialog-head"><strong>录入书籍</strong><button class="close-btn" data-close="add-dialog" aria-label="关闭">×</button></div>
     <div class="entry-tabs" role="tablist" aria-label="书籍录入方式">
       <button id="single-entry-tab" class="entry-tab" type="button" role="tab" aria-selected="true" aria-controls="add-form">单本录入</button>
@@ -695,15 +903,29 @@
     </div>
   </dialog>
 
-  <dialog id="category-dialog">
+  <dialog id="category-dialog" data-family-only>
     <div class="dialog-head"><strong>添加分类</strong><button class="close-btn" data-close="category-dialog" aria-label="关闭">×</button></div>
     <form id="category-form" class="dialog-body">
       <label class="form-label">分类名称<input id="category-name" class="field" name="name" required maxlength="60" placeholder="输入新的分类名称"></label>
-      <div class="form-foot"><button class="secondary-btn" data-close="category-dialog" type="button">取消</button><button class="primary-btn" type="submit">添加分类</button></div>
+      <div class="form-foot"><button class="secondary-btn" id="open-category-delete" type="button">删除分类…</button><button class="secondary-btn" data-close="category-dialog" type="button">取消</button><button class="primary-btn" type="submit">添加分类</button></div>
     </form>
   </dialog>
 
-  <dialog id="prompt-dialog" class="batch-dialog">
+  <dialog id="category-delete-dialog" data-family-only>
+    <div class="dialog-head"><strong>管理分类 · 删除并替换</strong><button class="close-btn" data-close="category-delete-dialog" aria-label="关闭">×</button></div>
+    <form id="category-delete-form" class="dialog-body">
+      <label class="form-label">要删除的分类
+        <select id="category-delete-name" class="field" name="category" required></select>
+      </label>
+      <label class="form-label">替换为现存分类
+        <select id="category-replacement-name" class="field" name="replacement" required></select>
+      </label>
+      <p class="batch-intro">删除分类时必须指定一个不同的现存分类。使用该分类的书籍会统一改用替换分类。</p>
+      <div class="form-foot"><button class="secondary-btn" data-close="category-delete-dialog" type="button">取消</button><button class="primary-btn" type="submit">删除并替换</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="prompt-dialog" class="batch-dialog" data-family-only>
     <div class="dialog-head"><strong>给 DeepSeek 的书籍识别提示词</strong><button class="close-btn" data-close="prompt-dialog" aria-label="关闭">×</button></div>
     <div class="dialog-body">
       <p class="batch-intro">复制完整提示词，并和书籍照片一起发送给支持看图、联网搜索的模型。</p>
@@ -716,18 +938,14 @@
   <div id="book-motion" class="book-motion" aria-hidden="true" hidden>
     <div class="book-motion-scrim"></div>
     <div id="book-motion-stage" class="book-motion-stage"></div>
-    <svg id="book-motion-hand" class="book-motion-hand" viewBox="0 0 220 130" focusable="false" aria-hidden="true">
-      <path class="book-motion-hand-arm" d="M220 35H133c-13 0-21 8-21 18v17h108z"></path>
-      <path class="book-motion-hand-palm" d="M128 42c-3-10-16-12-21-2l-4 12-10-9c-7-6-16-2-15 6 0 4 2 7 5 10l13 15c7 8 16 12 27 12h22c11 0 19-8 19-18V52c0-7-5-11-10-10-4 0-7 2-9 5-2-8-13-10-18-3z"></path>
-      <path class="book-motion-hand-line" d="M94 61l16 8m-8-17 12 12m14-18 2 12"></path>
-    </svg>
   </div>
 
   <script>
     const state = {
       books: [], categories: [], stories: [], storyCount: 0, category: "", query: "",
-      user: null, activeBook: null, view: "books", storyRequestId: 0,
-      pendingImport: null, transitioning: false, shelfScrollY: 0, shelfBookId: null, page: 1
+      user: null, activeBook: null, view: "books", storyRequestId: 0, storyBookRequestId: 0,
+      pendingImport: null, transitioning: false, shelfScrollY: 0, shelfBookId: null, page: 1,
+      discussionStoryId: null, messagePollTimer: null, openMessageIds: [], messagesOpening: false
     };
     const byId = (id) => document.getElementById(id);
     const BOOKS_PER_PAGE = 12;
@@ -796,7 +1014,7 @@
       window.setTimeout(resolve, motionIsReduced() ? 0 : duration);
     });
     const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
-    function bookMotionGeometry(sourceRect) {
+    function bookMotionGeometry() {
       const coverWidth = Math.min(
         window.innerWidth * .36,
         window.innerHeight * .52 / 1.36,
@@ -810,24 +1028,15 @@
           top: (window.innerHeight - coverHeight) / 2,
           width: spreadWidth,
           height: coverHeight
-        },
-        handOpen: {
-          left: (window.innerWidth + spreadWidth) / 2 - 115,
-          top: (window.innerHeight - coverHeight) / 2 + coverHeight * .62
-        },
-        handClosed: {
-          left: sourceRect.right + 75,
-          top: sourceRect.top + sourceRect.height * .28
         }
       };
     }
     function setupBookMotion(book, sourceRect, opening) {
       const overlay = byId("book-motion");
       const stage = byId("book-motion-stage");
-      const hand = byId("book-motion-hand");
       const title = escapeHtml(book.title || "未命名书籍");
       const authors = escapeHtml((book.authors || []).join(" · ") || "作者未录入");
-      const geometry = bookMotionGeometry(sourceRect);
+      const geometry = bookMotionGeometry();
       const openRect = geometry.openRect;
       stage.innerHTML = `
         <div class="book-motion-page book-motion-page-left">
@@ -840,12 +1049,12 @@
           <div class="book-motion-cover-front">${bookCover(book, true)}</div>
           <div class="book-motion-cover-inside"><small>家藏 · 阅读时光</small><span>谨以好书，留给家人</span></div>
         </div>`;
+      bindCoverImages(stage);
       const cover = stage.querySelector(".book-motion-cover");
       const fromRect = opening ? sourceRect : openRect;
       const fromCover = opening
         ? { left: "0%", width: "100%", transform: "rotateY(0deg)" }
         : { left: "50%", width: "50%", transform: "rotateY(-158deg)" };
-      const fromHand = opening ? geometry.handClosed : geometry.handOpen;
       stage.style.left = `${fromRect.left}px`;
       stage.style.top = `${fromRect.top}px`;
       stage.style.width = `${fromRect.width}px`;
@@ -854,30 +1063,22 @@
       cover.style.width = fromCover.width;
       cover.style.transform = fromCover.transform;
       cover.classList.toggle("is-flipped", !opening);
-      hand.style.left = `${fromHand.left}px`;
-      hand.style.top = `${fromHand.top}px`;
-      hand.style.opacity = "0";
-      hand.style.transform = opening ? "rotate(8deg) scale(.94)" : "rotate(-4deg) scale(1)";
       overlay.style.opacity = "1";
       overlay.hidden = false;
       overlay.classList.remove("is-active", "is-opening", "is-closing");
-      return { overlay, stage, cover, hand, geometry, sourceRect, openRect };
+      return { overlay, stage, cover, openRect };
     }
     async function playBookMotion(book, sourceRect, opening) {
       const motion = setupBookMotion(book, sourceRect, opening);
-      const { overlay, stage, cover, hand, geometry, openRect } = motion;
+      const { overlay, stage, cover, openRect } = motion;
       const fromRect = opening ? sourceRect : openRect;
       const toRect = opening ? openRect : sourceRect;
-      const fromHand = opening ? geometry.handClosed : geometry.handOpen;
-      const toHand = opening ? geometry.handOpen : geometry.handClosed;
       stage.classList.remove("is-moving");
       cover.classList.remove("is-moving");
-      hand.classList.remove("is-moving");
       void stage.offsetWidth;
       overlay.classList.add("is-active", opening ? "is-opening" : "is-closing");
       stage.classList.add("is-moving");
       cover.classList.add("is-moving");
-      hand.classList.add("is-moving");
       await nextFrame();
       stage.style.left = `${toRect.left}px`;
       stage.style.top = `${toRect.top}px`;
@@ -886,10 +1087,6 @@
       cover.style.left = opening ? "50%" : "0%";
       cover.style.width = opening ? "50%" : "100%";
       cover.style.transform = opening ? "rotateY(-158deg)" : "rotateY(0deg)";
-      hand.style.left = `${toHand.left}px`;
-      hand.style.top = `${toHand.top}px`;
-      hand.style.opacity = "1";
-      hand.style.transform = opening ? "rotate(-4deg) scale(1)" : "rotate(8deg) scale(.94)";
       if (!opening) {
         await waitForMotion(347);
         cover.classList.remove("is-flipped");
@@ -903,7 +1100,6 @@
       cover.style.left = opening ? "50%" : "0%";
       cover.style.width = opening ? "50%" : "100%";
       cover.style.transform = opening ? "rotateY(-158deg)" : "rotateY(0deg)";
-      hand.style.opacity = "0";
       await waitForMotion(240);
       return motion;
     }
@@ -972,12 +1168,23 @@
       const className = detail
         ? `detail-cover${includeUpload ? " detail-cover-with-upload" : ""}`
         : "book-cover";
-      const upload = includeUpload
-        ? `<label class="cover-upload cover-upload-in-frame">上传封面<input id="detail-cover-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden></label>`
+      const upload = includeUpload && !state.user?.guest
+        ? `<label class="cover-upload cover-upload-in-frame">上传封面<input id="detail-cover-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></label>`
         : "";
-      if (url) return `<div class="${className}"><img src="${escapeHtml(url)}" alt="${escapeHtml(book.title)} 封面">${upload}</div>`;
+      if (url) return `<div class="${className}"><img class="cover-image" src="${escapeHtml(url)}" alt="${escapeHtml(book.title)} 封面">${upload}</div>`;
       const title = escapeHtml(book.title || "未命名书籍");
       return `<div class="${className}"><div class="cover-placeholder"><span>${title}</span><small class="cover-stamp">书无忧 · 封面待添加</small></div>${upload}</div>`;
+    }
+    function bindCoverImages(container) {
+      container.querySelectorAll("img.cover-image").forEach((image) => {
+        const applyOrientation = () => {
+          if (image.naturalWidth && image.naturalHeight) {
+            image.classList.toggle("is-portrait", image.naturalHeight > image.naturalWidth);
+          }
+        };
+        if (image.complete) applyOrientation();
+        else image.addEventListener("load", applyOrientation, { once: true });
+      });
     }
     function renderCategories() {
       byId("side-categories").innerHTML = state.categories.map((name) =>
@@ -1037,7 +1244,13 @@
       const books = filteredBooks();
       if (!books.length) {
         state.page = 1;
-        byId("book-grid").innerHTML = `<div class="empty-state">${state.books.length ? "没有找到符合条件的书，试试其他关键词或分类。" : "书架还很空。添加第一本书，开始记录家庭阅读。"}<br><button class="primary-btn" id="empty-add" style="margin-top:14px">＋ 添加书籍</button></div>`;
+        const emptyMessage = state.query || state.category
+          ? "没有找到符合条件的书，试试其他关键词或分类。"
+          : state.user?.guest ? "还没有分享给访客的书籍。"
+            : "书架还很空。添加第一本书，开始记录家庭阅读。";
+        const addAction = state.user?.guest ? ""
+          : '<br><button class="primary-btn" id="empty-add" data-family-only style="margin-top:14px">＋ 添加书籍</button>';
+        byId("book-grid").innerHTML = `<div class="empty-state">${emptyMessage}${addAction}</div>`;
         byId("book-pagination").innerHTML = "";
         byId("empty-add")?.addEventListener("click", openEntryDialog);
         return;
@@ -1052,7 +1265,7 @@
             ${bookCover(book)}
             <div class="book-info">
               <p class="book-author">${escapeHtml((book.authors || []).join(" · ") || "作者未录入")}</p>
-              <div class="tag-row">${(book.categories || []).slice(0, 3).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>
+              <div class="tag-row">${(book.categories || []).slice(0, 2).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>
             </div>
           </article>
           <p class="shelf-book-title">${escapeHtml(book.title || "未命名书籍")}</p>
@@ -1062,6 +1275,7 @@
           </div>
         </div>`;
       byId("book-grid").innerHTML = visibleBooks.map(cardMarkup).join("");
+      bindCoverImages(byId("book-grid"));
       document.querySelectorAll(".book-card").forEach((card) => {
         const open = () => openBook(card.dataset.bookId);
         card.addEventListener("click", open);
@@ -1076,42 +1290,63 @@
     }
     function storyText(story) {
       if (story.event_type === "purchase") {
-        const details = [
-          story.purchase_mood && `买下时的心情：${story.purchase_mood}`,
-          story.problem_to_solve && `当时想解决的问题：${story.problem_to_solve}`
-        ].filter(Boolean);
-        return details.join(" · ") || "把这本书带回家。";
+        return story.purchase_story || "把这本书带回家。";
       }
       if (story.event_type === "started") return "开始阅读这本书。";
+      if (story.event_type === "finished") return "读完了这本书。";
       return story.reflection || "分享了一段读书感悟。";
+    }
+    function storySocialActions(story, bookTitle) {
+      if (state.user?.guest) return "";
+      const storyId = escapeHtml(story.id);
+      return `<div class="story-social-actions">
+        <button class="social-action" type="button" data-story-like="${storyId}" data-liked="${story.liked_by_me === true}" aria-pressed="${story.liked_by_me === true}" aria-label="点赞这条故事">
+          <span aria-hidden="true">${story.liked_by_me === true ? "♥" : "♡"}</span> 点赞 <span>${Number(story.like_count) || 0}</span>
+        </button>
+        <button class="social-action" type="button" data-story-discuss="${storyId}" data-book-title="${escapeHtml(bookTitle)}">
+          评论 <span>${Number(story.comment_count) || 0}</span>
+        </button>
+      </div>`;
+    }
+    function bindStorySocialControls(container) {
+      container.querySelectorAll("[data-story-like]").forEach((button) => {
+        button.addEventListener("click", () => toggleStoryLike(button));
+      });
+      container.querySelectorAll("[data-story-discuss]").forEach((button) => {
+        button.addEventListener("click", () => {
+          openStoryDiscussion(button.dataset.storyDiscuss, button.dataset.bookTitle);
+        });
+      });
     }
     function renderStories() {
       const stories = state.stories;
       if (!stories.length) {
         const emptyMessage = state.query.trim()
           ? "没有找到匹配的故事，试试其他关键词。"
-          : "还没有新的读书故事。打开一本书，记录买书时的心情、开始阅读的时间或读书感悟。";
+          : state.user?.guest ? "还没有分享给访客的阅读故事。"
+            : "还没有新的读书故事。打开一本书，写下买书故事、开始阅读或阅读完毕的记录，也可以分享读书感悟。";
         byId("story-feed").innerHTML = `<div class="empty-state">${emptyMessage}<br><button class="secondary-btn" id="story-empty-books" type="button" style="margin-top:14px">回到书架</button></div>`;
         byId("book-pagination").innerHTML = "";
         byId("story-empty-books").addEventListener("click", () => setMainView("books"));
         return;
       }
 
-      const eventNames = { purchase: "买到这本书", started: "开始阅读", reflection: "读书感悟" };
+      const eventNames = { purchase: "买书故事", started: "开始阅读", finished: "阅读完毕", reflection: "读书感悟" };
       byId("story-feed").innerHTML = stories.map((story) => {
         const coverUrl = safeUrl(story.book_cover_image_url);
         const cover = coverUrl
-          ? `<img class="story-book-cover" src="${escapeHtml(coverUrl)}" alt="">`
+          ? `<img class="story-book-cover cover-image" src="${escapeHtml(coverUrl)}" alt="">`
           : `<span class="story-cover-placeholder" aria-hidden="true">书</span>`;
         const authors = (story.book_authors || []).join(" · ") || "作者未录入";
         return `<article class="story-card">
           <div class="story-content">
             <div class="story-heading">
               <strong class="story-member">${escapeHtml(story.member_name)}</strong>
-              <span class="story-type">${escapeHtml(eventNames[story.event_type] || "阅读足迹")}</span>
+              <span class="story-type">${escapeHtml(eventNames[story.event_type] || "阅读故事")}</span>
             </div>
             <p class="story-copy">${escapeHtml(storyText(story))}</p>
             <time class="story-date" datetime="${escapeHtml(story.created_at)}">记录于 ${escapeHtml(formatDateTime(story.created_at))} · 发生于 ${escapeHtml(formatDate(story.occurred_on))}</time>
+            ${storySocialActions(story, story.book_title)}
           </div>
           <button class="story-book-link" type="button" data-book-id="${escapeHtml(story.book_id)}" aria-label="查看《${escapeHtml(story.book_title)}》详情">
             ${cover}
@@ -1119,11 +1354,10 @@
           </button>
         </article>`;
       }).join("");
+      bindCoverImages(byId("story-feed"));
+      bindStorySocialControls(byId("story-feed"));
       byId("story-feed").querySelectorAll(".story-book-link").forEach((button) => {
-        button.addEventListener("click", () => {
-          state.shelfScrollY = window.scrollY;
-          openBook(button.dataset.bookId, { preservePosition: true });
-        });
+        button.addEventListener("click", () => openStoryBook(button.dataset.bookId));
       });
       const totalPages = Math.max(1, Math.ceil(state.storyCount / STORIES_PER_PAGE));
       state.page = Math.min(state.page, totalPages);
@@ -1131,6 +1365,43 @@
         state.page = nextPage;
         loadStories();
       });
+    }
+    async function openStoryBook(bookId) {
+      const requestId = ++state.storyBookRequestId;
+      try {
+        const book = await api(`/api/books/${encodeURIComponent(bookId)}`);
+        if (requestId !== state.storyBookRequestId) return;
+        const coverUrl = safeUrl(book.cover_image_url);
+        const cover = coverUrl
+          ? `<img class="story-drawer-cover cover-image" src="${escapeHtml(coverUrl)}" alt="《${escapeHtml(book.title)}》封面">`
+          : `<div class="story-drawer-cover-placeholder" aria-hidden="true">书</div>`;
+        const authors = (book.authors || []).join(" · ") || "作者未录入";
+        const categories = (book.categories || []).map((category) =>
+          `<span class="tag">${escapeHtml(category)}</span>`
+        ).join("");
+        const doubanUrl = safeUrl(book.douban_url);
+        byId("story-book-drawer-content").innerHTML = `
+          <div class="story-drawer-book-head">
+            ${cover}
+            <div>
+              <h2 class="story-drawer-title">${escapeHtml(book.title || "未命名书籍")}</h2>
+              <p class="story-drawer-authors">${escapeHtml(authors)}</p>
+              <div class="tag-row">${categories}</div>
+            </div>
+          </div>
+          <section class="story-drawer-section">
+            <h3>内容简介</h3>
+            <p>${escapeHtml(book.description || "暂无简介。")}</p>
+          </section>
+          ${doubanUrl ? `<a class="story-drawer-douban" href="${escapeHtml(doubanUrl)}" target="_blank" rel="noopener noreferrer">查看豆瓣页面 ↗</a>` : ""}`;
+        bindCoverImages(byId("story-book-drawer-content"));
+        if (!byId("story-book-drawer").open) byId("story-book-drawer").showModal();
+        byId("close-story-book-drawer").focus();
+      } catch (error) {
+        if (requestId !== state.storyBookRequestId) return;
+        if (error.status === 401) return setAuthenticatedView();
+        showToast(error.message);
+      }
     }
     async function loadStories() {
       const requestId = ++state.storyRequestId;
@@ -1152,6 +1423,217 @@
         if (error.status === 401) return setAuthenticatedView();
         byId("story-feed").innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
         byId("book-pagination").innerHTML = "";
+      }
+    }
+    function renderDiscussionComment(comment) {
+      const likeButton = state.user?.guest ? "" : `
+        <button class="social-action" type="button" data-comment-like="${escapeHtml(comment.id)}" aria-pressed="${comment.liked_by_me === true}">
+          <span aria-hidden="true">${comment.liked_by_me === true ? "♥" : "♡"}</span> 点赞 <span>${Number(comment.like_count) || 0}</span>
+        </button>
+        <button class="social-action" type="button" data-comment-reply="${escapeHtml(comment.id)}">回复</button>`;
+      const replyForm = state.user?.guest ? "" : `
+        <form class="discussion-reply-form" data-parent-comment-id="${escapeHtml(comment.id)}" data-family-only hidden>
+          <textarea class="text-field" maxlength="2000" required placeholder="回复 ${escapeHtml(comment.member_name)}…"></textarea>
+          <button class="secondary-btn" type="submit">发送回复</button>
+        </form>`;
+      const replies = (comment.replies || []).map(renderDiscussionComment).join("");
+      return `<article class="discussion-comment">
+        <div class="discussion-comment-head">
+          <strong>${escapeHtml(comment.member_name)}</strong>
+          <time datetime="${escapeHtml(comment.created_at)}">${escapeHtml(formatDateTime(comment.created_at))}</time>
+        </div>
+        <p class="discussion-comment-copy">${escapeHtml(comment.body)}</p>
+        ${likeButton ? `<div class="discussion-actions">${likeButton}</div>` : ""}
+        ${replyForm}
+        ${replies ? `<div class="discussion-replies">${replies}</div>` : ""}
+      </article>`;
+    }
+    function bindDiscussionControls() {
+      const comments = byId("discussion-comments");
+      comments.querySelectorAll("[data-comment-like]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          const liked = button.getAttribute("aria-pressed") === "true";
+          try {
+            await api(`/api/reading-comments/${encodeURIComponent(button.dataset.commentLike)}/like`, {
+              method: liked ? "DELETE" : "PUT"
+            });
+            await loadStoryDiscussion();
+            await refreshSocialSurfaces();
+          } catch (error) {
+            showToast(error.message);
+          }
+        });
+      });
+      comments.querySelectorAll("[data-comment-reply]").forEach((button) => {
+        button.addEventListener("click", () => {
+          const form = button.closest(".discussion-comment").querySelector(".discussion-reply-form");
+          if (!form) return;
+          form.hidden = !form.hidden;
+          if (!form.hidden) form.querySelector("textarea").focus();
+        });
+      });
+      comments.querySelectorAll(".discussion-reply-form").forEach((form) => {
+        form.addEventListener("submit", (event) => {
+          submitDiscussionComment(event, form.dataset.parentCommentId);
+        });
+      });
+    }
+    async function loadStoryDiscussion() {
+      if (!state.discussionStoryId) return;
+      const container = byId("discussion-comments");
+      container.innerHTML = `<p class="discussion-empty">正在加载评论…</p>`;
+      try {
+        const comments = await api(
+          `/api/reading-stories/${encodeURIComponent(state.discussionStoryId)}/comments`
+        );
+        container.innerHTML = comments.length
+          ? comments.map(renderDiscussionComment).join("")
+          : `<p class="discussion-empty">还没有评论，写下第一条吧。</p>`;
+        bindDiscussionControls();
+      } catch (error) {
+        container.innerHTML = `<p class="discussion-empty">${escapeHtml(error.message)}</p>`;
+      }
+    }
+    async function openStoryDiscussion(storyId, bookTitle) {
+      state.discussionStoryId = storyId;
+      byId("story-discussion-title").textContent = bookTitle
+        ? `《${bookTitle}》的故事讨论`
+        : "故事讨论";
+      byId("discussion-comment-input").value = "";
+      byId("discussion-comments").innerHTML = `<p class="discussion-empty">正在加载评论…</p>`;
+      byId("story-discussion-dialog").showModal();
+      byId("story-discussion-dialog").querySelector("[data-close]").focus();
+      await loadStoryDiscussion();
+    }
+    async function submitDiscussionComment(event, parentCommentId = null) {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const textarea = form.querySelector("textarea");
+      const body = textarea.value.trim();
+      if (!body || !state.discussionStoryId) return;
+      const submit = form.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      try {
+        await api(`/api/reading-stories/${encodeURIComponent(state.discussionStoryId)}/comments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ body, parent_comment_id: parentCommentId })
+        });
+        form.reset();
+        if (parentCommentId) form.hidden = true;
+        await loadStoryDiscussion();
+        await refreshSocialSurfaces();
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        submit.disabled = false;
+      }
+    }
+    async function toggleStoryLike(button) {
+      const liked = button.dataset.liked === "true";
+      button.disabled = true;
+      try {
+        await api(`/api/reading-stories/${encodeURIComponent(button.dataset.storyLike)}/like`, {
+          method: liked ? "DELETE" : "PUT"
+        });
+        await refreshSocialSurfaces();
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    }
+    async function refreshSocialSurfaces() {
+      if (state.view === "stories") await loadStories();
+      const drawer = byId("reading-footprints-drawer");
+      const container = byId("reading-footprints-drawer-content");
+      if (!drawer.open || !state.activeBook) return;
+      try {
+        const footprints = await api(
+          `/api/books/${encodeURIComponent(state.activeBook.id)}/reading-footprints`
+        );
+        const showAll = container.dataset.showAll === "true";
+        container.innerHTML = renderReadingFootprints(footprints, showAll);
+        bindFootprintControls(container);
+        if (showAll) container.querySelector("#show-all-footprints")?.remove();
+        container.querySelector("#show-all-footprints")?.addEventListener("click", () => {
+          container.dataset.showAll = "true";
+          container.innerHTML = renderReadingFootprints(footprints, true);
+          bindFootprintControls(container);
+        });
+      } catch (error) {
+        showToast(error.message);
+      }
+    }
+    async function refreshMessageCount() {
+      const trigger = byId("messages-trigger");
+      if (!state.user || state.user.guest) {
+        trigger.hidden = true;
+        return;
+      }
+      try {
+        const result = await api("/api/messages/count");
+        const count = Number(result.count) || 0;
+        trigger.hidden = count < 1;
+        byId("messages-badge").textContent = count > 9 ? "9+" : String(count);
+        trigger.setAttribute("aria-label", `有 ${count} 条新消息，点击查看`);
+        trigger.title = `${count} 条新消息`;
+      } catch (error) {
+        if (error.status === 401) setAuthenticatedView();
+      }
+    }
+    function messageText(message) {
+      const bookTitle = `《${message.book_title}》`;
+      const preview = message.story_preview ? `：“${message.story_preview}”` : "";
+      return {
+        story_shared: `发表了${bookTitle}的故事`,
+        story_liked: `点赞了你关于${bookTitle}的故事${preview}`,
+        story_commented: `评论了你关于${bookTitle}的故事${preview}`,
+        comment_liked: `点赞了你在${bookTitle}故事下的评论${preview}`,
+        comment_replied: `回复了你在${bookTitle}故事下的评论${preview}`
+      }[message.event_type] || "有一条新的阅读消息";
+    }
+    async function openMessages() {
+      if (state.messagesOpening) return;
+      state.messagesOpening = true;
+      try {
+        const messages = await api("/api/messages");
+        state.openMessageIds = messages.map((message) => message.id);
+        byId("messages-content").innerHTML = messages.length
+          ? `<div class="messages-list">${messages.map((message) => `
+              <article class="message-item">
+                <strong>${escapeHtml(message.actor_name)}</strong>
+                ${escapeHtml(messageText(message))}
+                ${message.event_type === "story_shared" && message.story_preview
+                  ? `<p class="message-preview">“${escapeHtml(message.story_preview)}”</p>` : ""}
+                <time class="story-date" datetime="${escapeHtml(message.created_at)}">${escapeHtml(formatDateTime(message.created_at))}</time>
+              </article>`).join("")}</div>`
+          : `<p class="messages-empty">暂时没有新消息。</p>`;
+        byId("messages-dialog").showModal();
+        byId("messages-dialog").querySelector("[data-close]").focus();
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        state.messagesOpening = false;
+      }
+    }
+    async function clearOpenedMessages() {
+      const notificationIds = state.openMessageIds;
+      state.openMessageIds = [];
+      if (!notificationIds.length) return;
+      const trigger = byId("messages-trigger");
+      trigger.disabled = true;
+      try {
+        await api("/api/messages/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ notification_ids: notificationIds })
+        });
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        trigger.disabled = false;
+        await refreshMessageCount();
       }
     }
     function setMainView(view) {
@@ -1271,16 +1753,43 @@
         showToast("无法自动复制，请手动复制已选中的提示词");
       }
     }
-    function renderReadingFootprints(footprints) {
-      if (!footprints?.length) return `<p>还没有留下阅读足迹。可以记录购买时的心情、开始阅读的时间，或写下读书感悟。</p>`;
-      const eventNames = { purchase: "买到这本书", started: "开始阅读", reflection: "读书感悟" };
-      return footprints.map((footprint) => `
-        <article class="review-block">
-          <div class="memory-heading"><strong>${escapeHtml(footprint.member_name)} · ${escapeHtml(eventNames[footprint.event_type] || "阅读足迹")}</strong><time class="memory-time" datetime="${escapeHtml(footprint.occurred_on)}">${escapeHtml(formatDate(footprint.occurred_on))}</time></div>
-          ${footprint.purchase_mood ? `<p><strong>当时的心情：</strong>${escapeHtml(footprint.purchase_mood)}</p>` : ""}
-          ${footprint.problem_to_solve ? `<p><strong>想解决的问题：</strong>${escapeHtml(footprint.problem_to_solve)}</p>` : ""}
-          ${footprint.reflection ? `<p>${escapeHtml(footprint.reflection)}</p>` : ""}
+    function renderReadingFootprints(footprints, showAll = false) {
+      if (!footprints?.length) return `<p>${state.user?.guest ? "这本书还没有分享给访客的阅读故事。" : "还没有留下阅读故事。可以写下买书故事、开始阅读或阅读完毕的记录，也可以分享读书感悟。"}</p>`;
+      const eventNames = { purchase: "买书故事", started: "开始阅读", finished: "阅读完毕", reflection: "读书感悟" };
+      const visibleFootprints = showAll ? footprints : footprints.slice(0, 5);
+      const storyMarkup = visibleFootprints.map((footprint) => `
+        <article class="story-card reading-footprint-card">
+          <div class="story-content">
+            <div class="story-heading">
+              <strong class="story-member">${escapeHtml(footprint.member_name)}</strong>
+              <span class="story-type">${escapeHtml(eventNames[footprint.event_type] || "阅读故事")}</span>
+            </div>
+            ${footprint.purchase_story ? `<p class="story-copy">${escapeHtml(footprint.purchase_story)}</p>` : ""}
+            ${footprint.reflection ? `<p class="story-copy">${escapeHtml(footprint.reflection)}</p>` : ""}
+            <time class="story-date" datetime="${escapeHtml(footprint.occurred_on)}">发生于 ${escapeHtml(formatDate(footprint.occurred_on))}</time>
+          ${state.user?.guest ? "" : `<label class="story-sharing-control" data-family-only>故事共享范围
+            <select class="field story-sharing-level" data-footprint-id="${escapeHtml(footprint.id)}" data-current-sharing-level="${escapeHtml(footprint.sharing_level)}" aria-label="设置这条阅读故事的共享范围">
+              <option value="self" ${footprint.sharing_level === "self" ? "selected" : ""}>仅作者可见</option>
+              <option value="family" ${footprint.sharing_level === "family" ? "selected" : ""}>家庭成员可见</option>
+              <option value="guest" ${footprint.sharing_level === "guest" ? "selected" : ""}>访客和家庭成员可见</option>
+            </select>
+            </label>`}
+            ${storySocialActions(footprint, state.activeBook?.title || "")}
+          </div>
         </article>`).join("");
+      const showAllButton = !showAll && footprints.length > 5
+        ? '<button id="show-all-footprints" class="secondary-btn" type="button">全部故事</button>'
+        : "";
+      return `${storyMarkup}${showAllButton}`;
+    }
+    function bindStorySharingControls(container) {
+      container.querySelectorAll(".story-sharing-level").forEach((select) => {
+        select.addEventListener("change", saveStorySharingLevel);
+      });
+    }
+    function bindFootprintControls(container) {
+      bindStorySharingControls(container);
+      bindStorySocialControls(container);
     }
     async function openBook(bookId, { preservePosition = false } = {}) {
       if (state.transitioning) return;
@@ -1328,41 +1837,70 @@
           : catalogBook);
         state.activeBook = book;
         byId("detail-heading").textContent = book.title;
+        updateDetailDoubanLink(book);
         byId("detail-body").innerHTML = `
           <div class="detail-top">
             <div class="detail-cover-column">
-              ${bookCover(book, true, true)}
+              ${bookCover(book, true, !state.user?.guest)}
             </div>
             <div class="detail-info-column">
               <p class="eyebrow">BOOK DETAILS</p>
               <p class="detail-authors">${escapeHtml((book.authors || []).join(" · ") || "作者未录入")}</p>
-              <div class="tag-row">${(book.categories || []).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>
+              <div id="detail-book-categories" class="detail-category-list" aria-label="书籍分类"></div>
+              ${state.user?.guest ? "" : `<label class="book-sharing-control" data-family-only><span>书籍共享范围</span>
+                <select id="book-sharing-level" class="field">
+                  <option value="guest" ${book.sharing_level === "guest" ? "selected" : ""}>访客和家庭成员可见</option>
+                  <option value="family" ${book.sharing_level === "family" ? "selected" : ""}>仅家庭成员可见</option>
+                </select>
+                <button id="delete-book" class="delete-book-button" data-family-only type="button">删除书籍</button>
+              </label>`}
               <section class="detail-section"><h3>内容简介</h3><p>${escapeHtml(book.description || "暂无简介。")}</p></section>
-              ${book.douban_url ? `<div class="metadata"><div class="meta-item"><small>豆瓣读书</small><span><a href="${escapeHtml(safeUrl(book.douban_url))}" target="_blank" rel="noopener noreferrer">查看豆瓣页面 ↗</a></span></div></div>` : ""}
             </div>
           </div>
-          <section class="detail-section"><h3>家人阅读足迹</h3><div id="reading-footprints">${renderReadingFootprints(footprints)}</div>
-            <form id="reading-footprint-form" class="family-review-form">
-              <label class="form-label">记录类型
-                <select id="footprint-type" class="field" name="event_type">
-                  <option value="reflection">读书感悟</option>
-                  <option value="purchase">买到这本书</option>
-                  <option value="started">开始阅读</option>
-                </select>
-              </label>
-              <label class="form-label">发生日期<input id="footprint-date" class="field" name="occurred_on" type="date" required value="${localDateInputValue()}"></label>
+          <section class="detail-section"><h3>记录阅读故事</h3>
+            <form id="reading-footprint-form" class="family-review-form" data-family-only>
+              <div class="footprint-meta-row">
+                <label class="form-label">类型
+                  <select id="footprint-type" class="field" name="event_type">
+                    <option value="reflection">读书感悟</option>
+                    <option value="purchase">买到这本书</option>
+                    <option value="started">开始阅读</option>
+                    <option value="finished">阅读完毕</option>
+                  </select>
+                </label>
+                <label class="form-label">日期<input id="footprint-date" class="field" name="occurred_on" type="date" required value="${localDateInputValue()}"></label>
+                <label class="form-label">可见范围
+                  <select id="footprint-sharing-level" class="field" name="sharing_level">
+                    <option value="self">仅自己可见</option>
+                    <option value="family">家庭成员可见</option>
+                    <option value="guest">访客和家庭成员可见</option>
+                  </select>
+                </label>
+              </div>
               <div id="purchase-fields" hidden>
-                <label class="form-label">买书时的心情<input id="purchase-mood" class="field" maxlength="500" placeholder="例如：期待、焦虑，或想奖励自己"></label>
-                <label class="form-label">当时想解决的问题<textarea id="problem-to-solve" class="text-field" maxlength="2000" placeholder="这本书当时可能帮上什么忙？"></textarea></label>
+                <label class="form-label">买书故事<textarea id="purchase-story" class="text-field" name="purchase_story" maxlength="2000" placeholder="当时为什么买下这本书？"></textarea></label>
               </div>
               <label id="reflection-field" class="form-label">读书心得感悟<textarea id="footprint-reflection" class="text-field" maxlength="2000" placeholder="这本书带给你的想法或感受"></textarea></label>
-              <div><button class="primary-btn" type="submit">添加阅读足迹</button></div>
+              <div><button class="primary-btn" type="submit">添加阅读故事</button></div>
             </form>
           </section>`;
+        bindCoverImages(byId("detail-body"));
         byId("reading-footprint-form").addEventListener("submit", saveReadingFootprint);
+        byId("delete-book")?.addEventListener("click", openDeleteBookConfirmation);
+        renderDetailCategories(book);
         byId("footprint-type").addEventListener("change", updateFootprintFields);
+        byId("book-sharing-level")?.addEventListener("change", saveBookSharingLevel);
+        const footprintsContainer = byId("reading-footprints-drawer-content");
+        footprintsContainer.dataset.showAll = "false";
+        footprintsContainer.innerHTML = renderReadingFootprints(footprints);
+        bindFootprintControls(footprintsContainer);
+        byId("show-all-footprints")?.addEventListener("click", () => {
+          footprintsContainer.dataset.showAll = "true";
+          footprintsContainer.innerHTML = renderReadingFootprints(footprints, true);
+          bindFootprintControls(footprintsContainer);
+        });
         updateFootprintFields();
-        byId("detail-cover-file").addEventListener("change", uploadDetailCover);
+        byId("detail-cover-file")?.addEventListener("change", uploadDetailCover);
         if (openingFromShelf) {
           const shelf = byId("shelf-view");
           const detail = byId("book-detail-view");
@@ -1412,6 +1950,93 @@
         showToast(error.message);
       }
     }
+    byId("show-reading-footprints").addEventListener("click", () => {
+      byId("reading-footprints-drawer").showModal();
+      byId("reading-footprints-drawer").querySelector("[data-close]").focus();
+    });
+    function updateDetailDoubanLink(book) {
+      const link = byId("detail-douban-link");
+      const url = safeUrl(book.douban_url);
+      link.hidden = !url;
+      link.href = url || "";
+      byId("edit-douban-link").textContent = url ? "编辑" : "添加链接";
+      byId("detail-douban-input").value = book.douban_url || "";
+      byId("detail-douban-form").hidden = true;
+    }
+    async function saveDoubanLink(event) {
+      event.preventDefault();
+      const doubanUrl = byId("detail-douban-input").value.trim();
+      try {
+        const updated = await api(`/api/books/${encodeURIComponent(state.activeBook.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ douban_url: doubanUrl })
+        });
+        state.activeBook = updated;
+        updateBookInCatalog(updated);
+        updateDetailDoubanLink(updated);
+        showToast(doubanUrl ? "豆瓣链接已更新" : "豆瓣链接已移除");
+      } catch (error) {
+        if (error.status === 401) return setAuthenticatedView();
+        showToast(error.message);
+      }
+    }
+    function renderDetailCategories(book) {
+      const container = byId("detail-book-categories");
+      const assigned = book.categories || [];
+      const available = state.categories.filter((category) => !assigned.includes(category));
+      const chips = assigned.map((category) => `
+        <span class="detail-category-chip">${escapeHtml(category)}
+          ${state.user?.guest ? "" : `<button class="detail-category-remove" type="button" data-remove-category="${escapeHtml(category)}" aria-label="移除分类：${escapeHtml(category)}">
+            <svg viewBox="0 0 16 16" focusable="false" aria-hidden="true"><path d="m4 4 8 8M12 4 4 12"></path></svg>
+          </button>`}
+        </span>`).join("");
+      const picker = state.user?.guest ? "" : `
+        <details class="detail-category-picker" data-family-only>
+          <summary aria-label="添加分类" title="添加分类">＋</summary>
+          <div class="detail-category-menu">
+            ${available.length
+              ? available.map((category) => `<button class="detail-category-add-option" type="button" data-add-category="${escapeHtml(category)}">${escapeHtml(category)}</button>`).join("")
+              : '<span class="detail-category-empty">没有可添加的分类</span>'}
+          </div>
+        </details>`;
+      container.innerHTML = `${chips || '<span class="detail-category-empty">暂无分类</span>'}${picker}`;
+      container.querySelectorAll("[data-remove-category]").forEach((button) => {
+        button.addEventListener("click", () => {
+          void saveBookCategories(assigned.filter((category) => category !== button.dataset.removeCategory));
+        });
+      });
+      container.querySelectorAll("[data-add-category]").forEach((button) => {
+        button.addEventListener("click", () => {
+          void saveBookCategories([...assigned, button.dataset.addCategory]);
+        });
+      });
+    }
+    async function saveBookCategories(categories) {
+      const container = byId("detail-book-categories");
+      if (container.dataset.saving === "true") return;
+      container.dataset.saving = "true";
+      container.setAttribute("aria-busy", "true");
+      container.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+      try {
+        const updated = await api(`/api/books/${encodeURIComponent(state.activeBook.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ categories })
+        });
+        state.activeBook = updated;
+        updateBookInCatalog(updated);
+        renderDetailCategories(updated);
+        showToast("分类归属已更新");
+      } catch (error) {
+        if (error.status === 401) return setAuthenticatedView();
+        showToast(error.message);
+      } finally {
+        delete container.dataset.saving;
+        container.removeAttribute("aria-busy");
+        container.querySelectorAll("button").forEach((button) => { button.disabled = false; });
+      }
+    }
     function updateFootprintFields() {
       const eventType = byId("footprint-type").value;
       byId("purchase-fields").hidden = eventType !== "purchase";
@@ -1423,11 +2048,11 @@
       const eventType = byId("footprint-type").value;
       const payload = {
         event_type: eventType,
-        occurred_on: byId("footprint-date").value
+        occurred_on: byId("footprint-date").value,
+        sharing_level: byId("footprint-sharing-level").value
       };
       if (eventType === "purchase") {
-        payload.purchase_mood = byId("purchase-mood").value.trim();
-        payload.problem_to_solve = byId("problem-to-solve").value.trim();
+        payload.purchase_story = byId("purchase-story").value.trim();
       }
       if (eventType === "reflection") {
         payload.reflection = byId("footprint-reflection").value.trim();
@@ -1438,13 +2063,55 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
-        showToast("阅读足迹已添加");
+        showToast("阅读故事已添加");
         if (state.view === "stories") {
           state.page = 1;
           loadStories();
         }
         await openBook(state.activeBook.id, { preservePosition: true });
       } catch (error) {
+        showToast(error.message);
+      }
+    }
+    async function saveBookSharingLevel(event) {
+      const select = event.currentTarget;
+      const previousLevel = state.activeBook.sharing_level;
+      try {
+        const book = await api(`/api/books/${encodeURIComponent(state.activeBook.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sharing_level: select.value })
+        });
+        state.activeBook = { ...state.activeBook, ...book };
+        updateBookInCatalog(book);
+        showToast("书籍共享范围已更新");
+      } catch (error) {
+        select.value = previousLevel;
+        if (error.status === 401) return setAuthenticatedView();
+        showToast(error.message);
+      }
+    }
+    async function saveStorySharingLevel(event) {
+      const select = event.currentTarget;
+      const previousLevel = select.dataset.currentSharingLevel;
+      try {
+        await api(
+          `/api/books/${encodeURIComponent(state.activeBook.id)}/reading-footprints/${encodeURIComponent(select.dataset.footprintId)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sharing_level: select.value })
+          }
+        );
+        select.dataset.currentSharingLevel = select.value;
+        showToast("故事共享范围已更新");
+        if (state.view === "stories") {
+          state.page = 1;
+          loadStories();
+        }
+      } catch (error) {
+        select.value = previousLevel;
+        if (error.status === 401) return setAuthenticatedView();
         showToast(error.message);
       }
     }
@@ -1523,6 +2190,91 @@
         showToast(error.message);
       }
     }
+    function renderCategoryReplacementOptions() {
+      const deletedName = byId("category-delete-name").value;
+      byId("category-replacement-name").innerHTML = state.categories
+        .filter((name) => name !== deletedName)
+        .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+        .join("");
+    }
+    function openCategoryDeleteDialog() {
+      if (state.categories.length < 2) {
+        showToast("至少需要两个现存分类才能删除并替换");
+        return;
+      }
+      byId("category-delete-name").innerHTML = state.categories
+        .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+        .join("");
+      renderCategoryReplacementOptions();
+      byId("category-dialog").close();
+      byId("category-delete-dialog").showModal();
+    }
+    async function deleteCategory(event) {
+      event.preventDefault();
+      const name = byId("category-delete-name").value;
+      const replacement = byId("category-replacement-name").value;
+      const activeBookId = state.activeBook?.id;
+      const wasViewingDetail = !byId("book-detail-view").hidden;
+      try {
+        state.categories = await api("/api/categories", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, replacement })
+        });
+        if (state.category === name) state.category = "";
+        byId("category-delete-dialog").close();
+        state.books = await loadAllBooks();
+        renderCategories();
+        if (wasViewingDetail && activeBookId) {
+          await openBook(activeBookId, { preservePosition: true });
+        } else if (state.view === "books") {
+          renderBooks();
+        }
+        showToast(`已删除“${name}”，并替换为“${replacement}”`);
+      } catch (error) {
+        if (error.status === 401) return setAuthenticatedView();
+        showToast(error.message);
+      }
+    }
+    async function deleteActiveBook() {
+      const book = state.activeBook;
+      if (!book) return;
+      const confirmButton = byId("confirm-delete-book");
+      confirmButton.disabled = true;
+      try {
+        await api(`/api/books/${encodeURIComponent(book.id)}`, { method: "DELETE" });
+        byId("delete-book-dialog").close();
+        state.books = state.books.filter((item) => item.id !== book.id);
+        state.activeBook = null;
+        byId("book-count").textContent = state.books.length;
+        let categoriesError = null;
+        try {
+          state.categories = await api("/api/categories");
+        } catch (error) {
+          categoriesError = error;
+        }
+        renderCategories();
+        renderBooks();
+        await showShelf({ animateBookReturn: false });
+        if (categoriesError) {
+          if (categoriesError.status === 401) setAuthenticatedView();
+          showToast(`已删除《${book.title}》，但分类列表刷新失败：${categoriesError.message}`);
+        } else {
+          showToast(`已删除《${book.title}》及其阅读故事`);
+        }
+      } catch (error) {
+        if (error.status === 401) return setAuthenticatedView();
+        showToast(error.message);
+      } finally {
+        confirmButton.disabled = false;
+      }
+    }
+    function openDeleteBookConfirmation() {
+      if (!state.activeBook) return;
+      byId("delete-book-name").textContent = state.activeBook.title;
+      byId("delete-book-dialog").showModal();
+      byId("confirm-delete-book").focus();
+    }
     async function loadAllBooks() {
       const books = [];
       const batchSize = 100;
@@ -1541,13 +2293,31 @@
         state.books = books;
         state.categories = categories;
         state.page = 1;
+        document.body.classList.toggle("guest-mode", user.guest === true);
         byId("user-name").textContent = user.name || user.email;
         byId("account-email").textContent = user.email;
+        byId("logout-link").href = user.guest ? "/auth/login" : "/auth/logout";
+        byId("logout-link").textContent = user.guest ? "家庭成员登录" : "退出登录";
+        byId("book-count").parentElement.setAttribute(
+          "aria-label",
+          user.guest ? "访客可见藏书总数" : "家庭藏书总数"
+        );
+        byId("book-count").nextElementSibling.textContent = user.guest ? "本共享藏书" : "本藏书";
         byId("account-menu").hidden = false;
         byId("account-menu").querySelector("summary").setAttribute(
           "aria-label",
           `${user.name || user.email}，账户菜单`
         );
+        if (!user.guest) {
+          refreshMessageCount();
+          if (!state.messagePollTimer) {
+            state.messagePollTimer = window.setInterval(() => {
+              if (!document.hidden) refreshMessageCount();
+            }, 45000);
+          }
+        } else {
+          byId("messages-trigger").hidden = true;
+        }
         byId("book-count").textContent = books.length;
         byId("auth-gate").hidden = true;
         byId("app").hidden = false;
@@ -1620,6 +2390,17 @@
       state.transitioning = false;
     }
     byId("back-to-shelf").addEventListener("click", () => showShelf());
+    byId("confirm-delete-book").addEventListener("click", deleteActiveBook);
+    byId("edit-douban-link").addEventListener("click", () => {
+      const form = byId("detail-douban-form");
+      form.hidden = false;
+      byId("detail-douban-input").focus();
+    });
+    byId("detail-douban-form").addEventListener("submit", saveDoubanLink);
+    byId("cancel-douban-edit").addEventListener("click", () => {
+      updateDetailDoubanLink(state.activeBook);
+      byId("edit-douban-link").focus();
+    });
     document.querySelectorAll("[data-theme-option]").forEach((button) => {
       button.addEventListener("click", () => {
         const selectedTheme = button.dataset.themeOption;
@@ -1663,6 +2444,9 @@
       byId("category-dialog").showModal();
       byId("category-name").focus();
     });
+    byId("open-category-delete").addEventListener("click", openCategoryDeleteDialog);
+    byId("category-delete-name").addEventListener("change", renderCategoryReplacementOptions);
+    byId("category-delete-form").addEventListener("submit", deleteCategory);
     byId("search").addEventListener("input", (event) => {
       state.query = event.target.value;
       state.page = 1;
@@ -1671,6 +2455,14 @@
     });
     byId("books-view-toggle").addEventListener("click", () => setMainView("books"));
     byId("stories-view-toggle").addEventListener("click", () => setMainView("stories"));
+    byId("messages-trigger").addEventListener("click", openMessages);
+    byId("messages-dialog").addEventListener("close", clearOpenedMessages);
+    byId("discussion-comment-form").addEventListener("submit", (event) => {
+      submitDiscussionComment(event);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refreshMessageCount();
+    });
     byId("add-book").addEventListener("click", openEntryDialog);
     byId("add-form").addEventListener("submit", addBook);
     byId("category-form").addEventListener("submit", addCategory);
@@ -1705,6 +2497,9 @@
       dialog.addEventListener("click", (event) => {
         if (event.target === dialog) dialog.close();
       });
+    });
+    byId("story-book-drawer").addEventListener("close", () => {
+      state.storyBookRequestId += 1;
     });
     applyTheme(savedTheme());
     loadCatalog();

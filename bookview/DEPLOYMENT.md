@@ -7,18 +7,32 @@ PostgreSQL, Authentik, cloudflared, Baoview, or shared Docker networks.
 ## Architecture and persistent data
 
 - FastAPI/Uvicorn serves Bookview on container port `8766`.
-- Bookview uses a fresh SQLite catalog at `/app/data/bookview-v2.sqlite3`; it does not use
+- Bookview uses an SQLite catalog at `/app/data/bookview-v2.sqlite3`; it does not use
   PostgreSQL and does not need the `data-network` for database access.
 - The Compose bind mount `./data:/app/data` persists the SQLite database and
   uploaded covers in `./data/covers/`. The directory contains the complete
   Bookview user data set; there are no other application data files or caches
   that need persistence.
-- This simplified catalog intentionally starts empty and does not migrate the
-  previous schema. The old `bookview.sqlite3` is left untouched; keep or remove
-  it manually after confirming that the new catalog is working.
+- Schema 1 and 2 databases are migrated in place to schema 3 without replacing
+  book, story, or cover data. Schema 1 books become guest-visible and stories
+  become family-visible; schema 2 sharing levels are preserved. Legacy purchase
+  mood/problem values are combined into one purchase story, and the migration
+  adds the `finished` reading event. The older `bookview.sqlite3` schema is
+  left untouched and is not imported.
+- `https://bookview.havvay.net?guest=true` creates a signed, read-only guest
+  session without redirecting through Authentik. Guests can read guest-visible
+  books and guest-visible stories linked only to guest-visible books; every
+  catalog mutation is rejected server-side. Normal family access continues to
+  require an allowed Authentik account.
+- New books default to guest-visible and new stories default to self-only.
+  Family members may change book and story sharing levels; self-only stories
+  remain readable only by their author.
+- The import prompt requests guest-visible books, and the API defaults omitted
+  import sharing levels to guest-visible. Stories include purchase story,
+  reading-started, reading-finished, and reflection events.
 - Uploaded cover images are limited to 5 MiB and accepted only when their
-  content signature matches PNG, JPEG, GIF, or WebP. Cover API routes require a
-  Bookview session.
+  content signature matches PNG, JPEG, GIF, or WebP. Cover reads require a
+  permitted Bookview session; cover uploads require family authentication.
 - SQLite is not configured for WAL mode; it uses SQLite's default journal
   behavior. For a simple consistent backup, stop Bookview before archiving the
   data directory.
@@ -104,9 +118,10 @@ other sensitive data.
 
 Choose a dedicated Synology directory for this Compose project (for example,
 the Bookview folder under your existing Docker share). Do not copy a local
-development `.env` or database into the image. The simplified catalog starts
-with an empty `bookview-v2.sqlite3`; do not copy the previous database into
-that path. The existing `bookview.sqlite3` can remain in `data/` untouched.
+development `.env` or database into the image. A first install creates
+`bookview-v2.sqlite3`; an existing schema 1 or 2 database at that path is migrated
+in place on startup. Do not copy the older `bookview.sqlite3` database into
+that path; it can remain in `data/` untouched.
 
 The image runs as UID/GID `10001:10001`. Prepare the bind mount so that this
 account can write the database and cover files:
@@ -216,7 +231,7 @@ Manager project using the already-loaded Bookview image:
    ```yaml
    services:
      repair-bookview-data:
-       image: bookview:2026-12-10-simplified-catalog
+       image: bookview:2026-12-10-guest-sharing-stories
        user: "0:0"
        restart: "no"
        command:
@@ -266,14 +281,18 @@ NAS: `http://authentik-server:9000`.
    Manager; do not remove the old image or database until the new version has
    passed the login check.
 2. Download or copy the provided
-   `bookview-linux-amd64-tanshu-image-signature.tar` build artifact from the
+   `bookview-linux-amd64-guest-sharing-stories.tar` build artifact from the
    trusted session/workspace to your computer, then use File Station to upload
    that file to a private DSM folder. Do not use an image tar from an untrusted
    mirror. In Container Manager, open **Image** and use **Add/Import from
    file** to import the uploaded tar. Confirm the imported tag is
-   `bookview:2026-12-10-tanshu-image-signature`. The archive is 66,133,504
-   bytes; its SHA-256 is
-   `78978927c3f6fee4d5a32594255040d951cace0cfc83c702d917bf191a07ffec`.
+   `bookview:2026-12-10-guest-sharing-stories`. Verify the archive size and SHA-256
+   shown below against the provided artifact before importing:
+
+   ```text
+   Archive size: 66,142,208 bytes
+   SHA-256: `17082a9745bbd4caf7b3b52d8e554e150b0f82378d2b4a1617f12ad423edefb5`
+   ```
 3. In the Bookview project folder, edit `.env` and add:
 
    ```dotenv
@@ -285,12 +304,16 @@ NAS: `http://authentik-server:9000`.
    `BOOKVIEW_OIDC_ISSUER` and HTTPS callback URI unchanged. Do not paste `.env`
    contents into chat or logs.
 4. Edit the existing Bookview Project in Container Manager. Change its
-   `image:` reference to `bookview:2026-12-10-tanshu-image-signature` and set
-   `BOOKVIEW_DATABASE_PATH` to `/app/data/bookview-v2.sqlite3`. Remove the
+   `image:` reference to `bookview:2026-12-10-guest-sharing-stories` and keep
+   `BOOKVIEW_DATABASE_PATH` set to `/app/data/bookview-v2.sqlite3`. Remove the
    temporary `oidc-probe` service if present, and redeploy the project. Keep
    the existing `/app/data` bind mount and the external `proxy` and
    `data-network` networks. Do not add host port mappings or delete the
-   project/data directory; do not use a volume-removal option.
+   project/data directory; do not use a volume-removal option. On startup,
+   Bookview migrates schema 1 or 2 in place to schema 3: schema 1 books become
+   guest-visible and stories become family-visible; schema 2 sharing levels
+   remain unchanged. Old purchase mood/problem data is preserved together in
+   the new purchase-story field.
 5. In a browser, open `https://bookview.havvay.net/health` and confirm it
    returns `{"status":"ok"}`. Then complete a real Authentik login and verify
    the catalog opens, and confirm the **书 / 故事** view switch works. A test
@@ -302,16 +325,21 @@ NAS: `http://authentik-server:9000`.
    while skipping the Tanshu cover. A supported image such as PNG is accepted
    based on its file signature even if the server labels it JPEG; Bookview then
    stores and serves it as PNG. Invalid or unsupported image bytes are rejected.
-   This release intentionally starts with a new
-   database; the previous `bookview.sqlite3` is not migrated or modified and
-   remains in the mounted data directory.
-6. Keep the Compose and data backups and old image until both checks pass. To
-   roll back, stop the project and restore the pre-upgrade Compose backup,
-   including its previous image tag and database path. If the previous release
-   was the ISBN-covers image from this guide, its tag is
-   `bookview:2026-12-10-tanshu-title-verification`; otherwise restore the exact
-   tag recorded in the backup. Keep `/app/data/bookview-v2.sqlite3` unchanged.
-   The new release does not change the database schema.
+   This release preserves the existing catalog and its cover files. Verify a
+   new book import defaults to guest-visible if its JSON omits `sharing_level`,
+   and that reading stories offer “阅读完毕”. On a book with more than five
+   visible stories, confirm “全部故事” expands the detail list.
+   Also open `https://bookview.havvay.net?guest=true` in a separate private browser
+   window and confirm it shows only guest-shared books/stories and no
+   write/import controls. Confirm a guest-level story attached to a
+   family-only book does not appear in guest search or the story feed.
+6. Keep the Compose and full data backups and old image until both family and
+   guest checks pass. Schema 3 is not readable by the previous image. To roll
+   back, stop the project, restore the pre-upgrade Compose backup and its
+   previous image tag, and restore the pre-upgrade `data/` backup as well.
+   Do not point the old image at the migrated schema 3 database. Preserve any
+   data created after the upgrade separately before restoring the backup.
+   `/app/data/bookview-v2.sqlite3` remains the active database path.
 
 ## Cloudflare Tunnel
 

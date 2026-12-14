@@ -81,7 +81,7 @@ def test_shelf_titles_show_reader_details_and_detail_cover_has_upload_only():
     assert ".shelf-book-item:hover .book-hover-card" in html
     assert ".shelf-book-item .book-card:focus-visible ~ .book-hover-card" in html
     assert ".shelf-book-item:focus-within .book-hover-card" not in html
-    assert "bookCover(book, true, true)" in open_book
+    assert "bookCover(book, true, !state.user?.guest)" in open_book
     assert 'class="cover-upload cover-upload-in-frame"' in book_cover
     assert 'id="detail-cover-file"' in book_cover
     assert book_cover.count("${upload}") == 2
@@ -117,13 +117,17 @@ def test_shelf_navigation_icons_search_width_and_account_trigger_layout():
     mobile_css = mobile_css_match.group(1)
 
     assert 'class="view-switch-icon icon-book"' in html
-    assert 'class="view-switch-icon icon-footprints"' in html
-    assert html.count('class="view-switch-icon icon-') == 2
+    assert 'class="view-switch-icon icon-coffee"' in html
+    assert html.count('class="view-switch-icon icon-') == 3
+    assert html.count('class="view-switch-icon icon-coffee"') == 2
     view_switch_css_match = re.search(r"\.view-switch\s*\{([^}]+)\}", html, re.DOTALL)
     assert view_switch_css_match is not None
     assert "margin-right: auto" in view_switch_css_match.group(1)
-    assert ".icon-book { color: var(--green); }" in html
-    assert ".icon-footprints { color: var(--orange); }" in html
+    assert ".icon-book { width: 20px; height: 20px; color: #193c5b; stroke-width: 4.5; }" in html
+    assert ".icon-book-accent { fill: none; stroke: #78c9df; stroke-width: 4.5; }" in html
+    assert 'viewBox="0 0 64 64" focusable="false" aria-hidden="true"' in html
+    assert ".icon-coffee { color: var(--orange); }" in html
+    assert 'class="view-switch-icon icon-coffee"' in html
     assert "width: 17px; height: 17px" in html
     assert "stroke-width: 1.8" in html
     assert '.view-switch-btn[aria-pressed="true"] { background: var(--card); color: var(--green-dark);' in html
@@ -134,3 +138,332 @@ def test_shelf_navigation_icons_search_width_and_account_trigger_layout():
     assert "user-avatar" not in account_trigger
     assert 'id="user-avatar"' not in html
     assert ".account-trigger::after" in html
+
+
+def test_guest_ui_hides_mutations_and_exposes_family_sharing_controls():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert ".guest-mode [data-family-only]" in html
+    assert 'id="add-book" class="primary-btn" type="button" data-family-only' in html
+    assert 'id="add-category-nav"' in html and 'data-family-only' in html
+    assert 'id="manage-category-nav"' not in html
+    assert '<dialog id="add-dialog" class="entry-dialog" data-family-only>' in html
+    assert 'id="reading-footprint-form" class="family-review-form" data-family-only' in html
+    assert 'id="book-sharing-level"' in html
+    assert 'class="field story-sharing-level"' in html
+    assert 'id="footprint-sharing-level"' in html
+    assert 'document.body.classList.toggle("guest-mode", user.guest === true)' in html
+    assert 'byId("logout-link").href = user.guest ? "/auth/login" : "/auth/logout"' in html
+
+
+def test_shelf_limits_category_tags_and_category_manager_supports_replacement():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    render_books = re.search(
+        r"function renderBooks\(\) \{(.*?)\n\s+function storyText",
+        html,
+        re.DOTALL,
+    )
+    delete_category = re.search(
+        r"async function deleteCategory\(event\) \{(.*?)\n\s+async function loadAllBooks",
+        html,
+        re.DOTALL,
+    )
+
+    assert render_books is not None
+    assert delete_category is not None
+    assert ".slice(0, 2)" in render_books.group(1)
+    assert ".slice(0, 3)" not in render_books.group(1)
+    assert 'id="category-delete-dialog"' in html
+    assert 'id="category-delete-name"' in html
+    assert 'id="category-replacement-name"' in html
+    assert 'id="open-category-delete"' in html
+    assert 'byId("open-category-delete").addEventListener("click", openCategoryDeleteDialog)' in html
+    assert "管理分类 · 删除并替换" in html
+    assert "method: \"DELETE\"" in delete_category.group(1)
+    assert "body: JSON.stringify({ name, replacement })" in delete_category.group(1)
+    assert "state.category === name" in delete_category.group(1)
+
+
+def test_book_detail_can_add_or_remove_category_assignments():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    render_categories = re.search(
+        r"function renderDetailCategories\(book\) \{(.*?)\n\s+async function saveBookCategories",
+        html,
+        re.DOTALL,
+    )
+    save_categories = re.search(
+        r"async function saveBookCategories\(categories\) \{(.*?)\n\s+function updateFootprintFields",
+        html,
+        re.DOTALL,
+    )
+
+    assert render_categories is not None
+    assert save_categories is not None
+    assert 'id="detail-book-categories"' in html
+    assert 'class="detail-category-picker" data-family-only' in render_categories.group(1)
+    assert 'data-remove-category="${escapeHtml(category)}"' in render_categories.group(1)
+    assert 'data-add-category="${escapeHtml(category)}"' in render_categories.group(1)
+    assert "detail-category-remove" in render_categories.group(1)
+    assert 'method: "PATCH"' in save_categories.group(1)
+    assert "JSON.stringify({ categories })" in save_categories.group(1)
+    assert "renderDetailCategories(updated)" in save_categories.group(1)
+    assert 'if (container.dataset.saving === "true") return;' in save_categories.group(1)
+
+
+def test_book_deletion_requires_confirmation_and_refreshes_the_shelf():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    delete_book = re.search(
+        r"async function deleteActiveBook\(\) \{(.*?)\n\s+async function loadAllBooks",
+        html,
+        re.DOTALL,
+    )
+    sharing_control = re.search(
+        r'<label class="book-sharing-control" data-family-only>(.*?)</label>',
+        html,
+        re.DOTALL,
+    )
+
+    assert delete_book is not None
+    assert sharing_control is not None
+    assert 'id="delete-book" class="delete-book-button" data-family-only' in html
+    assert html.count('id="delete-book"') == 1
+    assert sharing_control.group(1).index('id="delete-book"') > sharing_control.group(1).index("</select>")
+    assert ".delete-book-button { display: inline-flex;" in html
+    assert "border: 1px solid rgba(164,74,66,.34)" in html
+    assert 'id="delete-book-dialog" class="delete-book-dialog" data-family-only' in html
+    assert 'id="delete-book-name"' in html
+    assert "阅读故事和封面也会一并删除" in html
+    assert 'method: "DELETE"' in delete_book.group(1)
+    assert "state.books = state.books.filter((item) => item.id !== book.id)" in delete_book.group(1)
+    assert 'api("/api/categories")' in delete_book.group(1)
+    assert "showShelf({ animateBookReturn: false })" in delete_book.group(1)
+    assert 'byId("confirm-delete-book").addEventListener("click", deleteActiveBook)' in html
+    assert 'byId("delete-book")?.addEventListener("click", openDeleteBookConfirmation)' in html
+
+
+def test_book_detail_edits_douban_link_beside_title_and_shares_scope_inline():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    save_douban_link = re.search(
+        r"async function saveDoubanLink\(event\) \{(.*?)\n\s+function renderDetailCategories",
+        html,
+        re.DOTALL,
+    )
+    book_detail = re.search(
+        r"async function openBook\(bookId, \{ preservePosition = false \} = \{\}(.*?)\n\s+byId\(\"show-reading-footprints\"\)",
+        html,
+        re.DOTALL,
+    )
+
+    assert save_douban_link is not None
+    assert book_detail is not None
+    assert 'id="detail-douban-link"' in html
+    assert 'id="detail-douban-form"' in html
+    assert 'id="detail-douban-input"' in html
+    assert "updateDetailDoubanLink(book)" in book_detail.group(1)
+    assert 'body: JSON.stringify({ douban_url: doubanUrl })' in save_douban_link.group(1)
+    assert "updateBookInCatalog(updated)" in save_douban_link.group(1)
+    assert 'byId("detail-douban-form").addEventListener("submit", saveDoubanLink)' in html
+    assert '<label class="book-sharing-control" data-family-only><span>书籍共享范围</span>' in html
+    assert ".book-sharing-control .field:focus-visible" in html
+    assert 'class="back-to-shelf story-drawer-trigger"' in html
+
+
+def test_detail_cover_input_is_activatable_and_upload_refreshes_the_cover():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    cover_markup = re.search(
+        r"const upload = includeUpload.*?\n\s+: \"\";",
+        html,
+        re.DOTALL,
+    )
+    upload_function = re.search(
+        r"async function uploadDetailCover\(event\) \{(.*?)\n\s+async function addBook",
+        html,
+        re.DOTALL,
+    )
+
+    assert cover_markup is not None
+    assert upload_function is not None
+    assert 'id="detail-cover-file"' in cover_markup.group(0)
+    assert 'type="file" accept="image/png,image/jpeg,image/gif,image/webp">' in cover_markup.group(0)
+    assert "detail-cover-file" in html
+    assert ".cover-upload input[type=\"file\"]" in html
+    assert "clip: rect(0, 0, 0, 0)" in html
+    assert "hidden></label>" not in cover_markup.group(0)
+    assert 'method: "POST"' in upload_function.group(1)
+    assert "updateBookInCatalog(book);" in upload_function.group(1)
+    assert "await openBook(state.activeBook.id, { preservePosition: true });" in upload_function.group(1)
+
+
+def test_story_details_expand_after_five_and_support_purchase_and_finished_events():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    footprints = re.search(
+        r"function renderReadingFootprints\(footprints, showAll = false\) \{(.*?)\n\s+function bindStorySharingControls",
+        html,
+        re.DOTALL,
+    )
+    story_text = re.search(
+        r"function storyText\(story\) \{(.*?)\n\s+function renderStories",
+        html,
+        re.DOTALL,
+    )
+
+    assert footprints is not None
+    assert story_text is not None
+    assert "footprints.slice(0, 5)" in footprints.group(1)
+    assert "footprints.length > 5" in footprints.group(1)
+    assert ">全部故事</button>" in footprints.group(1)
+    assert "renderReadingFootprints(footprints, true)" in html
+    assert "purchase_story" in footprints.group(1)
+    assert '<article class="story-card reading-footprint-card">' in footprints.group(1)
+    assert 'class="story-member"' in footprints.group(1)
+    assert 'class="story-copy"' in footprints.group(1)
+    assert 'class="story-date"' in footprints.group(1)
+    assert 'story.event_type === "finished"' in story_text.group(1)
+    assert '<option value="finished">阅读完毕</option>' in html
+    assert '<label class="form-label">买书故事<textarea' in html
+    assert 'id="purchase-mood"' not in html
+    assert 'id="problem-to-solve"' not in html
+
+
+def test_book_detail_shows_family_footprints_in_a_side_drawer():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    open_book = re.search(
+        r"async function openBook\(bookId, \{ preservePosition = false \} = \{\}(.*?)\n\s+function updateFootprintFields",
+        html,
+        re.DOTALL,
+    )
+    drawer_open = re.search(
+        r'byId\("show-reading-footprints"\)\.addEventListener\("click", \(\) => \{(.*?)\n\s+\}\);',
+        html,
+        re.DOTALL,
+    )
+
+    assert open_book is not None
+    assert drawer_open is not None
+    assert 'id="show-reading-footprints" class="back-to-shelf story-drawer-trigger"' in html
+    assert '<span>故事</span>' in html
+    assert 'class="view-switch-icon icon-coffee"' in html
+    assert ".story-drawer-trigger { display: inline-flex; align-items: center; gap: 6px;" in html
+    assert ".reading-footprints-drawer .story-drawer-head strong { font-family: inherit;" in html
+    assert 'id="reading-footprints-drawer"' in html
+    assert 'id="reading-footprints-drawer-content"' in html
+    assert 'byId("reading-footprints-drawer").showModal()' in drawer_open.group(1)
+    assert 'byId("reading-footprints-drawer-content")' in open_book.group(1)
+    assert "renderReadingFootprints(footprints)" in open_book.group(1)
+    assert 'id="reading-footprints"' not in html
+
+
+def test_new_reading_story_form_compacts_metadata_fields_into_a_row():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    story_form = re.search(
+        r'<form id="reading-footprint-form".*?</form>',
+        html,
+        re.DOTALL,
+    )
+
+    assert story_form is not None
+    assert 'class="footprint-meta-row"' in story_form.group(0)
+    assert 'class="form-label">类型' in story_form.group(0)
+    assert 'class="form-label">日期' in story_form.group(0)
+    assert 'class="form-label">可见范围' in story_form.group(0)
+    assert 'id="footprint-reflection"' in story_form.group(0)
+    assert ".footprint-meta-row { display: grid; grid-template-columns:" in html
+    assert ".footprint-meta-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }" in html
+
+
+def test_story_book_links_open_a_right_drawer_without_related_stories():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    render_stories = re.search(
+        r"function renderStories\(\) \{(.*?)\n\s+async function openStoryBook",
+        html,
+        re.DOTALL,
+    )
+    story_drawer = re.search(
+        r"async function openStoryBook\(bookId\) \{(.*?)\n\s+async function loadStories",
+        html,
+        re.DOTALL,
+    )
+
+    assert render_stories is not None
+    assert story_drawer is not None
+    assert "openStoryBook(button.dataset.bookId)" in render_stories.group(1)
+    assert "openBook(button.dataset.bookId" not in render_stories.group(1)
+    assert 'id="story-book-drawer" class="story-book-drawer"' in html
+    assert "inset: 0 0 0 auto" in html
+    assert "/api/books/${encodeURIComponent(bookId)}" in story_drawer.group(1)
+    assert "/reading-footprints" not in story_drawer.group(1)
+    assert "state.stories" not in story_drawer.group(1)
+    assert "story-drawer-title" in story_drawer.group(1)
+    assert "story-drawer-section" in story_drawer.group(1)
+
+
+def test_book_opening_and_closing_motion_does_not_render_a_hand():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    setup_motion = re.search(
+        r"function setupBookMotion\(book, sourceRect, opening\) \{(.*?)\n\s+async function playBookMotion",
+        html,
+        re.DOTALL,
+    )
+    play_motion = re.search(
+        r"async function playBookMotion\(book, sourceRect, opening\) \{(.*?)\n\s+async function fadeBookMotion",
+        html,
+        re.DOTALL,
+    )
+
+    assert setup_motion is not None
+    assert play_motion is not None
+    assert 'id="book-motion-stage"' in html
+    assert "book-motion-hand" not in html
+    assert "hand" not in setup_motion.group(1)
+    assert "hand" not in play_motion.group(1)
+    assert 'cover.style.transform = opening ? "rotateY(-158deg)" : "rotateY(0deg)"' in play_motion.group(1)
+
+
+def test_portrait_covers_are_centered_with_white_letterboxing():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    orientation = re.search(
+        r"function bindCoverImages\(container\) \{(.*?)\n\s+function renderCategories",
+        html,
+        re.DOTALL,
+    )
+
+    assert orientation is not None
+    assert "image.naturalHeight > image.naturalWidth" in orientation.group(1)
+    assert 'image.classList.toggle("is-portrait"' in orientation.group(1)
+    assert ".book-cover img.cover-image.is-portrait" in html
+    assert "top: 50%; left: 50%; width: 84%; height: 84%;" in html
+    assert ".detail-cover-with-upload img.cover-image.is-portrait" in html
+    assert "background: #fff;" in re.search(r"\.book-cover\s*\{([^}]+)\}", html).group(1)
+    assert "bindCoverImages(stage)" in html
+    assert "bindCoverImages(byId(\"book-grid\"))" in html
+    assert "bindCoverImages(byId(\"story-feed\"))" in html
+
+
+def test_stories_support_likes_threaded_comments_and_burn_after_read_messages():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    social_actions = re.search(
+        r"function storySocialActions\(story, bookTitle\) \{(.*?)\n\s+function bindStorySocialControls",
+        html,
+        re.DOTALL,
+    )
+    comment_renderer = re.search(
+        r"function renderDiscussionComment\(comment\) \{(.*?)\n\s+function bindDiscussionControls",
+        html,
+        re.DOTALL,
+    )
+
+    assert social_actions is not None
+    assert comment_renderer is not None
+    assert 'id="messages-trigger"' in html
+    assert 'id="messages-dialog"' in html
+    assert 'id="story-discussion-dialog"' in html
+    assert 'data-story-like="${storyId}"' in social_actions.group(1)
+    assert 'data-story-discuss="${storyId}"' in social_actions.group(1)
+    assert "comment.replies || []).map(renderDiscussionComment)" in comment_renderer.group(1)
+    assert 'const messages = await api("/api/messages")' in html
+    assert 'api("/api/messages/clear"' in html
+    assert 'byId("messages-dialog").addEventListener("close", clearOpenedMessages)' in html
+    assert 'api("/api/messages/count")' in html
+    assert "/api/reading-comments/${encodeURIComponent(button.dataset.commentLike)}/like" in html
+    assert "story_shared: `发表了${bookTitle}的故事`" in html
+    assert ".footprint-meta-row .field { box-sizing: border-box; height: 40px; min-height: 40px;" in html
