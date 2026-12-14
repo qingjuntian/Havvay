@@ -1121,6 +1121,28 @@ def get_current_user(user: dict = Depends(require_reader)) -> dict:
     }
 
 
+@app.get("/api/statistics/annual")
+def get_annual_statistics(
+    year: Optional[int] = Query(default=None, ge=1900),
+    user: dict = Depends(require_user),
+) -> dict:
+    current_year = date.today().year
+    requested_year = current_year if year is None else year
+    if requested_year > current_year:
+        raise HTTPException(status_code=422, detail="Year cannot be in the future.")
+    member_id = str(user.get("sub") or user["email"])
+    return store.annual_statistics(_database_path(), requested_year, member_id)
+
+
+@app.get("/api/statistics/categories")
+def get_category_distribution(user: dict = Depends(require_reader)) -> dict:
+    return store.category_distribution(
+        _database_path(),
+        is_guest=user["guest"],
+        member_id=str(user.get("sub") or user.get("email") or ""),
+    )
+
+
 @app.post("/api/books/{book_id}/cover")
 async def upload_book_cover(
     book_id: str,

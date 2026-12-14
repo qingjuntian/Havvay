@@ -7,6 +7,7 @@ import sqlite3
 import unicodedata
 import uuid
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Iterator
 
@@ -515,6 +516,203 @@ def list_books(
             for book in books:
                 book["read_by"] = list(readers_by_book.get(book["id"], {}).values())
     return books
+
+
+def category_distribution(
+    database_path: Path, is_guest: bool = False, member_id: str | None = None
+) -> dict:
+    sharing_filter = "sharing_level = 'guest'" if is_guest else "1 = 1"
+    if is_guest:
+        story_visibility_filter = (
+            "rf.sharing_level = 'guest' AND b.sharing_level = 'guest'"
+        )
+        story_visibility_parameters: tuple = ()
+    else:
+        story_visibility_filter = """(
+            rf.sharing_level IN ('family', 'guest')
+            OR (rf.sharing_level = 'self' AND rf.member_id = ?)
+        )"""
+        story_visibility_parameters = (member_id or "",)
+    with _database(database_path) as connection:
+        rows = connection.execute(
+            f"SELECT categories FROM books WHERE {sharing_filter}"
+        ).fetchall()
+        most_stories = connection.execute(
+            f"""
+            WITH visible_stories AS (
+                SELECT rf.id, rf.book_id
+                FROM reading_footprints AS rf
+                JOIN books AS b ON b.id = rf.book_id
+                WHERE {story_visibility_filter}
+            )
+            SELECT b.id, b.title, COUNT(vs.id) AS count
+            FROM visible_stories AS vs
+            JOIN books AS b ON b.id = vs.book_id
+            GROUP BY b.id, b.title
+            ORDER BY count DESC, b.title COLLATE NOCASE, b.id
+            LIMIT 5
+            """,
+            story_visibility_parameters,
+        ).fetchall()
+        most_readers = connection.execute(
+            f"""
+            WITH visible_stories AS (
+                SELECT rf.id, rf.book_id, rf.member_id, rf.event_type
+                FROM reading_footprints AS rf
+                JOIN books AS b ON b.id = rf.book_id
+                WHERE {story_visibility_filter}
+                  AND rf.event_type IN ('started', 'finished', 'reflection')
+            )
+            SELECT b.id, b.title, COUNT(DISTINCT vs.member_id) AS count
+            FROM visible_stories AS vs
+            JOIN books AS b ON b.id = vs.book_id
+            GROUP BY b.id, b.title
+            ORDER BY count DESC, b.title COLLATE NOCASE, b.id
+            LIMIT 5
+            """,
+            story_visibility_parameters,
+        ).fetchall()
+
+    counts: dict[str, int] = {}
+    uncategorized = 0
+    for row in rows:
+        categories = json.loads(row["categories"])
+        names = {name for name in categories if isinstance(name, str) and name}
+        if not names:
+            uncategorized += 1
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+    if uncategorized:
+        counts["未分类书籍"] = uncategorized
+    return {
+        "total_books": len(rows),
+        "categories": [
+            {"name": name, "count": count}
+            for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        ],
+        "most_stories": [dict(row) for row in most_stories],
+        "most_readers": [dict(row) for row in most_readers],
+    }
+
+
+def annual_statistics(
+    database_path: Path, year: int, viewer_member_id: str
+) -> dict:
+    start_date = f"{year:04d}-01-01"
+    end_date = f"{year + 1:04d}-01-01"
+    parameters = {
+        "viewer_id": viewer_member_id,
+        "start_date": start_date,
+        "end_date": end_date,
+    }
+    with _database(database_path) as connection:
+        rows = connection.execute(
+            """
+            WITH visible_stories AS (
+                SELECT id, book_id, member_id, event_type, occurred_on, created_at
+                FROM reading_footprints
+                WHERE sharing_level IN ('family', 'guest')
+                   OR (sharing_level = 'self' AND member_id = :viewer_id)
+            )
+            SELECT m.member_id, m.name,
+                (SELECT COUNT(DISTINCT vs.book_id)
+                 FROM visible_stories AS vs
+                 WHERE vs.member_id = m.member_id
+                   AND vs.event_type = 'finished'
+                   AND vs.occurred_on >= :start_date
+                   AND vs.occurred_on < :end_date) AS books_read,
+                (SELECT COUNT(*)
+                 FROM visible_stories AS vs
+                 WHERE vs.member_id = m.member_id
+                   AND vs.created_at >= :start_date
+                   AND vs.created_at < :end_date) AS stories_published,
+                (SELECT COUNT(*)
+                 FROM story_likes AS sl
+                 JOIN visible_stories AS vs ON vs.id = sl.story_id
+                 WHERE sl.member_id = m.member_id
+                   AND sl.created_at >= :start_date
+                   AND sl.created_at < :end_date)
+                +
+                (SELECT COUNT(*)
+                 FROM comment_likes AS cl
+                 JOIN story_comments AS sc ON sc.id = cl.comment_id
+                 JOIN visible_stories AS vs ON vs.id = sc.story_id
+                 WHERE cl.member_id = m.member_id
+                   AND cl.created_at >= :start_date
+                   AND cl.created_at < :end_date) AS likes_given,
+                (SELECT COUNT(*)
+                 FROM story_comments AS sc
+                 JOIN visible_stories AS vs ON vs.id = sc.story_id
+                 WHERE sc.member_id = m.member_id
+                   AND vs.member_id != m.member_id
+                   AND sc.created_at >= :start_date
+                   AND sc.created_at < :end_date) AS comments_on_others,
+                (SELECT COUNT(DISTINCT vs.id)
+                 FROM visible_stories AS vs
+                 JOIN story_likes AS sl ON sl.story_id = vs.id
+                 WHERE vs.member_id = m.member_id
+                   AND sl.member_id != m.member_id
+                   AND sl.created_at >= :start_date
+                   AND sl.created_at < :end_date) AS stories_liked,
+                (SELECT COUNT(DISTINCT vs.id)
+                 FROM visible_stories AS vs
+                 JOIN story_comments AS sc ON sc.story_id = vs.id
+                 WHERE vs.member_id = m.member_id
+                   AND sc.member_id != m.member_id
+                   AND sc.created_at >= :start_date
+                   AND sc.created_at < :end_date) AS stories_commented
+            FROM members AS m
+            ORDER BY m.name COLLATE NOCASE, m.member_id
+            """,
+            parameters,
+        ).fetchall()
+        activity_dates = connection.execute(
+            """
+            WITH visible_stories AS (
+                SELECT id, member_id, event_type, occurred_on, created_at
+                FROM reading_footprints
+                WHERE sharing_level IN ('family', 'guest')
+                   OR (sharing_level = 'self' AND member_id = :viewer_id)
+            ),
+            activity_dates AS (
+                SELECT occurred_on AS activity_date
+                FROM visible_stories
+                WHERE event_type = 'finished'
+                UNION ALL
+                SELECT created_at FROM visible_stories
+                UNION ALL
+                SELECT sc.created_at
+                FROM story_comments AS sc
+                JOIN visible_stories AS vs ON vs.id = sc.story_id
+                UNION ALL
+                SELECT sl.created_at
+                FROM story_likes AS sl
+                JOIN visible_stories AS vs ON vs.id = sl.story_id
+                UNION ALL
+                SELECT cl.created_at
+                FROM comment_likes AS cl
+                JOIN story_comments AS sc ON sc.id = cl.comment_id
+                JOIN visible_stories AS vs ON vs.id = sc.story_id
+            )
+            SELECT activity_date FROM activity_dates
+            WHERE activity_date IS NOT NULL
+            """,
+            {"viewer_id": viewer_member_id},
+        ).fetchall()
+
+    current_year = date.today().year
+    years = {
+        int(value[:4])
+        for row in activity_dates
+        if (value := str(row["activity_date"]))[:4].isdigit()
+        and int(value[:4]) <= current_year
+    }
+    years.add(current_year)
+    return {
+        "year": year,
+        "years": sorted(years, reverse=True),
+        "members": [dict(row) for row in rows],
+    }
 
 
 def list_categories(database_path: Path, is_guest: bool = False) -> list[str]:

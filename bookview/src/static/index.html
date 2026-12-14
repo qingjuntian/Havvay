@@ -144,9 +144,26 @@
     .topbar-actions { display: flex; align-items: center; gap: 14px; }
     .topbar-copy { display: flex; align-items: center; gap: 18px; min-width: 0; }
     .page-slogan { margin: 0; color: var(--ink); font: 500 17px/1.5 Georgia, "Noto Serif SC", serif; }
+    .library-total-group { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; }
     .library-total { display: flex; align-items: baseline; gap: 6px; flex: 0 0 auto; padding-left: 16px; border-left: 1px solid var(--line); }
     .library-total strong { color: var(--green-dark); font: 500 24px/1 Georgia, serif; }
     .library-total span { color: var(--muted); font-size: 11px; }
+    .statistics-icon-trigger {
+      display: inline-grid; place-items: center; width: 30px; height: 30px; flex: 0 0 auto;
+      padding: 0; border: 0; border-radius: 9px;
+      background: linear-gradient(135deg, rgba(84,136,216,.2), rgba(66,161,125,.16), rgba(217,154,63,.18));
+      box-shadow: 0 2px 8px rgba(48,83,115,.08); color: #486f9a;
+      backdrop-filter: blur(8px);
+    }
+    .statistics-icon-trigger:hover {
+      background: linear-gradient(135deg, rgba(84,136,216,.3), rgba(66,161,125,.24), rgba(217,154,63,.26));
+    }
+    .statistics-icon-trigger:focus-visible { outline: 2px solid var(--focus-border); outline-offset: 2px; }
+    .statistics-icon-trigger svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .statistics-icon-axis { stroke: #58758d; }
+    .statistics-icon-bar-blue { stroke: #5488d8; }
+    .statistics-icon-bar-green { stroke: #42a17d; }
+    .statistics-icon-bar-orange { stroke: #d99a3f; }
     .account-menu { position: relative; }
     .account-menu[hidden] { display: none; }
     .messages-trigger {
@@ -189,6 +206,12 @@
       overflow: hidden; color: var(--muted); font-size: 11px;
       text-overflow: ellipsis; white-space: nowrap;
     }
+    .annual-statistics-trigger {
+      width: 100%; margin-top: 9px; padding: 9px 4px; border: 0;
+      border-top: 1px solid var(--line); background: transparent; color: var(--ink);
+      text-align: left; font-size: 13px;
+    }
+    .annual-statistics-trigger:hover { color: var(--green-dark); }
     .theme-menu { margin-top: 8px; }
     .theme-menu > summary {
       display: flex; align-items: center; justify-content: space-between;
@@ -355,6 +378,42 @@
     .reading-footprints-drawer::backdrop { background: rgba(21,34,26,.42); backdrop-filter: blur(2px); }
     .reading-footprints-drawer .story-drawer-content { height: calc(100dvh - 60px); overflow-y: auto; }
     .reading-footprints-drawer .story-drawer-head strong { font-family: inherit; font-size: 15px; font-weight: 600; }
+    .statistics-drawer {
+      position: fixed; inset: 0 0 0 auto; margin: 0; padding: 0;
+      width: min(620px, 96vw); height: 100dvh; max-width: none; max-height: 100dvh;
+      overflow: hidden; border-left: 1px solid var(--line); border-radius: 18px 0 0 18px;
+      background: var(--paper); color: var(--ink); box-shadow: -16px 0 48px rgba(20,32,24,.18);
+    }
+    .statistics-drawer[open] { animation: story-drawer-enter .22s ease-out both; }
+    .statistics-drawer::backdrop { background: rgba(21,34,26,.42); backdrop-filter: blur(2px); }
+    .statistics-drawer .story-drawer-head strong { font-family: inherit; font-size: 15px; font-weight: 600; }
+    .statistics-content { height: calc(100dvh - 60px); overflow-y: auto; padding: 20px; }
+    .statistics-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .statistics-toolbar label { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; }
+    .statistics-year { width: auto; min-width: 100px; padding: 7px 10px; }
+    .statistics-note { margin: 0 0 16px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .annual-statistics-list { display: grid; gap: 12px; }
+    .annual-statistics-member { padding: 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--card); }
+    .annual-statistics-member h3 { margin: 0 0 11px; font-size: 14px; }
+    .annual-statistics-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+    .annual-statistic { min-width: 0; padding: 9px; border-radius: 9px; background: var(--paper); }
+    .annual-statistic strong { display: block; color: var(--green-dark); font: 500 20px/1.2 Georgia, serif; }
+    .annual-statistic span { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; }
+    .category-chart { display: grid; gap: 15px; }
+    .category-chart-row { display: grid; grid-template-columns: minmax(90px, 150px) minmax(40px, 1fr) 28px; align-items: center; gap: 10px; }
+    .category-chart-name { overflow: hidden; color: var(--ink); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+    .category-chart-track { display: block; width: 100%; height: 11px; overflow: hidden; border-radius: 999px; background: var(--line); }
+    .category-chart-bar { display: block; height: 100%; border-radius: inherit; background: var(--green); }
+    .category-chart-count { color: var(--muted); font-size: 11px; text-align: right; }
+    .popular-books-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 24px; }
+    .popular-book-section { min-width: 0; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+    .popular-book-section h3 { margin: 0 0 9px; font-size: 12px; }
+    .popular-book-list { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+    .popular-book-item { display: grid; grid-template-columns: 19px minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+    .popular-book-rank { color: var(--muted); font-size: 10px; text-align: center; }
+    .popular-book-title { overflow: hidden; color: var(--ink); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+    .popular-book-count { color: var(--green-dark); font-size: 10px; white-space: nowrap; }
+    .statistics-empty { margin: 0; color: var(--muted); font-size: 13px; }
     .reading-footprint-card { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 0; margin-bottom: 12px; }
     .footprint-drawer-trigger { border: 1px solid var(--line); background: var(--green-soft); color: var(--muted); }
     .footprint-drawer-trigger:hover { background: var(--card); color: var(--green-dark); box-shadow: 0 1px 5px rgba(32,46,37,.1); }
@@ -670,6 +729,11 @@
       .story-card { grid-template-columns: 1fr; gap: 13px; }
       .story-book-drawer { width: min(440px, 100vw); border-radius: 0; }
       .reading-footprints-drawer { width: min(460px, 100vw); border-radius: 0; }
+      .statistics-drawer { width: 100vw; border-radius: 0; }
+      .statistics-content { padding: 16px; }
+      .annual-statistics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .category-chart-row { grid-template-columns: minmax(72px, 110px) minmax(30px, 1fr) 24px; gap: 7px; }
+      .popular-books-grid { grid-template-columns: 1fr; }
       .book-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; }
       .book-cover { aspect-ratio: .74; }
       .book-info { padding: 9px; }
@@ -727,7 +791,19 @@
       <header class="topbar">
         <div class="topbar-copy">
           <p class="page-slogan">记录家里的每一本书，每一次阅读，和故事</p>
-          <div class="library-total" aria-label="家庭藏书总数"><strong id="book-count">—</strong><span>本藏书</span></div>
+          <div class="library-total-group">
+            <div id="book-count-summary" class="library-total" aria-label="家庭藏书总数">
+              <strong id="book-count">—</strong><span>本藏书</span>
+            </div>
+            <button id="category-distribution-trigger" class="statistics-icon-trigger" type="button" aria-label="查看藏书统计" title="查看藏书统计" aria-haspopup="dialog" aria-controls="statistics-drawer">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path class="statistics-icon-axis" d="M4 19.5h16"></path>
+                <path class="statistics-icon-bar-blue" d="M7 17v-5"></path>
+                <path class="statistics-icon-bar-green" d="M12 17V6"></path>
+                <path class="statistics-icon-bar-orange" d="M17 17V9"></path>
+              </svg>
+            </button>
+          </div>
         </div>
         <div class="topbar-actions">
           <button id="messages-trigger" class="messages-trigger" type="button" aria-label="查看新消息" title="查看新消息" data-family-only hidden>
@@ -743,6 +819,7 @@
             </summary>
             <div class="account-menu-panel">
               <div id="account-email" class="account-email"></div>
+              <button id="open-annual-statistics" class="annual-statistics-trigger" type="button" data-family-only>年度统计</button>
               <details id="theme-menu" class="theme-menu">
                 <summary>主题</summary>
                 <div class="theme-options" role="group" aria-label="选择主题">
@@ -801,6 +878,38 @@
           <button class="close-btn" data-close="reading-footprints-drawer" type="button" aria-label="关闭家人阅读故事">×</button>
         </div>
         <div id="reading-footprints-drawer-content" class="story-drawer-content"></div>
+      </dialog>
+      <dialog id="statistics-drawer" class="statistics-drawer" aria-labelledby="statistics-drawer-title">
+        <div class="story-drawer-head">
+          <strong id="statistics-drawer-title">统计</strong>
+          <button class="close-btn" data-close="statistics-drawer" type="button" aria-label="关闭统计面板">×</button>
+        </div>
+        <div class="statistics-content">
+          <section id="annual-statistics-panel" hidden>
+            <div class="statistics-toolbar">
+              <label for="annual-statistics-year">
+                <span>统计年度</span>
+                <select id="annual-statistics-year" class="field statistics-year" aria-label="选择统计年度"></select>
+              </label>
+            </div>
+            <p class="statistics-note">读完书目按完成日期统计，同一本书计一次；故事、评论和点赞按发生时间统计。点赞次数包含成员送出的故事赞和评论赞；获赞故事只计算本人作品中收到他人点赞的不同故事，因此两项数量不必相等。仅统计当前可见的故事；取消的赞不会保留历史记录。</p>
+            <div id="annual-statistics-results" class="annual-statistics-list" aria-live="polite"></div>
+          </section>
+          <section id="category-distribution-panel" hidden>
+            <p id="category-distribution-summary" class="statistics-note"></p>
+            <div id="category-distribution-chart" class="category-chart" role="list" aria-label="藏书分类数量柱状图"></div>
+            <div class="popular-books-grid">
+              <section class="popular-book-section">
+                <h3>故事记录最多</h3>
+                <div id="popular-stories-list"></div>
+              </section>
+              <section class="popular-book-section">
+                <h3>读者人数最多</h3>
+                <div id="popular-readers-list"></div>
+              </section>
+            </div>
+          </section>
+        </div>
       </dialog>
       <dialog id="story-discussion-dialog" class="discussion-dialog" aria-labelledby="story-discussion-title">
         <div class="story-drawer-head">
@@ -944,6 +1053,7 @@
     const state = {
       books: [], categories: [], stories: [], storyCount: 0, category: "", query: "",
       user: null, activeBook: null, view: "books", storyRequestId: 0, storyBookRequestId: 0,
+      statisticsRequestId: 0, statisticsYear: new Date().getFullYear(), statisticsMode: "",
       pendingImport: null, transitioning: false, shelfScrollY: 0, shelfBookId: null, page: 1,
       discussionStoryId: null, messagePollTimer: null, openMessageIds: [], messagesOpening: false
     };
@@ -1201,6 +1311,119 @@
           else renderBooks();
         });
       });
+    }
+    const annualStatisticMetrics = [
+      ["books_read", "读完书目"],
+      ["stories_published", "发表故事"],
+      ["likes_given", "送出点赞"],
+      ["comments_on_others", "评论他人故事"],
+      ["stories_liked", "获赞故事（去重）"],
+      ["stories_commented", "获评论故事"]
+    ];
+    function renderAnnualStatistics(data) {
+      const yearSelect = byId("annual-statistics-year");
+      yearSelect.innerHTML = data.years.map((year) =>
+        `<option value="${Number(year)}">${Number(year)} 年</option>`
+      ).join("");
+      yearSelect.value = String(data.year);
+      state.statisticsYear = Number(data.year);
+      const results = byId("annual-statistics-results");
+      if (!data.members.length) {
+        results.innerHTML = '<p class="statistics-empty">还没有登记的家庭成员统计数据。</p>';
+        return;
+      }
+      results.innerHTML = data.members.map((member) => `
+        <article class="annual-statistics-member">
+          <h3>${escapeHtml(member.name || "家庭成员")}</h3>
+          <div class="annual-statistics-grid">
+            ${annualStatisticMetrics.map(([key, label]) => `
+              <div class="annual-statistic">
+                <strong>${Math.max(0, Number(member[key]) || 0)}</strong>
+                <span>${label}</span>
+              </div>
+            `).join("")}
+          </div>
+        </article>
+      `).join("");
+    }
+    async function loadAnnualStatistics(year = state.statisticsYear) {
+      const requestId = ++state.statisticsRequestId;
+      const results = byId("annual-statistics-results");
+      results.innerHTML = '<p class="statistics-empty">正在加载年度统计…</p>';
+      try {
+        const data = await api(`/api/statistics/annual?year=${encodeURIComponent(year)}`);
+        if (requestId !== state.statisticsRequestId || state.statisticsMode !== "annual") return;
+        renderAnnualStatistics(data);
+      } catch (error) {
+        if (requestId !== state.statisticsRequestId || state.statisticsMode !== "annual") return;
+        results.innerHTML = `<p class="statistics-empty">年度统计加载失败：${escapeHtml(error.message)}</p>`;
+        if (error.status === 401) setAuthenticatedView();
+      }
+    }
+    async function loadCategoryDistribution() {
+      const requestId = ++state.statisticsRequestId;
+      const summary = byId("category-distribution-summary");
+      const chart = byId("category-distribution-chart");
+      summary.textContent = "正在加载藏书分类…";
+      chart.innerHTML = "";
+      byId("popular-stories-list").innerHTML = "";
+      byId("popular-readers-list").innerHTML = "";
+      try {
+        const data = await api("/api/statistics/categories");
+        if (requestId !== state.statisticsRequestId || state.statisticsMode !== "categories") return;
+        const total = Math.max(0, Number(data.total_books) || 0);
+        summary.textContent = `${total} 本藏书。一本书可属于多个分类，因此分类数量之和可能大于藏书总数。`;
+        byId("popular-stories-list").innerHTML = renderPopularBookRanking(
+          data.most_stories, "条"
+        );
+        byId("popular-readers-list").innerHTML = renderPopularBookRanking(
+          data.most_readers, "人"
+        );
+        if (!data.categories.length) {
+          chart.innerHTML = '<p class="statistics-empty">目前还没有可展示的分类。</p>';
+          return;
+        }
+        const maximum = Math.max(...data.categories.map((item) => Math.max(0, Number(item.count) || 0)), 1);
+        chart.innerHTML = data.categories.map((item) => {
+          const count = Math.max(0, Number(item.count) || 0);
+          const width = Math.min(100, count / maximum * 100);
+          return `
+            <div class="category-chart-row" role="listitem">
+              <span class="category-chart-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+              <span class="category-chart-track" aria-hidden="true"><span class="category-chart-bar" style="width:${width}%"></span></span>
+              <span class="category-chart-count">${count}</span>
+            </div>
+          `;
+        }).join("");
+      } catch (error) {
+        if (requestId !== state.statisticsRequestId || state.statisticsMode !== "categories") return;
+        summary.textContent = `分类统计加载失败：${error.message}`;
+        if (error.status === 401) setAuthenticatedView();
+      }
+    }
+    function renderPopularBookRanking(books, unit) {
+      if (!books?.length) return '<p class="statistics-empty">暂无排行数据。</p>';
+      return `<ol class="popular-book-list">${books.slice(0, 5).map((book, index) => `
+        <li class="popular-book-item">
+          <span class="popular-book-rank">${index + 1}</span>
+          <span class="popular-book-title" title="${escapeHtml(book.title)}">${escapeHtml(book.title)}</span>
+          <span class="popular-book-count">${Math.max(0, Number(book.count) || 0)} ${unit}</span>
+        </li>
+      `).join("")}</ol>`;
+    }
+    function openStatisticsDrawer(mode) {
+      if (mode === "annual" && state.user?.guest) return;
+      state.statisticsMode = mode;
+      byId("account-menu").open = false;
+      byId("theme-menu").open = false;
+      const annual = mode === "annual";
+      byId("statistics-drawer-title").textContent = annual ? "家庭年度统计" : "藏书统计";
+      byId("annual-statistics-panel").hidden = !annual;
+      byId("category-distribution-panel").hidden = annual;
+      const drawer = byId("statistics-drawer");
+      if (!drawer.open) drawer.showModal();
+      if (annual) loadAnnualStatistics(state.statisticsYear);
+      else loadCategoryDistribution();
     }
     function filteredBooks() {
       const query = state.query.trim().toLocaleLowerCase();
@@ -2298,9 +2521,11 @@
         byId("account-email").textContent = user.email;
         byId("logout-link").href = user.guest ? "/auth/login" : "/auth/logout";
         byId("logout-link").textContent = user.guest ? "家庭成员登录" : "退出登录";
-        byId("book-count").parentElement.setAttribute(
+        byId("book-count-summary").setAttribute(
           "aria-label",
-          user.guest ? "访客可见藏书总数" : "家庭藏书总数"
+          user.guest
+            ? "访客可见藏书总数"
+            : "家庭藏书总数"
         );
         byId("book-count").nextElementSibling.textContent = user.guest ? "本共享藏书" : "本藏书";
         byId("account-menu").hidden = false;
@@ -2456,6 +2681,16 @@
     byId("books-view-toggle").addEventListener("click", () => setMainView("books"));
     byId("stories-view-toggle").addEventListener("click", () => setMainView("stories"));
     byId("messages-trigger").addEventListener("click", openMessages);
+    byId("open-annual-statistics").addEventListener("click", () => openStatisticsDrawer("annual"));
+    byId("category-distribution-trigger").addEventListener("click", () => openStatisticsDrawer("categories"));
+    byId("annual-statistics-year").addEventListener("change", (event) => {
+      state.statisticsYear = Number(event.currentTarget.value) || new Date().getFullYear();
+      loadAnnualStatistics(state.statisticsYear);
+    });
+    byId("statistics-drawer").addEventListener("close", () => {
+      state.statisticsRequestId += 1;
+      state.statisticsMode = "";
+    });
     byId("messages-dialog").addEventListener("close", clearOpenedMessages);
     byId("discussion-comment-form").addEventListener("submit", (event) => {
       submitDiscussionComment(event);

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import sqlite3
+from datetime import date
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -1242,6 +1243,7 @@ def test_story_discussions_likes_and_burn_after_read_notifications(monkeypatch, 
     store.initialize_store(database_path)
     store.register_member(database_path, "authentik-user", "reader@example.com", "Reader")
     store.register_member(database_path, "other-member", "other@example.com", "Other Reader")
+    store.register_member(database_path, "third-member", "third@example.com", "Third Reader")
     with client:
         book = client.post("/api/books", json={"title": "Shared story"}).json()
         story = client.post(
@@ -1356,6 +1358,214 @@ def test_story_discussions_likes_and_burn_after_read_notifications(monkeypatch, 
     assert commenter_clear.json() == {"deleted": 2}
     assert burned_messages.json() == []
     assert store.count_notifications(database_path, "other@example.com") == 0
+    app.dependency_overrides.clear()
+
+
+def test_annual_statistics_and_category_distribution_respect_visibility(
+    monkeypatch, tmp_path
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    database_path = tmp_path / "bookview.sqlite3"
+    store.initialize_store(database_path)
+    store.register_member(database_path, "authentik-user", "reader@example.com", "Reader")
+    store.register_member(database_path, "other-member", "other@example.com", "Other Reader")
+    family_book = store.create_book(
+        database_path,
+        {
+            "title": "Family book",
+            "authors": [],
+            "categories": ["历史", "小说"],
+            "sharing_level": "family",
+        },
+    )
+    second_family_book = store.create_book(
+        database_path,
+        {
+            "title": "Second family book",
+            "authors": [],
+            "categories": ["小说"],
+            "sharing_level": "family",
+        },
+    )
+    guest_book = store.create_book(
+        database_path,
+        {
+            "title": "Guest book",
+            "authors": [],
+            "categories": ["访客分类"],
+            "sharing_level": "guest",
+        },
+    )
+    own_story = store.create_reading_footprint(
+        database_path,
+        family_book["id"],
+        "authentik-user",
+        "Reader",
+        {"event_type": "finished", "occurred_on": "2025-02-01", "sharing_level": "family"},
+    )
+    duplicate_book_read = store.create_reading_footprint(
+        database_path,
+        family_book["id"],
+        "authentik-user",
+        "Reader",
+        {"event_type": "finished", "occurred_on": "2025-03-01", "sharing_level": "family"},
+    )
+    third_own_story = store.create_reading_footprint(
+        database_path,
+        family_book["id"],
+        "authentik-user",
+        "Reader",
+        {"event_type": "reflection", "occurred_on": "2025-03-02", "sharing_level": "family"},
+    )
+    other_story = store.create_reading_footprint(
+        database_path,
+        second_family_book["id"],
+        "other-member",
+        "Other Reader",
+        {"event_type": "reflection", "occurred_on": "2025-03-03", "sharing_level": "family"},
+    )
+    second_other_story = store.create_reading_footprint(
+        database_path,
+        second_family_book["id"],
+        "other-member",
+        "Other Reader",
+        {"event_type": "reflection", "occurred_on": "2025-03-04", "sharing_level": "family"},
+    )
+    third_other_story = store.create_reading_footprint(
+        database_path,
+        second_family_book["id"],
+        "other-member",
+        "Other Reader",
+        {"event_type": "reflection", "occurred_on": "2025-03-05", "sharing_level": "family"},
+    )
+    other_private_story = store.create_reading_footprint(
+        database_path,
+        guest_book["id"],
+        "other-member",
+        "Other Reader",
+        {"event_type": "finished", "occurred_on": "2025-03-03", "sharing_level": "self"},
+    )
+    other_comment = store.create_story_comment(
+        database_path, own_story["id"], "other-member", "Other Reader", "A comment."
+    )
+    own_reply = store.create_story_comment(
+        database_path,
+        own_story["id"],
+        "authentik-user",
+        "Reader",
+        "A reply.",
+        other_comment["id"],
+    )
+    own_comment_on_other_story = store.create_story_comment(
+        database_path,
+        other_story["id"],
+        "authentik-user",
+        "Reader",
+        "A comment on another member's story.",
+    )
+    store.set_story_like(
+        database_path, own_story["id"], "other-member", "Other Reader", True
+    )
+    store.set_story_like(
+        database_path, duplicate_book_read["id"], "other-member", "Other Reader", True
+    )
+    store.set_story_like(
+        database_path, third_own_story["id"], "other-member", "Other Reader", True
+    )
+    store.set_story_like(
+        database_path, own_story["id"], "third-member", "Third Reader", True
+    )
+    store.set_story_like(
+        database_path, other_story["id"], "authentik-user", "Reader", True
+    )
+    store.set_story_like(
+        database_path, second_other_story["id"], "authentik-user", "Reader", True
+    )
+    store.set_story_like(
+        database_path, third_other_story["id"], "authentik-user", "Reader", True
+    )
+    store.set_comment_like(
+        database_path, other_comment["id"], "authentik-user", "Reader", True
+    )
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "UPDATE reading_footprints SET created_at = '2025-04-01T00:00:00Z'"
+        )
+        connection.execute(
+            "UPDATE story_comments SET created_at = '2025-04-02T00:00:00Z'"
+        )
+        connection.execute(
+            "UPDATE story_likes SET created_at = '2025-04-03T00:00:00Z'"
+        )
+        connection.execute(
+            "UPDATE comment_likes SET created_at = '2025-04-04T00:00:00Z'"
+        )
+
+    with client:
+        annual = client.get("/api/statistics/annual", params={"year": 2025})
+        future = client.get(
+            "/api/statistics/annual", params={"year": date.today().year + 1}
+        )
+        family_distribution = client.get("/api/statistics/categories")
+        app.dependency_overrides[require_reader] = lambda: {
+            "sub": "guest",
+            "email": "guest@example.com",
+            "name": "Guest",
+            "guest": True,
+        }
+        guest_distribution = client.get("/api/statistics/categories")
+
+    by_member = {item["member_id"]: item for item in annual.json()["members"]}
+    assert annual.status_code == 200
+    assert annual.json()["year"] == 2025
+    assert by_member["authentik-user"]["books_read"] == 1
+    assert by_member["authentik-user"]["stories_published"] == 3
+    assert by_member["authentik-user"]["likes_given"] == 4
+    assert by_member["authentik-user"]["comments_on_others"] == 1
+    assert by_member["authentik-user"]["stories_liked"] == 3
+    assert by_member["authentik-user"]["stories_commented"] == 1
+    assert by_member["other-member"]["books_read"] == 0
+    assert by_member["other-member"]["stories_published"] == 3
+    assert by_member["other-member"]["stories_liked"] == 3
+    assert by_member["other-member"]["comments_on_others"] == 1
+    with sqlite3.connect(database_path) as connection:
+        received_story_likes = connection.execute(
+            """SELECT COUNT(*)
+               FROM story_likes AS sl
+               JOIN reading_footprints AS rf ON rf.id = sl.story_id
+               WHERE rf.member_id = 'authentik-user'"""
+        ).fetchone()[0]
+    assert received_story_likes == 4
+    assert future.status_code == 422
+    assert family_distribution.json() == {
+        "total_books": 3,
+        "categories": [
+            {"name": "小说", "count": 2},
+            {"name": "历史", "count": 1},
+            {"name": "访客分类", "count": 1},
+        ],
+        "most_stories": [
+            {"id": family_book["id"], "title": "Family book", "count": 3},
+            {"id": second_family_book["id"], "title": "Second family book", "count": 3},
+        ],
+        "most_readers": [
+            {"id": family_book["id"], "title": "Family book", "count": 1},
+            {"id": second_family_book["id"], "title": "Second family book", "count": 1},
+        ],
+    }
+    assert guest_distribution.json() == {
+        "total_books": 1,
+        "categories": [{"name": "访客分类", "count": 1}],
+        "most_stories": [],
+        "most_readers": [],
+    }
+    assert other_private_story["id"] not in {
+        item["id"] for item in store.list_reading_stories(
+            database_path, member_id="authentik-user"
+        )["items"]
+    }
+    assert own_reply["parent_comment_id"] == other_comment["id"]
+    assert own_comment_on_other_story["parent_comment_id"] is None
     app.dependency_overrides.clear()
 
 

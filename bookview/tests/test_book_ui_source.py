@@ -467,3 +467,37 @@ def test_stories_support_likes_threaded_comments_and_burn_after_read_messages():
     assert "/api/reading-comments/${encodeURIComponent(button.dataset.commentLike)}/like" in html
     assert "story_shared: `发表了${bookTitle}的故事`" in html
     assert ".footprint-meta-row .field { box-sizing: border-box; height: 40px; min-height: 40px;" in html
+
+
+def test_family_statistics_and_category_distribution_controls_are_available():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert 'id="open-annual-statistics"' in html
+    assert 'id="book-count-summary" class="library-total"' in html
+    assert 'id="category-distribution-trigger" class="statistics-icon-trigger" type="button"' in html
+    assert '<strong id="book-count">—</strong><span>本藏书</span>' in html
+    assert 'id="statistics-drawer"' in html
+    assert 'id="annual-statistics-year"' in html
+    assert 'id="category-distribution-chart"' in html
+    assert 'id="popular-stories-list"' in html
+    assert 'id="popular-readers-list"' in html
+    assert '["books_read", "读完书目"]' in html
+    assert '["stories_published", "发表故事"]' in html
+    assert '["likes_given", "送出点赞"]' in html
+    assert '["comments_on_others", "评论他人故事"]' in html
+    assert '["stories_liked", "获赞故事（去重）"]' in html
+    assert '["stories_commented", "获评论故事"]' in html
+    assert '`/api/statistics/annual?year=${encodeURIComponent(year)}`' in html
+    assert 'api("/api/statistics/categories")' in html
+    assert 'data.most_stories, "条"' in html
+    assert 'data.most_readers, "人"' in html
+    assert 'books.slice(0, 5)' in html
+    assert "background: linear-gradient(135deg, rgba(84,136,216,.2), rgba(66,161,125,.16), rgba(217,154,63,.18));" in html
+    assert "padding: 0; border: 0; border-radius: 9px;" in html
+    assert ".statistics-icon-bar-blue { stroke: #5488d8; }" in html
+    assert ".statistics-icon-bar-green { stroke: #42a17d; }" in html
+    assert ".statistics-icon-bar-orange { stroke: #d99a3f; }" in html
+    assert ".category-chart-track { display: block; width: 100%;" in html
+    assert ".category-chart-bar { display: block; height: 100%; border-radius: inherit; background: var(--green); }" in html
+    assert "const width = Math.min(100, count / maximum * 100);" in html
+    assert 'byId("statistics-drawer").addEventListener("close"' in html
