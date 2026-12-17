@@ -14,6 +14,10 @@ python3 server.py
 
 首次启动会使用系统 Swift 编译一个 PDFKit/Vision 小工具；随后在浏览器访问 `http://127.0.0.1:8765`。默认仅监听本机地址，认证默认关闭。可以从“产品条款库”上传通用条款，也可以在保单详情上传或关联条款；同一份条款可关联多份保单。原始 PDF 和提取文本保存在 baoview 的 NAS 数据目录/SQLite 中，baoview 把按页提取的文本交给 Agent 建立向量索引。上传条款不会尝试填入个人保单表单。Agent 索引失败时，原件和提取文本仍保留，可在条款库中重试。
 
+## 日志
+
+应用将 JSON 日志写入标准输出，供现有 Alloy 收集；不创建应用日志文件。`LOG_LEVEL` 默认 `INFO`，可设为 `DEBUG`、`INFO`、`WARNING`、`ERROR` 或 `CRITICAL`。健康检查仅在 DEBUG 级别记录。响应的 `X-Request-ID` 可用于关联请求日志；传入的 UUID 会被沿用，其他值会被替换。动态 URL 段不会写入日志，仅记录路由模板；仅应用生成的保单 ID 会记录，以免泄露导入的个人数据。异常堆栈只包含文件名、行号和函数名，不包含异常消息或源码。
+
 ## 产品条款上传与旧版本地索引
 
 上传支持最大 20 MB、500 页的非加密 PDF。FF 使用 macOS PDFKit/Vision 或 Linux PDF 提取程序读取一次文字，并把分页文本、产品名称/保险公司等可识别元数据保存到主 SQLite 数据库；原始文件保存在 `data/policy-documents/`。保单详情可上传新条款，或关联条款库中的已有文档；关联只更新保单与文档的关系，不复制或删除 PDF。同一文档可关联多份保单。FF 通过服务令牌把同一份分页文本和元数据提交给 Agent；Agent 脱敏证件号和手机号、分块并生成 embedding，写入 `INSURANCE_CONTRACTS_COLLECTION` 指定的专用 collection（默认 `insurance_contracts`）；该 collection 也会加入 Agent 检索范围。条款库展示归档、关联保单和索引状态，并提供失败后的重试操作。
@@ -35,6 +39,7 @@ FF 仍保留旧版 `/index-pdf` 和 `/rag-search` 本机接口，索引保存在
 
 ```dotenv
 FF_HOST=0.0.0.0
+LOG_LEVEL=INFO
 FF_AUTH_ENABLED=true
 FF_OIDC_ISSUER=https://<Authentik 域名>/application/o/<provider-slug>/
 FF_OIDC_INTERNAL_BASE_URL=http://authentik-server:9000

@@ -5,6 +5,7 @@ import json
 import hashlib
 import base64
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import uuid
 from http.cookies import SimpleCookie
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +24,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit, parse_qs
 from urllib.request import Request, urlopen
 
+from baoview_logging import configure_logging, event, request_id, safe_policy_id
 from cash_value_store import (
     CashValueNotFoundError,
     CashValueValidationError,
@@ -217,7 +220,7 @@ def _oidc_http_request(
 
 
 def _log_oidc_request(operation: str, route: str) -> None:
-    print(f"OIDC {operation}: route={route}, issuer={OIDC_ISSUER}", flush=True)
+    event(logging.DEBUG, "auth.oidc.request", "OIDC request", operation=operation, route=route)
 
 
 def _oidc_metadata() -> dict:
@@ -355,6 +358,82 @@ def extract_term_metadata(text: str, filename: str = "") -> dict[str, str]:
 class LocalAppHandler(BaseHTTPRequestHandler):
     extractor: list[str] | Path | str
 
+    def handle_one_request(self) -> None:
+        token = request_id.set(None)
+        self._request_started = None
+        self._response_status = None
+        try:
+            super().handle_one_request()
+        except Exception as error:
+            if isinstance(error, sqlite3.Error):
+                event(logging.ERROR, "database.transaction.failed", "Database operation failed", exc_info=True)
+            else:
+                event(logging.ERROR, "http.request.failed", "Unexpected request exception", exc_info=True)
+            raise
+        finally:
+            if self._request_started is not None:
+                event(
+                    logging.DEBUG if self._log_path == "/health" else logging.INFO,
+                    "http.request.completed", "HTTP request completed",
+                    method=self._log_method, path=self._log_path, status=self._response_status,
+                    duration_ms=round((time.monotonic() - self._request_started) * 1000, 2),
+                )
+            request_id.reset(token)
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        supplied = self.headers.get("X-Request-ID", "")
+        try:
+            correlation = str(uuid.UUID(supplied))
+        except (ValueError, AttributeError):
+            correlation = str(uuid.uuid4())
+        request_id.set(correlation)
+        path = urlsplit(self.path).path
+        # Dynamic path segments are untrusted and may contain private data.
+        self._log_path = self._safe_request_path(path)
+        self._log_method = self.command if self.command in {
+            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+        } else "OTHER"
+        self._request_started = time.monotonic()
+        event(
+            logging.DEBUG if path == "/health" else logging.INFO,
+            "http.request.started", "HTTP request started",
+            method=self._log_method, path=self._log_path,
+        )
+        return True
+
+    @staticmethod
+    def _safe_request_path(path: str) -> str:
+        fixed = {
+            "/", "/index.html", "/app.js", "/styles.css", "/README.md", "/health",
+            "/auth/login", "/auth/callback", "/auth/logout", "/auth/status",
+            "/api/policies", "/api/policies/import", "/api/members", "/api/chat",
+            "/api/cash-value-timeline", "/api/policy-documents", "/api/members/age-summary",
+            "/api/members/insurance-summary", "/api/payments/upcoming",
+            "/extract-pdf", "/index-pdf", "/rag-search", "/rag-documents",
+            "/api/internal/extract-pdf",
+        }
+        if path in fixed:
+            return path
+        for pattern, replacement in (
+            (r"/api/policy-documents/[^/]+/(file|index|extract)", r"/api/policy-documents/{document_id}/\1"),
+            (r"/api/policies/[^/]+/(cash-values/import|cash-values|documents)", r"/api/policies/{policy_id}/\1"),
+            (r"/api/policies/[^/]+", "/api/policies/{policy_id}"),
+            (r"/api/members/[^/]+", "/api/members/{member_id}"),
+            (r"/api/cash-value-records/[^/]+", "/api/cash-value-records/{record_id}"),
+            (r"/api/internal/tools/[^/]+", "/api/internal/tools/{tool}"),
+        ):
+            if re.fullmatch(pattern, path):
+                return re.sub(pattern, replacement, path)
+        return "/{unmatched}"
+
+    def send_response(self, code, message=None):
+        self._response_status = code
+        super().send_response(code, message)
+        if request_id.get():
+            self.send_header("X-Request-ID", request_id.get())
+
     def send_redirect(self, location: str, cookies: list[str] | None = None) -> None:
         self.send_response(302)
         self.send_header("Location", location)
@@ -451,6 +530,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         if self.session_user():
             self.send_redirect("/")
             return
+        event(logging.INFO, "auth.login.started", "OIDC login initiated")
         try:
             metadata = _oidc_metadata()
             state = secrets.token_urlsafe(32)
@@ -478,6 +558,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 }),
             )
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError):
+            event(logging.WARNING, "auth.failed", "OIDC login failed", exc_info=True, operation="login")
             self.send_json(502, {"error": "暂时无法连接 Authentik，请检查 OIDC 配置。"})
 
     def auth_callback(self) -> None:
@@ -487,6 +568,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         nonce = cookies.get("ff_oidc_nonce", "")
         verifier = cookies.get("ff_oidc_verifier", "")
         if query.get("error") or not state or not hmac.compare_digest(state, cookies.get("ff_oidc_state", "")) or not nonce or not verifier:
+            event(logging.WARNING, "auth.failed", "OIDC callback validation failed", operation="callback")
             self.send_json(
                 400,
                 {"error": "Authentik 登录验证失败，请重新登录。"},
@@ -534,20 +616,22 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 f"ff_session={create_session(user)}; Path=/; Max-Age={SESSION_MAX_AGE}; "
                 "HttpOnly; Secure; SameSite=Lax"
             )
+            event(logging.INFO, "auth.session.created", "Session created")
+            event(logging.INFO, "auth.callback.succeeded", "OIDC callback succeeded")
             self.send_redirect("/", [session_cookie, *self.clear_auth_flow_cookies()])
         except Exception as error:
-            if isinstance(error, OIDCValidationError):
-                print(
-                    "Authentik callback failed: stage=%s reason=%s"
-                    % (callback_stage, error.reason),
-                    flush=True,
-                )
+            fields = {"operation": callback_stage}
+            if isinstance(error, OIDCValidationError) and error.reason in {
+                "email_unverified", "email_not_allowed", "id_token_subject_missing",
+                "userinfo_subject_missing", "userinfo_subject_mismatch",
+            }:
+                fields["reason"] = error.reason
+            if isinstance(error, sqlite3.Error):
+                event(logging.ERROR, "database.transaction.failed", "Authentication database operation failed",
+                      exc_info=True, operation=callback_stage)
+                event(logging.WARNING, "auth.failed", "OIDC callback failed", **fields)
             else:
-                print(
-                    "Authentik callback failed: stage=%s type=%s"
-                    % (callback_stage, type(error).__name__),
-                    flush=True,
-                )
+                event(logging.WARNING, "auth.failed", "OIDC callback failed", exc_info=True, **fields)
             self.send_json(
                 401,
                 {"error": "Authentik 登录未通过，请确认账号已获授权后重试。"},
@@ -555,6 +639,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             )
 
     def auth_logout(self) -> None:
+        event(logging.INFO, "auth.logout", "Logout initiated")
         clear_session = [(
             "Set-Cookie", "ff_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
         )]
@@ -575,6 +660,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             separator = "&" if "?" in endpoint else "?"
             self.send_redirect(endpoint + separator + parameters, [value for _, value in clear_session])
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError):
+            event(logging.WARNING, "auth.failed", "OIDC logout failed", exc_info=True, operation="logout")
             self.send_json(502, {"error": "无法连接 Authentik 完成退出。"}, clear_session)
 
     def read_json(self, max_bytes: int = MAX_JSON_BYTES) -> dict:
@@ -618,6 +704,24 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         }
 
     def send_document_to_agent(self, document: dict, pages: list[str]) -> dict:
+        started = time.monotonic()
+        fields = {"document_id": document["id"], "operation": "sync"}
+        policy_ids = document.get("policyIds", [])
+        if len(policy_ids) == 1 and safe_policy_id(policy_ids[0]):
+            fields["policy_id"] = policy_ids[0]
+        event(logging.INFO, "agent.sync.started", "Agent synchronization started", **fields)
+        try:
+            result = self._send_document_to_agent(document, pages)
+        except RuntimeError as error:
+            status = error.__cause__.code if isinstance(error.__cause__, HTTPError) else "failed"
+            event(logging.ERROR, "agent.sync.failed", "Agent synchronization failed", exc_info=True,
+                  duration_ms=round((time.monotonic() - started) * 1000, 2), status=status, **fields)
+            raise
+        event(logging.INFO, "agent.sync.completed", "Agent synchronization completed",
+              duration_ms=round((time.monotonic() - started) * 1000, 2), status="completed", **fields)
+        return result
+
+    def _send_document_to_agent(self, document: dict, pages: list[str]) -> dict:
         if not FF_AGENT_TOKEN:
             raise RuntimeError("未配置 FF_AGENT_TOKEN，无法将提取文本发送给 Agent。")
         payload = json.dumps({
@@ -687,6 +791,8 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         try:
             pdf_data = document_path(DOCUMENT_DIRECTORY, document_id).read_bytes()
         except OSError:
+            event(logging.ERROR, "document.storage.failed", "Document storage read failed",
+                  exc_info=True, document_id=document_id, operation="read")
             self.send_json(404, {"error": "NAS 上找不到已归档的原始 PDF。"})
             return
         if not pdf_data.startswith(b"%PDF-") or len(pdf_data) > MAX_PDF_BYTES:
@@ -718,6 +824,8 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 error=extraction_error,
             )
         except (OSError, sqlite3.Error, ValueError) as error:
+            event(logging.ERROR, "document.storage.failed", "Document extraction result could not be saved",
+                  exc_info=True, document_id=document_id, operation="save")
             self.send_json(500, {"error": f"无法保存 PDF 提取结果：{error}"})
             return
         if updated is None:
@@ -748,6 +856,24 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             })
 
     def upload_policy_document(self) -> None:
+        started = time.monotonic()
+        self._upload_completed = False
+        event(logging.INFO, "document.upload.started", "Document upload started", operation="upload")
+        try:
+            self._upload_policy_document(started)
+        except Exception:
+            if not self._upload_completed:
+                event(logging.ERROR, "document.upload.failed", "Document upload failed",
+                      operation="upload",
+                      duration_ms=round((time.monotonic() - started) * 1000, 2))
+                self._upload_completed = True
+            raise
+        finally:
+            if not self._upload_completed:
+                event(logging.WARNING, "document.upload.failed", "Document upload rejected or failed",
+                      operation="upload", duration_ms=round((time.monotonic() - started) * 1000, 2))
+
+    def _upload_policy_document(self, started: float) -> None:
         policy_ids = parse_qs(urlsplit(getattr(self, "path", "")).query).get("policyId", [])
         if len(policy_ids) > 1:
             self.send_json(400, {"error": "只能指定一份关联保单。"})
@@ -807,9 +933,22 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 policy_id=policy_id,
             )
         except (OSError, sqlite3.Error, ValueError) as error:
+            fields = {"operation": "upload", "file_size": len(pdf_data),
+                      "duration_ms": round((time.monotonic() - started) * 1000, 2)}
+            if safe_policy_id(policy_id):
+                fields["policy_id"] = policy_id
+            event(logging.ERROR, "document.upload.failed", "Document archive failed", exc_info=True,
+                  **fields)
+            self._upload_completed = True
             self.send_json(500, {"error": f"无法将 PDF 归档到 NAS：{error}"})
             return
 
+        fields = {"document_id": document["id"], "operation": "upload", "file_size": len(pdf_data),
+                  "duration_ms": round((time.monotonic() - started) * 1000, 2)}
+        if safe_policy_id(policy_id):
+            fields["policy_id"] = policy_id
+        event(logging.INFO, "document.upload.completed", "Document archived", **fields)
+        self._upload_completed = True
         if extraction_error:
             self.send_json(201, {
                 "document": document,
@@ -886,6 +1025,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"documents": list_policy_documents(POLICY_DATABASE)})
             return
         elif path.startswith("/api/policy-documents/") and path.endswith("/file"):
+            started = time.monotonic()
             document_id = path.removeprefix("/api/policy-documents/").removesuffix("/file").strip("/")
             try:
                 document = get_document(POLICY_DATABASE, document_id)
@@ -898,6 +1038,8 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             try:
                 body = document_path(DOCUMENT_DIRECTORY, document_id).read_bytes()
             except OSError:
+                event(logging.ERROR, "document.storage.failed", "Document storage read failed",
+                      exc_info=True, document_id=document_id, operation="download")
                 self.send_json(404, {"error": "NAS 上找不到已归档的原始 PDF。"})
                 return
             self.send_response(200)
@@ -910,6 +1052,12 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+            fields = {"document_id": document_id, "operation": "download", "file_size": len(body),
+                      "duration_ms": round((time.monotonic() - started) * 1000, 2)}
+            policy_ids = document.get("policyIds", [])
+            if len(policy_ids) == 1 and safe_policy_id(policy_ids[0]):
+                fields["policy_id"] = policy_ids[0]
+            event(logging.INFO, "document.download.completed", "Document download completed", **fields)
             return
         elif path == "/api/members":
             query = parse_qs(urlsplit(self.path).query)
@@ -1099,7 +1247,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"results": results})
 
     def log_message(self, format_string: str, *args) -> None:
-        print("[%s] %s" % (self.log_date_time_string(), format_string % args), flush=True)
+        pass
 
     def do_PUT(self) -> None:
         path = unquote(urlsplit(self.path).path)
@@ -1138,6 +1286,10 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             return
         policy_id = path.removeprefix(prefix)
         if delete_policy(POLICY_DATABASE, policy_id):
+            fields = {"operation": "delete"}
+            if safe_policy_id(policy_id):
+                fields["policy_id"] = policy_id
+            event(logging.INFO, "policy.deleted", "Policy deleted", **fields)
             self.send_json(200, {"deleted": True, "id": policy_id})
         else:
             self.send_json(404, {"error": "保单不存在。"})
@@ -1193,15 +1345,27 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         except CashValueValidationError as error:
             self.send_json(400, {"error": str(error)})
         except sqlite3.IntegrityError:
+            event(logging.WARNING, "database.transaction.failed", "Database transaction failed",
+                  exc_info=True, operation="cash_value")
             self.send_json(400, {"error": "现金价值记录违反数据约束。"})
 
     def policy_action(self, action: str, policy_id: str | None = None) -> None:
         try:
             body = self.read_json()
             if action == "create":
-                self.send_json(201, {"policy": create_policy(POLICY_DATABASE, body.get("policy", body))})
+                policy = create_policy(POLICY_DATABASE, body.get("policy", body))
+                fields = {"operation": "create"}
+                if safe_policy_id(policy["id"]):
+                    fields["policy_id"] = policy["id"]
+                event(logging.INFO, "policy.created", "Policy created", **fields)
+                self.send_json(201, {"policy": policy})
             elif action == "update":
-                self.send_json(200, {"policy": update_policy(POLICY_DATABASE, policy_id or "", body.get("policy", body))})
+                policy = update_policy(POLICY_DATABASE, policy_id or "", body.get("policy", body))
+                fields = {"operation": "update"}
+                if safe_policy_id(policy["id"]):
+                    fields["policy_id"] = policy["id"]
+                event(logging.INFO, "policy.updated", "Policy updated", **fields)
+                self.send_json(200, {"policy": policy})
             elif action == "import":
                 policies = replace_policies(POLICY_DATABASE, body.get("policies"))
                 self.send_json(200, {"policies": policies, "count": len(policies)})
@@ -1295,6 +1459,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error)})
 
     def chat(self) -> None:
+        started = time.monotonic()
         try:
             body = self.read_json()
             message = str(body.get("message", "")).strip()
@@ -1302,6 +1467,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             if not message or len(message) > 4000:
                 self.send_json(400, {"error": "消息必须为 1 到 4000 字。"})
                 return
+            event(logging.INFO, "agent.query.started", "Agent query started", operation="query")
             payload = json.dumps({"prompt": message, "session_id": session_id}, ensure_ascii=False).encode("utf-8")
             request = Request(
                 f"{AGENT_BASE_URL}/query",
@@ -1311,31 +1477,48 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             )
             with urlopen(request, timeout=90) as response:
                 result = json.load(response)
+            event(logging.INFO, "agent.query.completed", "Agent query completed", operation="query",
+                  status="completed", duration_ms=round((time.monotonic() - started) * 1000, 2))
             self.send_json(200, {"message": result.get("response", ""), "sessionId": result.get("session_id", session_id), "usage": result.get("usage", {})})
         except PolicyValidationError as error:
             self.send_json(400, {"error": str(error)})
         except HTTPError as error:
+            event(logging.ERROR, "agent.query.failed", "Agent query failed", exc_info=True,
+                  operation="query", status=error.code, duration_ms=round((time.monotonic() - started) * 1000, 2))
             self.send_json(502, {"error": "Agent 请求失败。", "status": error.code})
         except (URLError, TimeoutError, OSError, json.JSONDecodeError):
+            event(logging.ERROR, "agent.query.failed", "Agent query failed", exc_info=True,
+                  operation="query", status="failed", duration_ms=round((time.monotonic() - started) * 1000, 2))
             self.send_json(502, {"error": "暂时无法连接 Agent 服务。"})
 
+class AppServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Request exceptions have already been logged by the handler.
+        pass
+
+
 def main() -> None:
+    configure_logging()
     validate_auth_config()
     initialize_cash_value_store(POLICY_DATABASE)
     if AUTH_ENABLED:
         initialize_member_roles(POLICY_DATABASE, ALLOWED_USERS)
     with tempfile.TemporaryDirectory(prefix="ff-pdfkit-") as temp_dir:
         LocalAppHandler.extractor = build_pdf_extractor(temp_dir)
-        server = ThreadingHTTPServer((HOST, PORT), LocalAppHandler)
-        print("家账已启动: http://%s:%s" % (HOST, PORT), flush=True)
-        print("PDF 文件使用当前平台的本机抽取器处理；按 Ctrl+C 停止。", flush=True)
+        server = AppServer((HOST, PORT), LocalAppHandler)
+        event(logging.INFO, "application.started", "Application started")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            print("\n家账服务已停止。", flush=True)
+            event(logging.INFO, "application.stopped", "Application stopped")
         finally:
             server.server_close()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        name = "database.connection.failed" if isinstance(error, sqlite3.Error) else "application.failed"
+        event(logging.CRITICAL, name, "Application failed", exc_info=True)
+        sys.exit(1)

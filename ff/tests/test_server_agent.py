@@ -456,7 +456,8 @@ def test_auth_login_redirect_keeps_public_authorization_endpoint(monkeypatch):
     assert "authentik-server" not in handler.redirects[0][0]
 
 
-def test_auth_callback_exchanges_code_through_internal_token_endpoint(monkeypatch, capsys):
+def test_auth_callback_exchanges_code_through_internal_token_endpoint(monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger="baoview")
     issuer = "https://auth.havvay.net/application/o/baoview/"
     metadata = {
         "issuer": issuer,
@@ -502,15 +503,17 @@ def test_auth_callback_exchanges_code_through_internal_token_endpoint(monkeypatc
     assert requests[0][0].get_header("Host") == "auth.havvay.net"
     assert requests[0][0].get_header("X-forwarded-proto") == "https"
     assert handler.redirects[0][0] == "/"
-    logs = capsys.readouterr().out
-    assert "route=internal" in logs
+    logs = repr([(record.getMessage(), getattr(record, "fields", {})) for record in caplog.records])
+    assert "'route': 'internal'" in logs
+    assert any(getattr(record, "event", "") == "auth.callback.succeeded" for record in caplog.records)
     assert "private-client-secret" not in logs
     assert "private-id-token" not in logs
     assert "private-access-token" not in logs
     assert "private-code" not in logs
 
 
-def test_auth_callback_logs_safe_id_token_rejection_reason(monkeypatch, capsys):
+def test_auth_callback_logs_safe_id_token_rejection_reason(monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger="baoview")
     issuer = "https://auth.havvay.net/application/o/baoview/"
 
     def reject_id_token(*_args):
@@ -541,8 +544,9 @@ def test_auth_callback_logs_safe_id_token_rejection_reason(monkeypatch, capsys):
     )
     handler.auth_callback()
 
-    logs = capsys.readouterr().out
-    assert "stage=id_token_validation reason=email_unverified" in logs
+    logs = repr([(record.getMessage(), getattr(record, "fields", {})) for record in caplog.records])
+    assert "'operation': 'id_token_validation'" in logs
+    assert "'reason': 'email_unverified'" in logs
     assert "unverified-private@example.com" not in logs
     assert "private-client-secret" not in logs
     assert "private-id-token" not in logs
