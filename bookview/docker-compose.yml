@@ -13,6 +13,8 @@ services:
     environment:
       BOOKVIEW_DATABASE_PATH: /app/data/bookview-v2.sqlite3
       BOOKVIEW_ENABLE_API_DOCS: "false"
+      BOOKVIEW_ENVIRONMENT: production
+      LOG_LEVEL: ${LOG_LEVEL:-${BOOKVIEW_LOG_LEVEL:-INFO}}
     expose:
       - "8766"
     volumes:
@@ -20,6 +22,11 @@ services:
     networks:
       - proxy
       - data-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 networks:
   proxy:

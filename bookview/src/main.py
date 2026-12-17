@@ -6,7 +6,9 @@ import logging
 import os
 import re
 import secrets
+import time
 import unicodedata
+import uuid
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
@@ -18,11 +20,18 @@ from authlib.integrations.httpx_client import AsyncOAuth2Client
 from authlib.integrations.starlette_client import OAuth
 from authlib.integrations.starlette_client.apps import StarletteOAuth2App
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from pydantic import BaseModel, Field, root_validator, validator
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import store
+from .logging_config import configure_logging, log_event, request_id_context
 
 
 def _api_docs_settings() -> dict[str, str | None]:
@@ -41,9 +50,87 @@ def _api_docs_settings() -> dict[str, str | None]:
     return {"docs_url": None, "redoc_url": None, "openapi_url": None}
 
 
+configure_logging()
+
 app = FastAPI(title="书无忧", version="0.2.0", **_api_docs_settings())
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("bookview")
 MAX_COVER_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+@app.middleware("http")
+async def request_logging_middleware(
+    request: Request,
+    call_next: Callable[[Request], Any],
+) -> Response:
+    incoming_request_id = request.headers.get("X-Request-ID", "")
+    request_id = (
+        incoming_request_id
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", incoming_request_id)
+        else uuid.uuid4().hex
+    )
+    request.state.request_id = request_id
+    token = request_id_context.set(request_id)
+    started_at = time.perf_counter()
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", request.url.path)
+    if request.url.path != "/health":
+        log_event(
+            logger,
+            logging.INFO,
+            "http.request.started",
+            method=request.method,
+            path=request.url.path,
+            route=route_path,
+        )
+    try:
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            route = request.scope.get("route")
+            log_event(
+                logger,
+                logging.ERROR,
+                "http.request.exception",
+                method=request.method,
+                path=request.url.path,
+                route=route_path,
+                status_code=500,
+                outcome="error",
+                exception_type=type(exc).__name__,
+                request_id=request_id,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+            return PlainTextResponse(
+                "Internal Server Error",
+                status_code=500,
+                headers={"X-Request-ID": request_id},
+            )
+        response.headers["X-Request-ID"] = request_id
+        if request.url.path != "/health":
+            status_code = response.status_code
+            level = (
+                logging.ERROR
+                if status_code >= 500
+                else logging.WARNING
+                if status_code in (401, 403, 429)
+                else logging.INFO
+            )
+            log_event(
+                logger,
+                level,
+                "http.request.completed",
+                method=request.method,
+                path=request.url.path,
+                route=route_path,
+                status_code=status_code,
+                duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+                outcome="error" if status_code >= 400 else "success",
+            )
+        return response
+    finally:
+        request_id_context.reset(token)
+
+
 app.add_middleware(
     SessionMiddleware,
     secret_key=os.getenv("BOOKVIEW_SESSION_SECRET") or secrets.token_urlsafe(32),
@@ -503,13 +590,31 @@ def _oidc_client():
 
 def require_user(request: Request) -> dict:
     if request.session.get("guest_mode") is True:
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.access.denied",
+            reason="guest_read_only",
+        )
         raise HTTPException(status_code=403, detail="Guest access is read-only.")
     user = request.session.get("user")
     if not isinstance(user, dict) or not user.get("email"):
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.access.denied",
+            reason="login_required",
+        )
         raise HTTPException(status_code=401, detail="Authentik login is required.")
     email = str(user["email"]).strip().lower()
     if email not in _allowed_users():
         request.session.clear()
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.access.denied",
+            reason="user_not_allowlisted",
+        )
         raise HTTPException(status_code=403, detail="This account is not allowed to use Bookview.")
     member_id = str(user.get("sub") or email)
     store.register_member(
@@ -553,6 +658,20 @@ def require_agent_token(authorization: str | None = Header(default=None)) -> Non
 @app.on_event("startup")
 def initialize_database() -> None:
     store.initialize_store(_database_path())
+    log_event(
+        logger,
+        logging.INFO,
+        "service.started",
+        version=app.version,
+        environment=os.getenv(
+            "BOOKVIEW_ENVIRONMENT", os.getenv("ENV", "development")
+        ),
+    )
+
+
+@app.on_event("shutdown")
+def log_service_shutdown() -> None:
+    log_event(logger, logging.INFO, "service.stopped")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -586,6 +705,7 @@ def health() -> dict:
 
 @app.get("/auth/login")
 async def login(request: Request):
+    log_event(logger, logging.INFO, "auth.login.initiated")
     request.session.clear()
     client = _oidc_client()
     return await client.authorize_redirect(
@@ -600,10 +720,22 @@ async def callback(request: Request):
     try:
         token = await client.authorize_access_token(request)
     except OAuthError as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.login.failed",
+            reason="provider_error",
+        )
         raise HTTPException(status_code=400, detail="Authentik sign-in failed.") from exc
 
     userinfo = token.get("userinfo")
     if not isinstance(userinfo, dict):
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.login.failed",
+            reason="missing_userinfo",
+        )
         raise HTTPException(status_code=401, detail="Authentik did not return verified user information.")
     email = str(userinfo.get("email") or "").strip().lower()
     if (
@@ -612,6 +744,12 @@ async def callback(request: Request):
         or email not in _allowed_users()
         or not userinfo.get("sub")
     ):
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.login.failed",
+            reason="unverified_or_not_allowed",
+        )
         raise HTTPException(status_code=403, detail="Authentik account is not verified or allowed.")
 
     request.session.clear()
@@ -620,12 +758,25 @@ async def callback(request: Request):
         "email": email,
         "name": str(userinfo.get("name") or email)[:120],
     }
+    log_event(
+        logger,
+        logging.INFO,
+        "auth.session.created",
+        actor_id=str(userinfo["sub"]),
+    )
+    log_event(
+        logger,
+        logging.INFO,
+        "auth.login.succeeded",
+        actor_id=str(userinfo["sub"]),
+    )
     return RedirectResponse("/", status_code=303)
 
 
 @app.get("/auth/logout")
 async def logout(request: Request):
     request.session.clear()
+    log_event(logger, logging.INFO, "auth.logout")
     try:
         client = _oidc_client()
     except HTTPException as exc:
@@ -934,7 +1085,7 @@ def _lookup_tanshu_cover(isbn: str, book_title: str) -> tuple[bytes, str]:
 
 
 @app.post("/api/books", status_code=201)
-def post_book(payload: BookCreate, _: dict = Depends(require_user)) -> dict:
+def post_book(payload: BookCreate, user: dict = Depends(require_user)) -> dict:
     values = payload.dict()
     cover_url = values.pop("cover_image_url")
     try:
@@ -951,13 +1102,22 @@ def post_book(payload: BookCreate, _: dict = Depends(require_user)) -> dict:
             book = store.save_book_cover(database_path, book["id"], content, suffix)
         except CoverDownloadError as exc:
             book["cover_warning"] = str(exc)
+    log_event(
+        logger,
+        logging.INFO,
+        "book.created",
+        actor_id=str(user.get("sub") or ""),
+        resource_id=str(book["id"]),
+        sharing_level=values["sharing_level"],
+        cover_requested=bool(cover_url),
+    )
     return book
 
 
 @app.post("/api/books/import")
 def import_books(
     payload: BatchImportRequest,
-    _: dict = Depends(require_user),
+    user: dict = Depends(require_user),
 ) -> dict:
     results = []
     seen = set()
@@ -1039,12 +1199,22 @@ def import_books(
             "cover_warning": cover_warning,
             "message": f"已导入。{cover_warning}" if cover_warning else "已导入。",
         })
-    return {
+    result = {
         "total": len(results),
         "imported": sum(result["status"] == "imported" for result in results),
         "skipped": sum(result["status"] == "skipped" for result in results),
         "results": results,
     }
+    log_event(
+        logger,
+        logging.INFO,
+        "book.import.completed",
+        actor_id=str(user.get("sub") or ""),
+        total=result["total"],
+        imported=result["imported"],
+        skipped=result["skipped"],
+    )
+    return result
 
 
 @app.post("/api/books/import/preview")
@@ -1103,11 +1273,18 @@ def get_book(book_id: str, user: dict = Depends(require_reader)) -> dict:
 
 
 @app.delete("/api/books/{book_id}")
-def delete_book(book_id: str, _: dict = Depends(require_user)) -> dict:
+def delete_book(book_id: str, user: dict = Depends(require_user)) -> dict:
     try:
         store.delete_book(_database_path(), book_id)
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Book not found.") from exc
+    log_event(
+        logger,
+        logging.INFO,
+        "book.deleted",
+        actor_id=str(user.get("sub") or ""),
+        resource_id=book_id,
+    )
     return {"id": book_id, "deleted": True}
 
 
@@ -1147,16 +1324,54 @@ def get_category_distribution(user: dict = Depends(require_reader)) -> dict:
 async def upload_book_cover(
     book_id: str,
     file: UploadFile = File(...),
-    _: dict = Depends(require_user),
+    user: dict = Depends(require_user),
 ) -> dict:
+    started_at = time.perf_counter()
+    log_event(
+        logger,
+        logging.INFO,
+        "book.cover.upload.started",
+        actor_id=str(user.get("sub") or ""),
+        resource_id=book_id,
+    )
     try:
-        content = await file.read(MAX_COVER_IMAGE_BYTES + 1)
-    finally:
-        await file.close()
+        try:
+            content = await file.read(MAX_COVER_IMAGE_BYTES + 1)
+        finally:
+            await file.close()
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "book.cover.upload.failed",
+            actor_id=str(user.get("sub") or ""),
+            resource_id=book_id,
+            duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            error_type=type(exc).__name__,
+        )
+        raise
     if len(content) > MAX_COVER_IMAGE_BYTES:
+        log_event(
+            logger,
+            logging.WARNING,
+            "book.cover.upload.failed",
+            actor_id=str(user.get("sub") or ""),
+            resource_id=book_id,
+            duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            error_type="CoverTooLarge",
+        )
         raise HTTPException(status_code=413, detail="Cover image must be at most 5 MiB.")
     suffix = _cover_image_suffix(content)
     if suffix is None:
+        log_event(
+            logger,
+            logging.WARNING,
+            "book.cover.upload.failed",
+            actor_id=str(user.get("sub") or ""),
+            resource_id=book_id,
+            duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            error_type="UnsupportedImageFormat",
+        )
         raise HTTPException(
             status_code=415,
             detail="Cover must be a PNG, JPEG, GIF, or WebP image.",
@@ -1164,7 +1379,37 @@ async def upload_book_cover(
     try:
         book = store.save_book_cover(_database_path(), book_id, content, suffix)
     except store.BookNotFoundError as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            "book.cover.upload.failed",
+            actor_id=str(user.get("sub") or ""),
+            resource_id=book_id,
+            duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            error_type=type(exc).__name__,
+        )
         raise HTTPException(status_code=404, detail="Book not found.") from exc
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "book.cover.upload.failed",
+            actor_id=str(user.get("sub") or ""),
+            resource_id=book_id,
+            duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            error_type=type(exc).__name__,
+        )
+        raise
+    log_event(
+        logger,
+        logging.INFO,
+        "book.cover.upload.completed",
+        actor_id=str(user.get("sub") or ""),
+        resource_id=book_id,
+        image_format=suffix.lstrip("."),
+        byte_count=len(content),
+        duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+    )
     return book
 
 
@@ -1189,11 +1434,19 @@ def get_book_cover(book_id: str, user: dict = Depends(require_reader)):
 
 
 @app.delete("/api/books/{book_id}/cover")
-def delete_book_cover(book_id: str, _: dict = Depends(require_user)) -> dict:
+def delete_book_cover(book_id: str, user: dict = Depends(require_user)) -> dict:
     try:
-        return store.remove_book_cover(_database_path(), book_id)
+        result = store.remove_book_cover(_database_path(), book_id)
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Book not found.") from exc
+    log_event(
+        logger,
+        logging.INFO,
+        "book.cover.deleted",
+        actor_id=str(user.get("sub") or ""),
+        resource_id=book_id,
+    )
+    return result
 
 
 @app.get("/api/books/{book_id}/reading-footprints")
@@ -1253,7 +1506,7 @@ def post_story_comment(
     member_id = str(user.get("sub") or email)
     member_name = str(user.get("name") or email).strip()[:120] or email
     try:
-        return store.create_story_comment(
+        comment = store.create_story_comment(
             _database_path(),
             story_id,
             member_id,
@@ -1265,6 +1518,16 @@ def post_story_comment(
         raise HTTPException(status_code=404, detail="Reading story not found.") from exc
     except store.ReadingCommentNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Parent comment not found.") from exc
+    log_event(
+        logger,
+        logging.INFO,
+        "story.comment.created",
+        actor_id=str(user.get("sub") or ""),
+        story_id=story_id,
+        comment_id=str(comment["id"]),
+        is_reply=payload.parent_comment_id is not None,
+    )
+    return comment
 
 
 @app.put("/api/reading-stories/{story_id}/like")
@@ -1277,6 +1540,14 @@ def like_reading_story(
     try:
         store.set_story_like(
             _database_path(), story_id, member_id, member_name, True
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "story.like.set",
+            actor_id=str(user.get("sub") or ""),
+            story_id=story_id,
+            liked=True,
         )
         return {"liked": True}
     except store.ReadingStoryNotFoundError as exc:
@@ -1294,6 +1565,14 @@ def unlike_reading_story(
         store.set_story_like(
             _database_path(), story_id, member_id, member_name, False
         )
+        log_event(
+            logger,
+            logging.INFO,
+            "story.like.set",
+            actor_id=str(user.get("sub") or ""),
+            story_id=story_id,
+            liked=False,
+        )
         return {"liked": False}
     except store.ReadingStoryNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Reading story not found.") from exc
@@ -1310,6 +1589,14 @@ def like_reading_comment(
         store.set_comment_like(
             _database_path(), comment_id, member_id, member_name, True
         )
+        log_event(
+            logger,
+            logging.INFO,
+            "comment.like.set",
+            actor_id=str(user.get("sub") or ""),
+            comment_id=comment_id,
+            liked=True,
+        )
         return {"liked": True}
     except store.ReadingCommentNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Comment not found.") from exc
@@ -1325,6 +1612,14 @@ def unlike_reading_comment(
     try:
         store.set_comment_like(
             _database_path(), comment_id, member_id, member_name, False
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "comment.like.set",
+            actor_id=str(user.get("sub") or ""),
+            comment_id=comment_id,
+            liked=False,
         )
         return {"liked": False}
     except store.ReadingCommentNotFoundError as exc:
@@ -1365,7 +1660,7 @@ def post_reading_footprint(
     member_name = str(user.get("name") or email).strip()[:120] or email
     try:
         values = _date_fields(payload.dict())
-        return store.create_reading_footprint(
+        footprint = store.create_reading_footprint(
             _database_path(),
             book_id,
             member_id,
@@ -1375,6 +1670,16 @@ def post_reading_footprint(
         )
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Book not found.") from exc
+    log_event(
+        logger,
+        logging.INFO,
+        "reading_story.created",
+        actor_id=str(user.get("sub") or ""),
+        book_id=book_id,
+        story_id=str(footprint["id"]),
+        sharing_level=footprint["sharing_level"],
+    )
+    return footprint
 
 
 @app.patch("/api/books/{book_id}/reading-footprints/{footprint_id}")
@@ -1394,6 +1699,15 @@ def patch_reading_story_sharing(
             str(user.get("name") or user.get("email") or "")[:120],
             _allowed_users(),
         )
+        log_event(
+            logger,
+            logging.INFO,
+            "reading_story.sharing_updated",
+            actor_id=str(user.get("sub") or ""),
+            book_id=book_id,
+            story_id=str(updated["id"]),
+            sharing_level=str(updated["sharing_level"]),
+        )
         return {"id": updated["id"], "sharing_level": updated["sharing_level"]}
     except store.BookNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Reading story not found.") from exc
@@ -1403,10 +1717,10 @@ def patch_reading_story_sharing(
 def patch_book(
     book_id: str,
     payload: BookUpdate,
-    _: dict = Depends(require_user),
+    user: dict = Depends(require_user),
 ) -> dict:
     try:
-        return store.update_book(
+        book = store.update_book(
             _database_path(),
             book_id,
             payload.dict(exclude_unset=True),
@@ -1418,6 +1732,15 @@ def patch_book(
             status_code=409,
             detail="A book with this title and author already exists.",
         ) from exc
+    log_event(
+        logger,
+        logging.INFO,
+        "book.updated",
+        actor_id=str(user.get("sub") or ""),
+        resource_id=book_id,
+        updated_fields=sorted(payload.dict(exclude_unset=True).keys()),
+    )
+    return book
 
 
 @app.get("/api/categories")
@@ -1472,4 +1795,25 @@ def search_catalog_for_agent(
     query: str = Query("", max_length=250),
     limit: int = Query(20, ge=1, le=50),
 ) -> list[dict]:
-    return store.list_books(_database_path(), query, None, limit)
+    started_at = time.perf_counter()
+    log_event(logger, logging.INFO, "agent.query.started")
+    try:
+        books = store.list_books(_database_path(), query, None, limit)
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.query.failed",
+            duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+            error_type=type(exc).__name__,
+        )
+        raise
+    log_event(
+        logger,
+        logging.INFO,
+        "agent.query.completed",
+        duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+        result_count=len(books),
+        status="success",
+    )
+    return books

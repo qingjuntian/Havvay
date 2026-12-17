@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import unicodedata
@@ -11,8 +12,11 @@ from datetime import date
 from pathlib import Path
 from typing import Iterator
 
+from .logging_config import log_event
+
 
 SCHEMA_VERSION = 4
+logger = logging.getLogger("bookview")
 DEFAULT_CATEGORIES = ["历史", "心理学", "工具", "个人成长", "社会", "科技", "教育", "文学", "商业"]
 BOOK_SHARING_LEVELS = {"family", "guest"}
 STORY_SHARING_LEVELS = {"self", "family", "guest"}
@@ -42,11 +46,20 @@ class ReadingCommentNotFoundError(KeyError):
 
 
 def _connect(database_path: Path) -> sqlite3.Connection:
-    database_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(database_path)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    try:
+        database_path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(database_path)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
+    except (OSError, sqlite3.Error) as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "database.connection.failed",
+            error_type=type(exc).__name__,
+        )
+        raise
 
 
 @contextmanager
@@ -55,6 +68,15 @@ def _database(database_path: Path) -> Iterator[sqlite3.Connection]:
     try:
         yield connection
         connection.commit()
+    except sqlite3.Error as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "database.transaction.failed",
+            error_type=type(exc).__name__,
+        )
+        connection.rollback()
+        raise
     except Exception:
         connection.rollback()
         raise
@@ -260,6 +282,15 @@ def initialize_store(database_path: Path) -> None:
                 )
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.commit()
+    except sqlite3.Error as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "database.transaction.failed",
+            error_type=type(exc).__name__,
+        )
+        connection.rollback()
+        raise
     except Exception:
         connection.rollback()
         raise

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from src.main import app, require_reader, require_user
 from src import store
 import src.main as main_module
+from src.logging_config import JsonLogFormatter
 
 
 def _authenticated_client(monkeypatch, tmp_path):
@@ -25,6 +26,131 @@ def _authenticated_client(monkeypatch, tmp_path):
     app.dependency_overrides[require_user] = lambda: user
     app.dependency_overrides[require_reader] = lambda: {**user, "guest": False}
     return TestClient(app, base_url="https://testserver")
+
+
+def test_request_logs_include_request_id_without_logging_query_values(
+    monkeypatch, tmp_path, caplog
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger="bookview")
+
+    response = client.get("/api/me?private_filter=do-not-log-this")
+
+    assert response.status_code == 200
+    request_id = response.headers["X-Request-ID"]
+    assert len(request_id) == 32
+    request_log = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "http.request.completed"
+    )
+    assert request_log.fields["request_id"] == request_id
+    assert request_log.fields["route"] == "/api/me"
+    assert request_log.fields["method"] == "GET"
+    assert request_log.fields["status_code"] == 200
+    app_logs = "\n".join(
+        record.getMessage() for record in caplog.records if record.name == "bookview"
+    )
+    assert "do-not-log-this" not in app_logs
+
+
+def test_valid_incoming_request_id_is_propagated(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    request_id = "edge-proxy-request-123"
+
+    response = client.get(
+        "/api/me",
+        headers={"X-Request-ID": request_id},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == request_id
+
+
+def test_health_check_returns_request_id_without_request_log(
+    monkeypatch, tmp_path, caplog
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger="bookview")
+
+    with client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert len(response.headers["X-Request-ID"]) == 32
+    assert not any(
+        getattr(record, "event", None) == "http.request.completed"
+        and record.fields.get("route") == "/health"
+        for record in caplog.records
+        if record.name == "bookview"
+    )
+
+
+def test_unhandled_exception_returns_correlatable_generic_error(
+    monkeypatch, tmp_path, caplog, capsys
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger="bookview")
+    path = "/_test/logging-failure"
+
+    def fail_request():
+        sensitive_value = "private failure payload"
+        raise RuntimeError(sensitive_value)
+
+    app.add_api_route(path, fail_request, methods=["GET"], include_in_schema=False)
+    test_route = next(
+        route for route in app.router.routes if getattr(route, "path", None) == path
+    )
+    try:
+        with TestClient(
+            app,
+            base_url="https://testserver",
+            raise_server_exceptions=False,
+        ) as failing_client:
+            response = failing_client.get(path)
+    finally:
+        app.router.routes.remove(test_route)
+
+    assert response.status_code == 500
+    request_id = response.headers["X-Request-ID"]
+    assert len(request_id) == 32
+    exception_log = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "http.request.exception"
+    )
+    assert exception_log.fields["request_id"] == request_id
+    assert exception_log.fields["exception_type"] == "RuntimeError"
+    assert "private failure payload" not in capsys.readouterr().out
+
+
+def test_book_creation_log_omits_book_metadata(monkeypatch, tmp_path, caplog):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger="bookview")
+
+    with client:
+        response = client.post(
+            "/api/books",
+            json={
+                "title": "Private family book title",
+                "authors": ["Private family author"],
+                "categories": ["Family"],
+            },
+        )
+
+    assert response.status_code == 201
+    created_log = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "book.created"
+    )
+    assert created_log.fields["resource_id"] == response.json()["id"]
+    assert created_log.fields["actor_id"] == "authentik-user"
+    assert "title" not in created_log.fields
+    app_logs = "\n".join(
+        record.getMessage() for record in caplog.records if record.name == "bookview"
+    )
+    assert "Private family book title" not in app_logs
+    assert "Private family author" not in app_logs
 
 
 def test_app_startup_creates_missing_database_parent(monkeypatch, tmp_path):
@@ -514,7 +640,7 @@ def test_batch_book_import_uses_isbn_api_and_keeps_isbn_transient(
     monkeypatch, tmp_path, caplog, book_title, tanshu_title
 ):
     client = _authenticated_client(monkeypatch, tmp_path)
-    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    caplog.set_level(logging.INFO, logger="bookview")
     monkeypatch.setenv("BOOKVIEW_TANSHU_API_KEY", "test-api-key")
     requests = []
     image = b"\xff\xd8\xffbookview-test-image"
@@ -1045,6 +1171,43 @@ def test_book_cover_upload_and_removal(monkeypatch, tmp_path):
         assert list((tmp_path / "covers").iterdir()) == []
 
     app.dependency_overrides.clear()
+
+
+def test_cover_upload_logs_metadata_only(monkeypatch, tmp_path, caplog):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    caplog.set_level(logging.INFO, logger="bookview")
+    image = b"\x89PNG\r\n\x1a\nPRIVATE_IMAGE_CONTENT"
+
+    with client:
+        book = client.post("/api/books", json={"title": "Secret book title"}).json()
+        response = client.post(
+            f"/api/books/{book['id']}/cover",
+            files={"file": ("family-private-name.png", image, "image/png")},
+        )
+
+    assert response.status_code == 200
+    events = [
+        record.event
+        for record in caplog.records
+        if record.name == "bookview" and hasattr(record, "event")
+    ]
+    assert "book.cover.upload.started" in events
+    assert "book.cover.upload.completed" in events
+    completed = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "book.cover.upload.completed"
+    )
+    assert completed.fields["resource_id"] == book["id"]
+    assert completed.fields["byte_count"] == len(image)
+    logged_json = "\n".join(
+        JsonLogFormatter().format(record)
+        for record in caplog.records
+        if record.name == "bookview"
+    )
+    assert "Secret book title" not in logged_json
+    assert "family-private-name.png" not in logged_json
+    assert "PRIVATE_IMAGE_CONTENT" not in logged_json
 
 
 def test_reading_footprints_capture_purchase_start_and_reflection(monkeypatch, tmp_path):
@@ -1843,6 +2006,57 @@ def test_agent_search_requires_configured_bearer_token(monkeypatch, tmp_path):
     assert authorized.status_code == 200
 
 
+def test_agent_query_logs_success_and_failure_without_sensitive_values(
+    monkeypatch, tmp_path, caplog
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    token = "private-agent-token-" + "x" * 32
+    monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", token)
+    caplog.set_level(logging.INFO, logger="bookview")
+
+    with client:
+        success = client.get(
+            "/api/internal/catalog/search",
+            params={"query": "private-agent-question"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert success.status_code == 200
+    assert any(
+        getattr(record, "event", None) == "agent.query.completed"
+        for record in caplog.records
+    )
+
+    def fail_search(*args, **kwargs):
+        raise RuntimeError(args[1])
+
+    monkeypatch.setattr(store, "list_books", fail_search)
+    with TestClient(
+        app,
+        base_url="https://testserver",
+        raise_server_exceptions=False,
+    ) as failing_client:
+        failure = failing_client.get(
+            "/api/internal/catalog/search",
+            params={"query": "private-agent-question"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert failure.status_code == 500
+    failure_event = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.query.failed"
+    )
+    assert failure_event.fields["error_type"] == "RuntimeError"
+    logged_json = "\n".join(
+        JsonLogFormatter().format(record)
+        for record in caplog.records
+        if record.name == "bookview"
+    )
+    assert "private-agent-question" not in logged_json
+    assert token not in logged_json
+
+
 def test_oidc_login_is_unavailable_without_configuration(monkeypatch, tmp_path):
     monkeypatch.setenv("BOOKVIEW_DATABASE_PATH", str(tmp_path / "bookview.sqlite3"))
     for key in (
@@ -2053,6 +2267,65 @@ def test_oidc_callback_creates_session_for_verified_allowlisted_user(monkeypatch
     assert "secure" in callback.headers["set-cookie"].lower()
     assert "samesite=lax" in callback.headers["set-cookie"].lower()
     assert books.status_code == 200
+
+
+def test_oidc_callback_logs_auth_events_without_secrets_or_email(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setenv("BOOKVIEW_DATABASE_PATH", str(tmp_path / "bookview.sqlite3"))
+    monkeypatch.setenv("BOOKVIEW_OIDC_ALLOWED_USERS", "private@example.com")
+    monkeypatch.setenv("BOOKVIEW_SESSION_SECRET", "s" * 40)
+    caplog.set_level(logging.INFO, logger="bookview")
+
+    class FakeOIDCClient:
+        async def authorize_access_token(self, request):
+            return {
+                "access_token": "private-access-token",
+                "id_token": "private-id-token",
+                "refresh_token": "private-refresh-token",
+                "password": "private-password",
+                "userinfo": {
+                    "sub": "internal-user-id",
+                    "email": "private@example.com",
+                    "email_verified": True,
+                    "name": "Private Name",
+                },
+            }
+
+    monkeypatch.setattr(main_module, "_oidc_client", lambda: FakeOIDCClient())
+
+    with TestClient(app, base_url="https://testserver") as client:
+        response = client.get(
+            "/auth/callback?code=private-auth-code&state=private-state",
+            headers={"Cookie": "session=private-cookie"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 303
+    events = [
+        record.event
+        for record in caplog.records
+        if record.name == "bookview" and hasattr(record, "event")
+    ]
+    assert "auth.session.created" in events
+    assert "auth.login.succeeded" in events
+    logged_json = "\n".join(
+        JsonLogFormatter().format(record)
+        for record in caplog.records
+        if record.name == "bookview"
+    )
+    for sensitive_value in (
+        "private-access-token",
+        "private-id-token",
+        "private-refresh-token",
+        "private-auth-code",
+        "private-state",
+        "private-password",
+        "private-cookie",
+        "private@example.com",
+        "Private Name",
+    ):
+        assert sensitive_value not in logged_json
 
 
 def test_root_serves_library_without_demo_path(monkeypatch, tmp_path):

@@ -26,6 +26,12 @@
 
 新目录使用 SQLite 文件 `./data/bookview-v2.sqlite3`（容器内为 `/app/data/bookview-v2.sqlite3`）。当前 schema 会原位迁移此前的 Bookview schema 1/2/3 数据及封面引用，并把旧的购买心情与待解决问题合并为买书故事；更早的旧 `bookview.sqlite3` 保持不变，不会自动导入。生产部署可查看 [`DEPLOYMENT.md`](DEPLOYMENT.md)。
 
+## 日志
+
+服务通过标准库 `logging` 输出单行 JSON 日志到 stdout，包含服务名、环境、事件和 UTC 时间。每个 HTTP 响应带有 `X-Request-ID`，并接受有效 UUID 请求头用于关联；请求日志记录 URL 路径（不含查询参数）、状态码和耗时，不记录请求正文。书目和故事操作只记录内部 ID 与操作结果，不记录标题、故事/评论正文等内容；异常堆栈会保留调用位置，但不包含异常消息。`/health` 的常规探测不写请求日志。
+
+使用 `LOG_LEVEL` 配置日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR` 或 `CRITICAL`）；兼容旧变量 `BOOKVIEW_LOG_LEVEL`。生产默认 `INFO`。集中采集由 NAS 上的日志采集器负责读取容器 stdout。
+
 ## 本地运行
 
 需要 Python 3.11 或更新版本：
@@ -43,7 +49,7 @@ cp .env.example .env
 set -a
 . ./.env
 set +a
-uvicorn src.main:app --host 127.0.0.1 --port 8766
+uvicorn src.main:app --host 127.0.0.1 --port 8766 --no-access-log
 ```
 
 书架地址为 `http://127.0.0.1:8766/`；本地 API 文档默认为
