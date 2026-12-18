@@ -1,0 +1,37 @@
+version: "3.8"
+
+services:
+  bookview:
+    image: bookview:2026-12-10-guest-sharing-stories
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BOOKVIEW_DATABASE_PATH: /app/data/bookview-v2.sqlite3
+      BOOKVIEW_ENABLE_API_DOCS: "false"
+      BOOKVIEW_ENVIRONMENT: production
+      LOG_LEVEL: ${LOG_LEVEL:-${BOOKVIEW_LOG_LEVEL:-INFO}}
+    expose:
+      - "8766"
+    volumes:
+      - ./data:/app/data
+    networks:
+      - proxy
+      - data-network
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  proxy:
+    external: true
+    name: proxy
+  data-network:
+    external: true
+    name: data-network
