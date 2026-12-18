@@ -412,8 +412,20 @@
     .bookview-agent-message.user { justify-self: end; flex-direction: row-reverse; }
     .bookview-agent-avatar { display: grid; width: 28px; height: 28px; flex: 0 0 auto; place-items: center; color: white; background: var(--green); border-radius: 50%; font-size: 11px; }
     .bookview-agent-message.user .bookview-agent-avatar { color: var(--green-dark); background: var(--line); }
-    .bookview-agent-bubble { min-width: 0; padding: 10px 12px; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 3px 12px 12px 12px; font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .bookview-agent-message.user .bookview-agent-bubble { color: var(--card); background: var(--green-dark); border-color: var(--green-dark); border-radius: 12px 3px 12px 12px; }
+    .bookview-agent-bubble { min-width: 0; padding: 10px 12px; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 3px 12px 12px 12px; font-size: 12px; line-height: 1.7; white-space: normal; overflow-wrap: anywhere; }
+    .bookview-agent-bubble > :first-child { margin-top: 0; }
+    .bookview-agent-bubble > :last-child { margin-bottom: 0; }
+    .bookview-agent-bubble p { margin: 0 0 9px; }
+    .bookview-agent-bubble h1, .bookview-agent-bubble h2, .bookview-agent-bubble h3, .bookview-agent-bubble h4, .bookview-agent-bubble h5, .bookview-agent-bubble h6 { margin: 10px 0 5px; font-size: 1.1em; }
+    .bookview-agent-bubble ul, .bookview-agent-bubble ol { margin: 0 0 9px; padding-left: 21px; }
+    .bookview-agent-bubble blockquote { margin: 0 0 9px; padding-left: 10px; color: var(--muted); border-left: 2px solid var(--line); }
+    .bookview-agent-bubble pre { max-width: 100%; margin: 0 0 9px; padding: 9px; overflow-x: auto; background: var(--paper); border-radius: 6px; white-space: pre; }
+    .bookview-agent-bubble code { padding: 1px 3px; background: var(--paper); border-radius: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .bookview-agent-bubble pre code { padding: 0; background: transparent; }
+    .bookview-agent-bubble table { display: block; max-width: 100%; margin: 0 0 9px; overflow-x: auto; border-collapse: collapse; }
+    .bookview-agent-bubble th, .bookview-agent-bubble td { padding: 4px 7px; border: 1px solid var(--line); text-align: left; }
+    .bookview-agent-bubble a { color: var(--green-dark); text-decoration: underline; }
+    .bookview-agent-message.user .bookview-agent-bubble { color: var(--card); background: var(--green-dark); border-color: var(--green-dark); border-radius: 12px 3px 12px 12px; white-space: pre-wrap; }
     .bookview-agent-message.error .bookview-agent-bubble { color: #93483e; background: #fff5f2; border-color: #efd7d2; }
     .bookview-agent-sources { display: grid; gap: 6px; margin-top: 10px; }
     .bookview-agent-sources strong { font-size: 11px; }
@@ -2567,6 +2579,160 @@
       byId("delete-book-dialog").showModal();
       byId("confirm-delete-book").focus();
     }
+    function containsAgentProtocol(value) {
+      return /(?:<｜｜DSML｜｜|｜｜DSML｜｜|<\|(?:tool|function)|<\|assistant\s+to=)/.test(
+        String(value ?? "")
+      );
+    }
+    function safeMarkdownHref(value) {
+      const href = String(value ?? "").trim();
+      if (!/^(https?:\/\/|mailto:)/i.test(href) || /[\u0000-\u001f\u007f]/.test(href)) return "";
+      try {
+        const url = new URL(href);
+        if (url.username || url.password) return "";
+        return ["http:", "https:", "mailto:"].includes(url.protocol) ? url.href : "";
+      } catch {
+        return "";
+      }
+    }
+    function formatInlineMarkdown(value) {
+      const tokens = [];
+      let text = String(value ?? "");
+      const preserve = (markup) => {
+        const token = `\u0000${tokens.length}\u0000`;
+        tokens.push(markup);
+        return token;
+      };
+      text = text.replace(/`([^`\n]+)`/g, (_match, code) =>
+        preserve(`<code>${escapeHtml(code)}</code>`));
+      text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g, (_match, label, url) => {
+        const href = safeMarkdownHref(url);
+        if (!href) return label;
+        return preserve(
+          `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">` +
+          `${formatInlineMarkdown(label)}</a>`
+        );
+      });
+      let formatted = escapeHtml(text)
+        .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/__(.+?)__/g, "<strong>$1</strong>")
+        .replace(/~~(.+?)~~/g, "<del>$1</del>")
+        .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
+        .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+      tokens.forEach((markup, index) => {
+        formatted = formatted.split(`\u0000${index}\u0000`).join(markup);
+      });
+      return formatted;
+    }
+    function markdownTableCells(line) {
+      return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|")
+        .map((cell) => cell.trim());
+    }
+    function isMarkdownTable(lines, index) {
+      if (index + 1 >= lines.length || !lines[index].includes("|")) return false;
+      const cells = markdownTableCells(lines[index + 1]);
+      return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+    }
+    function isMarkdownBlockStart(lines, index) {
+      const line = lines[index];
+      return /^\s{0,3}(?:#{1,6}\s+|```|~~~|>)/.test(line) ||
+        /^\s{0,3}(?:[-*_]\s*){3,}$/.test(line) ||
+        /^\s{0,3}(?:[-+*]|\d+[.)])\s+/.test(line) ||
+        isMarkdownTable(lines, index);
+    }
+    function formatAssistantMessage(content) {
+      const source = String(content ?? "").replace(/\r\n?/g, "\n");
+      if (containsAgentProtocol(source)) {
+        return `<p>${escapeHtml("书架助手暂时无法生成可读回答，请稍后重试。")}</p>`;
+      }
+      const lines = source.split("\n");
+      const blocks = [];
+      let index = 0;
+      while (index < lines.length) {
+        const line = lines[index];
+        if (!line.trim()) {
+          index += 1;
+          continue;
+        }
+        const fence = line.match(/^\s{0,3}(```+|~~~+)\s*([A-Za-z0-9_+-]*)\s*$/);
+        if (fence) {
+          const closeFence = new RegExp(
+            "^\\s{0,3}" + fence[1][0] + "{" + fence[1].length + ",}\\s*$"
+          );
+          const codeLines = [];
+          index += 1;
+          while (index < lines.length && !closeFence.test(lines[index])) {
+            codeLines.push(lines[index]);
+            index += 1;
+          }
+          if (index < lines.length) index += 1;
+          blocks.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+          continue;
+        }
+        const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+        if (heading) {
+          const level = heading[1].length;
+          blocks.push(`<h${level}>${formatInlineMarkdown(heading[2])}</h${level}>`);
+          index += 1;
+          continue;
+        }
+        if (/^\s{0,3}(?:-{3,}|_{3,}|\*{3,})\s*$/.test(line)) {
+          blocks.push("<hr>");
+          index += 1;
+          continue;
+        }
+        if (/^\s{0,3}>/.test(line)) {
+          const quoteLines = [];
+          while (index < lines.length && /^\s{0,3}>/.test(lines[index])) {
+            quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ""));
+            index += 1;
+          }
+          blocks.push(`<blockquote>${formatAssistantMessage(quoteLines.join("\n"))}</blockquote>`);
+          continue;
+        }
+        if (isMarkdownTable(lines, index)) {
+          const headers = markdownTableCells(lines[index]);
+          const table = ["<table><thead><tr>"];
+          headers.forEach((cell) => table.push(`<th>${formatInlineMarkdown(cell)}</th>`));
+          table.push("</tr></thead><tbody>");
+          index += 2;
+          while (index < lines.length && lines[index].trim() && lines[index].includes("|")) {
+            const cells = markdownTableCells(lines[index]);
+            table.push("<tr>");
+            headers.forEach((_header, cellIndex) => {
+              table.push(`<td>${formatInlineMarkdown(cells[cellIndex] || "")}</td>`);
+            });
+            table.push("</tr>");
+            index += 1;
+          }
+          table.push("</tbody></table>");
+          blocks.push(table.join(""));
+          continue;
+        }
+        const listMatch = line.match(/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/);
+        if (listMatch) {
+          const ordered = /^\d/.test(listMatch[1]);
+          const listTag = ordered ? "ol" : "ul";
+          const items = [];
+          while (index < lines.length) {
+            const item = lines[index].match(/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/);
+            if (!item || /^\d/.test(item[1]) !== ordered) break;
+            items.push(`<li>${formatInlineMarkdown(item[2])}</li>`);
+            index += 1;
+          }
+          blocks.push(`<${listTag}>${items.join("")}</${listTag}>`);
+          continue;
+        }
+        const paragraphLines = [line.trim()];
+        index += 1;
+        while (index < lines.length && lines[index].trim() && !isMarkdownBlockStart(lines, index)) {
+          paragraphLines.push(lines[index].trim());
+          index += 1;
+        }
+        blocks.push(`<p>${paragraphLines.map(formatInlineMarkdown).join("<br>")}</p>`);
+      }
+      return blocks.join("");
+    }
     const bookviewAgentWelcome =
       "可以问我书架里有哪些书、分类主题、自己的阅读记录或下一本读什么。每次提问独立查询，不会沿用上一条问题；访客仅能查询访客可见书目。";
     function appendBookviewAgentMessage(role, content, bookSources = []) {
@@ -2579,13 +2745,15 @@
       avatar.textContent = role === "user" ? "我" : "书";
       const bubble = document.createElement("div");
       bubble.className = "bookview-agent-bubble";
-      const displayContent =
-        role === "assistant" &&
-        typeof content === "string" &&
-        content.includes("<｜｜DSML｜｜")
-          ? "书架助手暂时无法生成可读回答，请稍后重试。"
-          : content;
-      bubble.textContent = displayContent;
+      const hasAgentProtocol = role === "assistant" && containsAgentProtocol(content);
+      const displayContent = hasAgentProtocol
+        ? "书架助手暂时无法生成可读回答，请稍后重试。"
+        : content;
+      if (role === "assistant") {
+        bubble.innerHTML = formatAssistantMessage(displayContent);
+      } else {
+        bubble.textContent = content;
+      }
       article.append(avatar, bubble);
       if (role === "assistant" && bookSources.length) {
         const sourceList = document.createElement("div");
