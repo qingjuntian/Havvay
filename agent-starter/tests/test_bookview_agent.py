@@ -78,6 +78,405 @@ def test_bookview_agent_uses_only_fixed_read_capabilities(monkeypatch):
     assert "tools" not in calls[1]
 
 
+@pytest.mark.parametrize("final_output", ["tool_call", "dsml", "empty", "error"])
+def test_final_answer_protocol_or_empty_uses_grounded_safe_fallback(
+    monkeypatch, final_output
+):
+    config = SimpleNamespace(
+        name="openai",
+        api_key="test-key",
+        base_url="https://model.example/v1",
+        model="fake-model",
+        system_prompt="unused",
+    )
+    monkeypatch.setattr(bookview_agent, "resolve_model_provider", lambda: config)
+    calls = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="search-1",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments='{"query":"children novel","limit":5}',
+                            ),
+                        )
+                    ],
+                )
+            elif final_output == "error":
+                raise RuntimeError("private model response")
+            elif final_output == "tool_call":
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="unexpected-search",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments='{"query":"novel","limit":5}',
+                            ),
+                        )
+                    ],
+                )
+            elif final_output == "dsml":
+                message = SimpleNamespace(
+                    content=(
+                        "<｜｜DSML｜｜ calls>"
+                        '<｜｜DSML｜｜ invoke name="search_catalog">'
+                        '<｜｜DSML｜｜ parameter name="query" string="true">novel'
+                        "</｜｜DSML｜｜ parameter>"
+                        "</｜｜DSML｜｜ calls>"
+                    ),
+                    tool_calls=None,
+                )
+            else:
+                message = SimpleNamespace(content="  ", tool_calls=None)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=message)]
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    reads = []
+
+    def fake_read(capability, arguments, request_id, delegation):
+        reads.append((capability, arguments, request_id, delegation))
+        return [
+            {
+                "id": "book-novel",
+                "title": "A novel",
+                "categories": ["小说"],
+            }
+        ]
+
+    monkeypatch.setattr(bookview_agent, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(bookview_agent, "_read_bookview", fake_read)
+
+    result = bookview_agent.run_bookview_query(
+        "Find a children's novel", "request-123", "signed-context"
+    )
+
+    assert result == {
+        "response": bookview_agent._GENERIC_RESPONSE_FALLBACK,
+        "book_ids": ["book-novel"],
+    }
+    assert len(reads) == 1
+    assert "tools" not in calls[1]
+    assert "｜｜DSML｜｜" not in result["response"]
+
+
+def test_reading_history_uses_shared_synthesis_with_source_provenance(monkeypatch):
+    calls = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) > 1:
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="你已读完《海边的自然课》，并开始阅读《星星的孩子》。",
+                                tool_calls=None,
+                            )
+                        )
+                    ]
+                )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="history-1",
+                                    function=SimpleNamespace(
+                                        name="analyze_reading_history",
+                                        arguments='{"limit":20}',
+                                    ),
+                                )
+                            ],
+                        )
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    history = {
+        "total": 3,
+        "items": [
+            {
+                "book_id": "book-1",
+                "book_title": "海边的自然课",
+                "categories": ["科普", "自然"],
+                "event_type": "finished",
+                "occurred_on": "2025-03-14",
+            },
+            {
+                "book_id": "book-2",
+                "book_title": "星星的孩子",
+                "categories": ["小说"],
+                "event_type": "started",
+                "occurred_on": "2025-02-01",
+            },
+            {
+                "book_id": "book-1",
+                "book_title": "海边的自然课",
+                "categories": ["科普", "自然"],
+                "event_type": "started",
+                "occurred_on": "2025-02-20",
+            },
+        ],
+    }
+    reads = []
+
+    def fake_read(capability, arguments, request_id, delegation):
+        reads.append((capability, arguments, request_id, delegation))
+        return history
+
+    monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
+    monkeypatch.setattr(bookview_agent, "_read_bookview", fake_read)
+
+    result = bookview_agent.run_bookview_query(
+        "我读过哪几本书了？", "request-123", "signed-context"
+    )
+
+    assert result == {
+        "response": "你已读完《海边的自然课》，并开始阅读《星星的孩子》。",
+        "book_ids": ["book-1", "book-2"],
+    }
+    assert "|" not in result["response"]
+    assert reads == [
+        (
+            "analyze_reading_history",
+            {"limit": 20},
+            "request-123",
+            "signed-context",
+        )
+    ]
+    assert len(calls) == 2
+    payload = json.loads(calls[1]["messages"][-1]["content"].split("\n", 1)[1])
+    assert payload["sources"][0]["capability"] == "analyze_reading_history"
+    assert payload["sources"][0]["endpoint"] == bookview_agent._CAPABILITY_PATHS[
+        "analyze_reading_history"
+    ]
+    assert payload["sources"][0]["record_ids"] == ["book-1", "book-2"]
+    assert payload["sources"][0]["data"] == history
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<div class="answer">The books include</div>',
+        '{"books":["unsupported claim"]}',
+    ],
+)
+def test_common_presenter_replaces_markup_and_json_with_generic_fallback(content):
+    response = bookview_agent._present_agent_response(content)
+
+    assert response == bookview_agent._GENERIC_RESPONSE_FALLBACK
+    assert "<" not in response
+    assert "|" not in response
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "我们的书架上有很多珍贵的科普书。",
+        "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke",
+    ],
+)
+def test_initial_unusable_response_without_evidence_uses_safe_plain_fallback(
+    monkeypatch, content
+):
+    config = SimpleNamespace(
+        name="openai",
+        api_key="test-key",
+        base_url="https://model.example/v1",
+        model="fake-model",
+        system_prompt="unused",
+    )
+    monkeypatch.setattr(bookview_agent, "resolve_model_provider", lambda: config)
+
+    class FakeCompletions:
+        def create(self, **_kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=content, tool_calls=None)
+                    )
+                ]
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr(bookview_agent, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(
+        bookview_agent,
+        "_read_bookview",
+        lambda *_args: pytest.fail("No capability call was expected."),
+    )
+
+    result = bookview_agent.run_bookview_query(
+        "你好，请介绍一下你能做什么？", "request-123", "signed-context"
+    )
+
+    assert result == {
+        "response": bookview_agent._GENERIC_RESPONSE_FALLBACK,
+        "book_ids": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("capability", "result", "_expected"),
+    [
+        (
+            "search_catalog",
+            [
+                {
+                    "id": "book-1",
+                    "title": "海边的自然课",
+                    "authors": ["作者甲"],
+                    "categories": ["科普"],
+                }
+            ],
+            "《海边的自然课》",
+        ),
+        (
+            "analyze_collections",
+            {
+                "total_books": 4,
+                "categories": [{"name": "科普", "count": 2}],
+            },
+            "科普（2本）",
+        ),
+        (
+            "analyze_reading_history",
+            {
+                "total": 1,
+                "items": [
+                    {
+                        "book_id": "book-1",
+                        "book_title": "海边的自然课",
+                        "categories": ["科普"],
+                        "event_type": "finished",
+                        "occurred_on": "2025-03-14",
+                    }
+                ],
+            },
+            "已读完（2025-03-14）",
+        ),
+        (
+            "recommend_books",
+            {
+                "items": [
+                    {
+                        "id": "book-1",
+                        "title": "海边的自然课",
+                        "categories": ["科普"],
+                        "matching_categories": ["科普"],
+                    }
+                ]
+            },
+            "海边的自然课",
+        ),
+    ],
+)
+def test_each_capability_uses_common_grounded_synthesis(
+    monkeypatch, capability, result, _expected
+):
+    config = SimpleNamespace(
+        name="openai",
+        api_key="test-key",
+        base_url="https://model.example/v1",
+        model="fake-model",
+        system_prompt="unused",
+    )
+    monkeypatch.setattr(bookview_agent, "resolve_model_provider", lambda: config)
+    calls = []
+    arguments = {
+        "search_catalog": {"query": "science", "limit": 5},
+        "analyze_collections": {},
+        "analyze_reading_history": {"limit": 5},
+        "recommend_books": {"limit": 5},
+    }[capability]
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="capability-1",
+                            function=SimpleNamespace(
+                                name=capability,
+                                arguments=json.dumps(arguments),
+                            ),
+                        )
+                    ],
+                )
+            else:
+                message = SimpleNamespace(
+                    content="根据授权书架数据整理的统一回答。",
+                    tool_calls=None,
+                )
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    class FakeOpenAI:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr(bookview_agent, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(
+        bookview_agent,
+        "_read_bookview",
+        lambda *_args: result,
+    )
+
+    answer = bookview_agent.run_bookview_query(
+        "请总结一下查询结果", "request-123", "signed-context"
+    )
+
+    assert answer["response"] == "根据授权书架数据整理的统一回答。"
+    assert answer["book_ids"] == bookview_agent._book_ids(capability, result)
+    assert "tools" not in calls[1]
+    evidence = json.loads(calls[1]["messages"][-1]["content"].split("\n", 1)[1])
+    assert evidence["sources"] == [
+        {
+            "capability": capability,
+            "endpoint": bookview_agent._CAPABILITY_PATHS[capability],
+            "record_ids": bookview_agent._book_ids(capability, result),
+            "data": result,
+        }
+    ]
+
+
+def test_common_response_presenter_converts_markdown_table_to_plain_list():
+    response = bookview_agent._present_agent_response(
+        "查询结果：\n| 书名 | 分类 | 阅读情况 |\n|---|---|---|\n"
+        "| 海边的自然课 | 科普 | 已读完（2025-03-14）|"
+    )
+
+    assert response == (
+        "查询结果：\n- 书名：海边的自然课；分类：科普；"
+        "阅读情况：已读完（2025-03-14）"
+    )
+    assert "|" not in response
+
+
 def test_bookview_agent_parses_dsml_calls_instead_of_returning_protocol(monkeypatch):
     config = SimpleNamespace(
         name="openai",
@@ -150,7 +549,17 @@ def test_bookview_agent_parses_dsml_calls_instead_of_returning_protocol(monkeypa
         {"query": "科技", "limit": 20},
         {"query": "百科", "limit": 20},
     ]
-    assert len(completions[1]["messages"][-3]["tool_calls"]) == 2
+    evidence = json.loads(
+        completions[1]["messages"][-1]["content"].split("\n", 1)[1]
+    )
+    assert [source["capability"] for source in evidence["sources"]] == [
+        "search_catalog",
+        "search_catalog",
+    ]
+    assert [source["record_ids"] for source in evidence["sources"]] == [
+        ["book-科技"],
+        ["book-百科"],
+    ]
     assert "｜｜DSML｜｜" not in result["response"]
 
 
@@ -245,27 +654,28 @@ def test_popular_science_query_semantically_selects_authorized_categories(
     class FakeCompletions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            prompt_data = json.loads(kwargs["messages"][1]["content"])
-            assert prompt_data["question"] == "我们家有哪些科普书？"
-            assert prompt_data["available_categories"] == [
-                "科普",
-                "科技",
-                "百科",
-                "小说",
-            ]
-            assert "response_format" not in kwargs
+            if len(calls) == 1:
+                prompt_data = json.loads(kwargs["messages"][1]["content"])
+                assert prompt_data["question"] == "我们家有哪些科普书？"
+                assert prompt_data["available_categories"] == [
+                    "科普",
+                    "科技",
+                    "百科",
+                    "小说",
+                ]
+                content = json.dumps(
+                    {
+                        "categories": ["科技", "百科", "科普"],
+                        "clarifying_question": "",
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                content = "根据书架分类查询，找到相关科普书。"
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
-                        message=SimpleNamespace(
-                            content=json.dumps(
-                                {
-                                    "categories": ["科技", "百科", "科普"],
-                                    "clarifying_question": "",
-                                },
-                                ensure_ascii=False,
-                            )
-                        )
+                        message=SimpleNamespace(content=content, tool_calls=None)
                     )
                 ]
             )
@@ -295,33 +705,39 @@ def test_popular_science_query_semantically_selects_authorized_categories(
     ]
     assert all(entry[2:] == ("request-123", "signed-context") for entry in reads)
     assert result["book_ids"] == ["book-tech", "book-science", "book-encyclopedia"]
-    assert "我将你的描述理解为书架中的这些相关分类：科技、百科、科普。" in result[
-        "response"
-    ]
-    assert "\n科技\n" in result["response"]
-    assert "\n百科\n" in result["response"]
-    assert result["response"].count("《身边的科学》") == 1
-    assert "分类：科技、科普" in result["response"]
-    assert "落在我身上的雨" not in result["response"]
-    assert "小说" not in result["response"]
-    assert len(calls) == 1
+    assert result["response"] == "根据书架分类查询，找到相关科普书。"
+    assert len(calls) == 2
+    evidence = json.loads(calls[1]["messages"][-1]["content"].split("\n", 1)[1])
+    assert evidence["context"]["selected_categories"] == ["科技", "百科", "科普"]
+    source_data = [source["data"] for source in evidence["sources"]]
+    assert sum(len(items) for items in source_data[1:]) == 3
+    assert all(
+        book["title"] != "落在我身上的雨"
+        for records in source_data[1:]
+        for book in records
+    )
+    assert result["response"] != bookview_agent._GENERIC_RESPONSE_FALLBACK
 
 
 def test_child_novel_query_returns_grounded_category_results_without_age_claim(
     monkeypatch,
 ):
+    calls = []
+
     class FakeCompletions:
         def create(self, **kwargs):
-            prompt_data = json.loads(kwargs["messages"][1]["content"])
-            assert prompt_data["question"] == "我家有哪些适合孩子读的小说"
-            assert prompt_data["available_categories"] == ["小说", "自传"]
-            assert "response_format" not in kwargs
+            calls.append(kwargs)
+            if len(calls) == 1:
+                prompt_data = json.loads(kwargs["messages"][1]["content"])
+                assert prompt_data["question"] == "我家有哪些适合孩子读的小说"
+                assert prompt_data["available_categories"] == ["小说", "自传"]
+                content = '{"categories":["小说"],"clarifying_question":""}'
+            else:
+                content = "小说类有《星河边的孩子》；书目没有适读年龄信息。"
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
-                        message=SimpleNamespace(
-                            content='{"categories":["小说"],"clarifying_question":""}'
-                        )
+                        message=SimpleNamespace(content=content, tool_calls=None)
                     )
                 ]
             )
@@ -364,12 +780,8 @@ def test_child_novel_query_returns_grounded_category_results_without_age_claim(
     )
 
     assert result["book_ids"] == ["book-novel"]
-    assert "小说" in result["response"]
-    assert "星河边的孩子" in result["response"]
-    assert "书目未提供适读年龄信息，因此我不能确认这些书是否适合孩子阅读。" in result[
-        "response"
-    ]
-    assert "童年往事" not in result["response"]
+    assert result["response"] == "小说类有《星河边的孩子》；书目没有适读年龄信息。"
+    assert len(calls) == 2
     assert [entry[1] for entry in reads[1:]] == [
         {"query": "", "category": "小说", "limit": 20}
     ]
@@ -386,12 +798,20 @@ def test_child_novel_query_returns_grounded_category_results_without_age_claim(
 def test_category_query_clarifies_instead_of_searching_invalid_model_output(
     monkeypatch, model_content
 ):
+    calls = []
+
     class FakeCompletions:
-        def create(self, **_kwargs):
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            content = (
+                model_content
+                if len(calls) == 1
+                else "无法确认对应分类，请具体说明想找哪类书。"
+            )
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
-                        message=SimpleNamespace(content=model_content)
+                        message=SimpleNamespace(content=content, tool_calls=None)
                     )
                 ]
             )
@@ -413,15 +833,29 @@ def test_category_query_clarifies_instead_of_searching_invalid_model_output(
     )
 
     assert result == {
-        "response": "我没能把你的描述对应到书架现有分类。你想找哪类书？",
+        "response": "无法确认对应分类，请具体说明想找哪类书。",
         "book_ids": [],
     }
     assert reads == ["analyze_collections"]
+    assert len(calls) == 2
 
 
 def test_category_query_can_ask_for_clarification(monkeypatch):
+    calls = []
+
     class FakeCompletions:
-        def create(self, **_kwargs):
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) > 1:
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="你想找哪类书？", tool_calls=None
+                            )
+                        )
+                    ]
+                )
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
@@ -456,11 +890,31 @@ def test_category_query_can_ask_for_clarification(monkeypatch):
 
     assert result == {"response": "你想找哪类书？", "book_ids": []}
     assert reads == ["analyze_collections"]
+    assert len(calls) == 2
 
 
-def test_category_query_with_no_visible_categories_returns_readable_empty_result(
+def test_category_query_with_no_visible_categories_uses_common_synthesis(
     monkeypatch,
 ):
+    calls = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="当前书架没有可用于筛选的分类。",
+                            tool_calls=None,
+                        )
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
     monkeypatch.setattr(
         bookview_agent,
         "_read_bookview",
@@ -469,9 +923,7 @@ def test_category_query_with_no_visible_categories_returns_readable_empty_result
         else pytest.fail("No category search should run without visible categories."),
     )
     monkeypatch.setattr(
-        bookview_agent,
-        "_model_client",
-        lambda: pytest.fail("No model call should run without visible categories."),
+        bookview_agent, "_model_client", lambda: (fake_client, "model")
     )
 
     result = bookview_agent.run_bookview_query(
@@ -482,6 +934,7 @@ def test_category_query_with_no_visible_categories_returns_readable_empty_result
         "response": "当前书架没有可用于筛选的分类。",
         "book_ids": [],
     }
+    assert len(calls) == 1
 
 
 def test_bookview_read_forwards_service_and_delegation_credentials(monkeypatch):
