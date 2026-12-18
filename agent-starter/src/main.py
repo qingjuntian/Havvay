@@ -217,18 +217,27 @@ async def bookview_query(
         )
     except BookviewAgentError as exc:
         logger.warning(
-            "bookview_query_failed request_id=%s error_type=%s",
+            "bookview_query_failed request_id=%s error_type=%s error_code=%s stage=%s",
             request_id,
             type(exc).__name__,
+            exc.error_code,
+            exc.stage,
         )
         raise HTTPException(
-            status_code=502, detail="Bookview Agent dependency failed."
+            status_code=502,
+            detail="Bookview Agent dependency failed.",
+            headers={
+                "X-Bookview-Agent-Error-Code": exc.error_code,
+                "X-Bookview-Agent-Stage": exc.stage,
+            },
         ) from exc
     except Exception as exc:
         logger.error(
-            "bookview_query_failed request_id=%s error_type=%s",
+            "bookview_query_failed request_id=%s error_type=%s error_code=%s stage=%s",
             request_id,
             type(exc).__name__,
+            "UNEXPECTED_AGENT_ERROR",
+            "request",
         )
         raise HTTPException(
             status_code=502, detail="Bookview Agent request failed."
