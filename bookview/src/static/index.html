@@ -2579,7 +2579,13 @@
       avatar.textContent = role === "user" ? "我" : "书";
       const bubble = document.createElement("div");
       bubble.className = "bookview-agent-bubble";
-      bubble.textContent = content;
+      const displayContent =
+        role === "assistant" &&
+        typeof content === "string" &&
+        content.includes("<｜｜DSML｜｜")
+          ? "书架助手暂时无法生成可读回答，请稍后重试。"
+          : content;
+      bubble.textContent = displayContent;
       article.append(avatar, bubble);
       if (role === "assistant" && bookSources.length) {
         const sourceList = document.createElement("div");

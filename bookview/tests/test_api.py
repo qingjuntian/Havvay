@@ -2082,6 +2082,55 @@ def test_agent_search_uses_signed_guest_visibility_and_ignores_member_header(
     assert [item["id"] for item in response.json()] == [visible_book["id"]]
 
 
+def test_agent_category_search_matches_exact_categories_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("BOOKVIEW_DATABASE_PATH", str(tmp_path / "bookview.sqlite3"))
+    books = [
+        {
+            "title": "身边的科学",
+            "categories": ["科普"],
+            "description": "给孩子的自然科学读物。",
+        },
+        {
+            "title": "科技与社会",
+            "categories": ["科技"],
+            "description": "科技发展史。",
+        },
+        {
+            "title": "百科全书",
+            "categories": ["百科"],
+            "description": "百科工具书。",
+        },
+        {
+            "title": "命悬一线：ICU生死录",
+            "categories": ["自传"],
+            "description": "医疗纪实。",
+        },
+    ]
+    with TestClient(app) as client:
+        expected = store.create_book(
+            main_module._database_path(),
+            {
+                **books[0],
+                "authors": ["科学编辑部"],
+                "sharing_level": "family",
+            },
+        )
+        for book in books[1:]:
+            store.create_book(
+                main_module._database_path(),
+                {**book, "authors": ["作者"], "sharing_level": "family"},
+            )
+        response = client.get(
+            "/api/internal/catalog/search",
+            params={"category": "科普"},
+            headers=_agent_read_headers(monkeypatch),
+        )
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()] == [expected["id"]]
+    assert response.json()[0]["categories"] == ["科普"]
+
+
 def test_agent_reading_history_is_self_only_and_recommendations_are_visible(
     monkeypatch, tmp_path
 ):
