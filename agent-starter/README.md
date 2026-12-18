@@ -199,6 +199,31 @@ curl -X POST http://localhost:8000/query \
   -d '{"prompt":"Hello","session_id":"demo"}'
 ```
 
+### Bookview integration
+
+The existing Agent Service exposes a separate stateless endpoint for authenticated
+Bookview requests:
+
+```text
+POST /bookview/query
+Authorization: Bearer <BOOKVIEW_AGENT_SERVICE_TOKEN>
+X-Bookview-Delegation: <short-lived Bookview-signed capability>
+X-Request-ID: <Bookview request ID>
+```
+
+Only the existing Bookview allowlist is available: catalog search, visible
+collection statistics, the requesting member's own reading history, and
+collection-based recommendations. The dedicated path does not use generic
+query tools, conversation memory, long-term memory, or Qdrant. It calls fixed
+Bookview GET routes with `BOOKVIEW_AGENT_TOKEN`; it does not accept a URL,
+member ID, or SQL from the caller.
+
+Configure `BOOKVIEW_AGENT_SERVICE_TOKEN` to match Bookview's outbound service
+credential, `BOOKVIEW_AGENT_TOKEN` to match Bookview's Agent-read credential,
+and `BOOKVIEW_BASE_URL` to the Bookview service root. The two tokens must be
+different random secrets of at least 32 bytes. Bookview signs and validates the
+delegated principal; the Agent only forwards that capability and request ID.
+
 Coordinated query:
 
 ```bash
@@ -442,6 +467,7 @@ provider's current prices and adjust the profiles in
 
 - `src/main.py` - FastAPI health, query, SSE, and background-task endpoints
 - `src/agent.py` - RAG context, memory, provider calls, usage, and response cache
+- `src/bookview_agent.py` - stateless Bookview-only read capabilities
 - `src/planner.py` - deterministic planner and tool/agent executor
 - `src/multi_agent.py` - experimental worker-message coordinator and ordered result aggregator
 - `src/task_queue.py` - in-process task queue and event subscriptions

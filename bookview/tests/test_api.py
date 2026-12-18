@@ -3,6 +3,7 @@ import base64
 import logging
 import sqlite3
 from datetime import date
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -11,6 +12,12 @@ from fastapi.testclient import TestClient
 
 from src.main import app, require_reader, require_user
 from src import store
+from src.agent_security import (
+    AGENT_READ_SCOPES,
+    DelegationError,
+    issue_principal_capability,
+    verify_principal_capability,
+)
 import src.main as main_module
 from src.logging_config import JsonLogFormatter
 
@@ -26,6 +33,17 @@ def _authenticated_client(monkeypatch, tmp_path):
     app.dependency_overrides[require_user] = lambda: user
     app.dependency_overrides[require_reader] = lambda: {**user, "guest": False}
     return TestClient(app, base_url="https://testserver")
+
+
+def _agent_read_headers(monkeypatch, request_id="agent-request-123", member_id="reader-1", is_guest=False):
+    monkeypatch.setenv("BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32)
+    monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", "agent-secret-" + "x" * 32)
+    token = issue_principal_capability(member_id, is_guest, request_id)
+    return {
+        "Authorization": "Bearer " + "agent-secret-" + "x" * 32,
+        "X-Bookview-Delegation": token,
+        "X-Request-ID": request_id,
+    }
 
 
 def test_request_logs_include_request_id_without_logging_query_values(
@@ -65,6 +83,22 @@ def test_valid_incoming_request_id_is_propagated(monkeypatch, tmp_path):
 
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] == request_id
+
+
+def test_agent_principal_capability_is_signed_scoped_and_request_bound(monkeypatch):
+    monkeypatch.setenv("BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32)
+    token = issue_principal_capability("reader-1", False, "request-1")
+
+    principal = verify_principal_capability(token, "request-1", "catalog:search")
+
+    assert principal["member_id"] == "reader-1"
+    assert principal["is_guest"] is False
+    with pytest.raises(DelegationError):
+        verify_principal_capability(token, "request-2", "catalog:search")
+    with pytest.raises(DelegationError):
+        verify_principal_capability(token, "request-1", "books:write")
+    with pytest.raises(DelegationError):
+        verify_principal_capability(token[:-1] + ("A" if token[-1] != "A" else "B"), "request-1", "catalog:search")
 
 
 def test_health_check_returns_request_id_without_request_log(
@@ -1995,15 +2029,306 @@ def test_agent_search_requires_configured_bearer_token(monkeypatch, tmp_path):
     monkeypatch.setenv("BOOKVIEW_DATABASE_PATH", str(tmp_path / "bookview.sqlite3"))
     token = "agent-secret-" + "x" * 32
     monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", token)
+    monkeypatch.setenv("BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32)
+    request_id = "agent-search-test"
+    delegation = issue_principal_capability("reader-1", False, request_id)
     with TestClient(app) as client:
         unauthorized = client.get("/api/internal/catalog/search")
-        authorized = client.get(
+        missing_delegation = client.get(
             "/api/internal/catalog/search",
             headers={"Authorization": f"Bearer {token}"},
         )
+        authorized = client.get(
+            "/api/internal/catalog/search",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Bookview-Delegation": delegation,
+                "X-Request-ID": request_id,
+            },
+        )
 
     assert unauthorized.status_code == 401
+    assert missing_delegation.status_code == 401
     assert authorized.status_code == 200
+
+
+def test_agent_search_uses_signed_guest_visibility_and_ignores_member_header(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("BOOKVIEW_DATABASE_PATH", str(tmp_path / "bookview.sqlite3"))
+    guest = {
+        "title": "Shared Guest Book",
+        "authors": ["Author"],
+        "categories": ["Fiction"],
+        "description": "",
+        "sharing_level": "guest",
+    }
+    family = {**guest, "title": "Family Only Book", "sharing_level": "family"}
+    with TestClient(app) as client:
+        visible_book = store.create_book(main_module._database_path(), guest)
+        store.create_book(main_module._database_path(), family)
+        headers = _agent_read_headers(
+            monkeypatch,
+            request_id="guest-search-request",
+            member_id="guest",
+            is_guest=True,
+        )
+        response = client.get(
+            "/api/internal/catalog/search",
+            headers={**headers, "X-Member-ID": "attacker-selected-member"},
+        )
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()] == [visible_book["id"]]
+
+
+def test_agent_reading_history_is_self_only_and_recommendations_are_visible(
+    monkeypatch, tmp_path
+):
+    database_path = tmp_path / "bookview.sqlite3"
+    store.initialize_store(database_path)
+    own_book = store.create_book(
+        database_path,
+        {
+            "title": "Member's own book",
+            "authors": ["Author"],
+            "categories": ["Science"],
+            "description": "",
+            "sharing_level": "family",
+        },
+    )
+    guest_candidate = store.create_book(
+        database_path,
+        {
+            "title": "Guest science book",
+            "authors": ["Author"],
+            "categories": ["Science"],
+            "description": "",
+            "sharing_level": "guest",
+        },
+    )
+    family_candidate = store.create_book(
+        database_path,
+        {
+            "title": "Family science book",
+            "authors": ["Author"],
+            "categories": ["Science"],
+            "description": "",
+            "sharing_level": "family",
+        },
+    )
+    store.create_reading_footprint(
+        database_path,
+        own_book["id"],
+        "member-1",
+        "Reader",
+        {
+            "event_type": "finished",
+            "occurred_on": "2026-01-01",
+            "reflection": "Private reading note",
+            "sharing_level": "self",
+        },
+    )
+    store.create_reading_footprint(
+        database_path,
+        guest_candidate["id"],
+        "member-2",
+        "Other Reader",
+        {
+            "event_type": "finished",
+            "occurred_on": "2026-01-02",
+            "reflection": "Other member note",
+            "sharing_level": "family",
+        },
+    )
+
+    history = store.list_member_reading_history(database_path, "member-1")
+    member_recommendations = store.recommendation_candidates(
+        database_path, member_id="member-1"
+    )
+    guest_recommendations = store.recommendation_candidates(
+        database_path, is_guest=True
+    )
+
+    assert history["total"] == 1
+    assert history["items"][0]["reflection"] == "Private reading note"
+    assert {item["id"] for item in member_recommendations["items"]} == {
+        guest_candidate["id"],
+        family_candidate["id"],
+    }
+    assert [item["id"] for item in guest_recommendations["items"]] == [
+        guest_candidate["id"]
+    ]
+    assert store.list_member_reading_history(database_path, "guest") == {
+        "items": [],
+        "total": 0,
+    }
+
+
+def test_bookview_query_uses_session_principal_and_revalidates_sources(
+    monkeypatch, tmp_path, caplog
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    member = {
+        "sub": "authentik-user",
+        "email": "reader@example.com",
+        "name": "Reader",
+        "guest": False,
+    }
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        main_module.require_agent_query_reader,
+        lambda: member,
+    )
+    monkeypatch.setattr(
+        store,
+        "register_member",
+        lambda *_args, **_kwargs: pytest.fail(
+            "The Bookview Agent query path must not write member records."
+        ),
+    )
+    monkeypatch.setenv("BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32)
+    caplog.set_level(logging.INFO, logger="bookview")
+    captured = {}
+
+    async def fake_agent(prompt, request_id, delegation):
+        captured.update(
+            prompt=prompt,
+            request_id=request_id,
+            principal=verify_principal_capability(
+                delegation, request_id, "catalog:search"
+            ),
+        )
+        return {"response": "A grounded answer.", "book_ids": [captured["book_id"]]}
+
+    with client:
+        book = store.create_book(
+            main_module._database_path(),
+            {
+                "title": "Authorized source",
+                "authors": ["Author"],
+                "categories": [],
+                "description": "",
+                "sharing_level": "family",
+            },
+        )
+        captured["book_id"] = book["id"]
+        monkeypatch.setattr(main_module, "_call_agent_service", fake_agent)
+        response = client.post(
+            "/api/agent/query",
+            json={"prompt": "Analyze private reflection do-not-log-this"},
+            headers={
+                "X-Request-ID": "bookview-agent-request",
+                "X-Member-ID": "untrusted-member",
+            },
+        )
+        spoofed_body = client.post(
+            "/api/agent/query",
+            json={
+                "prompt": "Analyze private reflection do-not-log-this",
+                "member_id": "untrusted-member",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == "bookview-agent-request"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {
+        "response": "A grounded answer.",
+        "sources": [{"id": book["id"], "title": "Authorized source", "authors": ["Author"]}],
+    }
+    assert captured["principal"] == {
+        "member_id": "authentik-user",
+        "is_guest": False,
+        "scope": list(AGENT_READ_SCOPES),
+    }
+    assert captured["prompt"] == "Analyze private reflection do-not-log-this"
+    assert "do-not-log-this" not in "\n".join(
+        record.getMessage() for record in caplog.records
+    )
+    assert spoofed_body.status_code == 422
+
+
+def test_agent_query_identity_validation_does_not_register_or_write_members(
+    monkeypatch,
+):
+    monkeypatch.setenv("BOOKVIEW_OIDC_ALLOWED_USERS", "reader@example.com")
+    monkeypatch.setattr(
+        store,
+        "register_member",
+        lambda *_args, **_kwargs: pytest.fail(
+            "The Bookview Agent query dependency must not register members."
+        ),
+    )
+    request = SimpleNamespace(
+        session={
+            "user": {
+                "sub": "authentik-user",
+                "email": "Reader@Example.com",
+                "name": "Reader",
+            }
+        }
+    )
+
+    user = main_module.require_agent_query_reader(request)
+
+    assert user == {
+        "sub": "authentik-user",
+        "email": "Reader@Example.com",
+        "name": "Reader",
+        "guest": False,
+    }
+
+
+def test_bookview_to_agent_request_uses_a_separate_service_credential(
+    monkeypatch,
+):
+    service_token = "bookview-agent-service-" + "x" * 32
+    read_token = "bookview-agent-read-" + "y" * 32
+    monkeypatch.setenv("BOOKVIEW_AGENT_SERVICE_URL", "http://agent-service:8000")
+    monkeypatch.setenv("BOOKVIEW_AGENT_SERVICE_TOKEN", service_token)
+    monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", read_token)
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"response": "Answer", "book_ids": []}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["follow_redirects"] = kwargs["follow_redirects"]
+            captured["trust_env"] = kwargs["trust_env"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, *, json, headers):
+            captured.update(url=url, body=json, headers=headers)
+            return FakeResponse()
+
+    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeClient)
+    result = asyncio.run(
+        main_module._call_agent_service(
+            "private prompt", "request-123", "signed-capability"
+        )
+    )
+
+    assert result == {"response": "Answer", "book_ids": []}
+    assert captured["url"] == "http://agent-service:8000/bookview/query"
+    assert captured["body"] == {"prompt": "private prompt"}
+    assert captured["headers"] == {
+        "Authorization": f"Bearer {service_token}",
+        "X-Bookview-Delegation": "signed-capability",
+        "X-Request-ID": "request-123",
+    }
+    assert captured["follow_redirects"] is False
+    assert captured["trust_env"] is False
 
 
 def test_agent_query_logs_success_and_failure_without_sensitive_values(
@@ -2012,13 +2337,21 @@ def test_agent_query_logs_success_and_failure_without_sensitive_values(
     client = _authenticated_client(monkeypatch, tmp_path)
     token = "private-agent-token-" + "x" * 32
     monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", token)
+    monkeypatch.setenv("BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32)
     caplog.set_level(logging.INFO, logger="bookview")
 
     with client:
+        request_id = "agent-log-success"
         success = client.get(
             "/api/internal/catalog/search",
             params={"query": "private-agent-question"},
-            headers={"Authorization": f"Bearer {token}"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Bookview-Delegation": issue_principal_capability(
+                    "reader-1", False, request_id
+                ),
+                "X-Request-ID": request_id,
+            },
         )
     assert success.status_code == 200
     assert any(
@@ -2038,10 +2371,16 @@ def test_agent_query_logs_success_and_failure_without_sensitive_values(
         failure = failing_client.get(
             "/api/internal/catalog/search",
             params={"query": "private-agent-question"},
-            headers={"Authorization": f"Bearer {token}"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Bookview-Delegation": issue_principal_capability(
+                    "reader-1", False, "agent-log-failure"
+                ),
+                "X-Request-ID": "agent-log-failure",
+            },
         )
 
-    assert failure.status_code == 500
+    assert failure.status_code == 502
     failure_event = next(
         record
         for record in caplog.records

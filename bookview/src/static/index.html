@@ -392,6 +392,44 @@
     .statistics-toolbar label { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; }
     .statistics-year { width: auto; min-width: 100px; padding: 7px 10px; }
     .statistics-note { margin: 0 0 16px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .bookview-agent-chat {
+      position: fixed; right: 26px; bottom: 92px; z-index: 12; display: flex;
+      width: min(410px, calc(100vw - 32px)); height: min(690px, calc(100dvh - 120px));
+      max-height: min(690px, calc(100dvh - 120px)); flex-direction: column; overflow: hidden;
+      color: var(--ink); background: var(--card); border: 1px solid var(--line);
+      border-radius: 14px; box-shadow: 0 20px 70px rgba(20,32,24,.2);
+      opacity: 0; transform: translateY(18px) scale(.98); pointer-events: none;
+      transition: opacity .2s ease, transform .2s ease;
+    }
+    .bookview-agent-chat.open { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }
+    .bookview-agent-chat-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 15px 17px; border-bottom: 1px solid var(--line); }
+    .bookview-agent-chat-heading h2 { margin: 0; color: var(--green-dark); font: 500 17px Georgia, "Noto Serif SC", serif; }
+    .bookview-agent-chat-heading p { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
+    .bookview-agent-chat-actions { display: flex; align-items: center; gap: 6px; }
+    .bookview-agent-chat-actions .close-btn { flex: 0 0 auto; }
+    .bookview-agent-messages { display: grid; flex: 1 1 auto; align-content: start; gap: 13px; min-height: 0; padding: 17px; overflow-y: auto; background: linear-gradient(180deg, var(--paper), var(--card)); }
+    .bookview-agent-message { display: flex; align-items: flex-start; gap: 9px; max-width: 92%; }
+    .bookview-agent-message.user { justify-self: end; flex-direction: row-reverse; }
+    .bookview-agent-avatar { display: grid; width: 28px; height: 28px; flex: 0 0 auto; place-items: center; color: white; background: var(--green); border-radius: 50%; font-size: 11px; }
+    .bookview-agent-message.user .bookview-agent-avatar { color: var(--green-dark); background: var(--line); }
+    .bookview-agent-bubble { min-width: 0; padding: 10px 12px; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 3px 12px 12px 12px; font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .bookview-agent-message.user .bookview-agent-bubble { color: var(--card); background: var(--green-dark); border-color: var(--green-dark); border-radius: 12px 3px 12px 12px; }
+    .bookview-agent-message.error .bookview-agent-bubble { color: #93483e; background: #fff5f2; border-color: #efd7d2; }
+    .bookview-agent-sources { display: grid; gap: 6px; margin-top: 10px; }
+    .bookview-agent-sources strong { font-size: 11px; }
+    .bookview-agent-source { padding: 7px 9px; color: var(--green-dark); background: var(--card); border: 1px solid var(--line); border-radius: 8px; text-align: left; cursor: pointer; }
+    .bookview-agent-source:hover { border-color: var(--green); }
+    .bookview-agent-form { display: flex; align-items: flex-end; gap: 9px; padding: 12px 15px; border-top: 1px solid var(--line); }
+    .bookview-agent-prompt { box-sizing: border-box; min-height: 42px; max-height: 120px; flex: 1; resize: vertical; }
+    .bookview-agent-form .primary-btn { min-height: 42px; white-space: nowrap; }
+    .bookview-agent-form .primary-btn:disabled { opacity: .55; cursor: wait; }
+    .bookview-agent-status { padding: 0 15px 12px; color: var(--muted); font-size: 10px; }
+    .bookview-agent-launcher { position: fixed; right: 26px; bottom: 24px; z-index: 11; display: flex; min-width: 178px; height: 58px; align-items: center; gap: 10px; padding: 8px 14px 8px 10px; color: white; background: linear-gradient(135deg, var(--green), var(--green-dark)); border: 1px solid rgba(255,255,255,.28); border-radius: 29px; box-shadow: 0 10px 30px rgba(20,32,24,.22); transition: transform .18s ease, box-shadow .18s ease; }
+    .bookview-agent-launcher:hover { transform: translateY(-2px); box-shadow: 0 14px 36px rgba(20,32,24,.3); }
+    .bookview-agent-launcher-icon { display: grid; width: 38px; height: 38px; flex: 0 0 auto; place-items: center; color: var(--green-dark); background: var(--card); border-radius: 50%; font-size: 20px; }
+    .bookview-agent-launcher-copy { display: grid; gap: 2px; text-align: left; }
+    .bookview-agent-launcher-copy strong { font-size: 12px; }
+    .bookview-agent-launcher-copy small { color: rgba(255,255,255,.78); font-size: 9px; }
     .annual-statistics-list { display: grid; gap: 12px; }
     .annual-statistics-member { padding: 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--card); }
     .annual-statistics-member h3 { margin: 0 0 11px; font-size: 14px; }
@@ -731,6 +769,13 @@
       .reading-footprints-drawer { width: min(460px, 100vw); border-radius: 0; }
       .statistics-drawer { width: 100vw; border-radius: 0; }
       .statistics-content { padding: 16px; }
+      .bookview-agent-launcher { right: 12px; bottom: 12px; min-width: 0; width: 52px; height: 52px; padding: 7px; border-radius: 50%; }
+      .bookview-agent-launcher-copy { display: none; }
+      .bookview-agent-launcher-icon { width: 36px; height: 36px; }
+      .bookview-agent-chat { right: 8px; bottom: 72px; width: calc(100vw - 16px); height: calc(100dvh - 84px); max-height: calc(100dvh - 84px); border-radius: 10px; }
+      .bookview-agent-messages { padding: 13px; }
+      .bookview-agent-form { padding: 11px 13px; }
+      .bookview-agent-chat-heading { padding: 13px; }
       .annual-statistics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .category-chart-row { grid-template-columns: minmax(72px, 110px) minmax(30px, 1fr) 24px; gap: 7px; }
       .popular-books-grid { grid-template-columns: 1fr; }
@@ -911,6 +956,30 @@
           </section>
         </div>
       </dialog>
+      <section id="agent-chat-panel" class="bookview-agent-chat" aria-labelledby="agent-chat-title" aria-hidden="true" inert>
+        <div class="bookview-agent-chat-heading">
+          <div><h2 id="agent-chat-title">问问书架</h2><p>书目检索与阅读分析</p></div>
+          <div class="bookview-agent-chat-actions">
+            <button id="clear-agent-chat" class="secondary-btn" type="button">清空</button>
+            <button id="close-agent-chat" class="close-btn" type="button" aria-label="关闭书架问答">×</button>
+          </div>
+        </div>
+        <div id="agent-chat-messages" class="bookview-agent-messages" role="log" aria-live="polite" aria-relevant="additions">
+          <article class="bookview-agent-message assistant">
+            <span class="bookview-agent-avatar" aria-hidden="true">书</span>
+            <div class="bookview-agent-bubble">可以问我书架里有哪些书、分类主题、自己的阅读记录或下一本读什么。每次提问独立查询，不会沿用上一条问题；访客仅能查询访客可见书目。</div>
+          </article>
+        </div>
+        <form id="agent-query-form" class="bookview-agent-form">
+          <textarea id="agent-query-prompt" class="text-field bookview-agent-prompt" maxlength="1000" required aria-label="输入你想了解的书架问题" placeholder="例如：我们家有哪些适合初读科普的书？"></textarea>
+          <button id="agent-query-submit" class="primary-btn" type="submit">发送</button>
+        </form>
+        <div id="agent-chat-status" class="bookview-agent-status" aria-live="polite">书架问答 · 只读</div>
+      </section>
+      <button id="open-agent-query" class="bookview-agent-launcher" type="button" aria-controls="agent-chat-panel" aria-expanded="false" aria-label="打开问问书架">
+        <span class="bookview-agent-launcher-icon" aria-hidden="true">✦</span>
+        <span class="bookview-agent-launcher-copy"><strong>问问书架</strong><small>查书与阅读记录</small></span>
+      </button>
       <dialog id="story-discussion-dialog" class="discussion-dialog" aria-labelledby="story-discussion-title">
         <div class="story-drawer-head">
           <strong id="story-discussion-title">故事讨论</strong>
@@ -2498,6 +2567,102 @@
       byId("delete-book-dialog").showModal();
       byId("confirm-delete-book").focus();
     }
+    const bookviewAgentWelcome =
+      "可以问我书架里有哪些书、分类主题、自己的阅读记录或下一本读什么。每次提问独立查询，不会沿用上一条问题；访客仅能查询访客可见书目。";
+    function appendBookviewAgentMessage(role, content, bookSources = []) {
+      const messages = byId("agent-chat-messages");
+      const article = document.createElement("article");
+      article.className = `bookview-agent-message ${role}`;
+      const avatar = document.createElement("span");
+      avatar.className = "bookview-agent-avatar";
+      avatar.setAttribute("aria-hidden", "true");
+      avatar.textContent = role === "user" ? "我" : "书";
+      const bubble = document.createElement("div");
+      bubble.className = "bookview-agent-bubble";
+      bubble.textContent = content;
+      article.append(avatar, bubble);
+      if (role === "assistant" && bookSources.length) {
+        const sourceList = document.createElement("div");
+        sourceList.className = "bookview-agent-sources";
+        const heading = document.createElement("strong");
+        heading.textContent = "书架来源";
+        sourceList.append(heading);
+        for (const source of bookSources) {
+          if (!source || typeof source.id !== "string" || typeof source.title !== "string") continue;
+          const button = document.createElement("button");
+          button.className = "bookview-agent-source";
+          button.type = "button";
+          button.textContent = [
+            source.title,
+            Array.isArray(source.authors) && source.authors.length
+              ? `· ${source.authors.join("、")}`
+              : "",
+          ].filter(Boolean).join(" ");
+          button.addEventListener("click", async () => {
+            setBookviewAgentOpen(false);
+            await openBook(source.id);
+          });
+          sourceList.append(button);
+        }
+        if (sourceList.childElementCount > 1) bubble.append(sourceList);
+      }
+      messages.append(article);
+      messages.scrollTop = messages.scrollHeight;
+    }
+    function resetBookviewAgentChat() {
+      byId("agent-chat-messages").replaceChildren();
+      appendBookviewAgentMessage("assistant", bookviewAgentWelcome);
+      byId("agent-query-prompt").value = "";
+      byId("agent-chat-status").textContent = "书架问答 · 只读";
+    }
+    function setBookviewAgentOpen(open) {
+      const panel = byId("agent-chat-panel");
+      const launcher = byId("open-agent-query");
+      panel.inert = !open;
+      panel.classList.toggle("open", open);
+      panel.setAttribute("aria-hidden", String(!open));
+      launcher.setAttribute("aria-expanded", String(open));
+      if (open) byId("agent-query-prompt").focus();
+      else launcher.focus();
+    }
+    async function runBookviewAgentQuery(event) {
+      event.preventDefault();
+      const prompt = byId("agent-query-prompt").value.trim();
+      const submit = byId("agent-query-submit");
+      const clear = byId("clear-agent-chat");
+      if (!prompt || submit.disabled) return;
+
+      appendBookviewAgentMessage("user", prompt);
+      byId("agent-query-prompt").value = "";
+      submit.disabled = true;
+      clear.disabled = true;
+      submit.textContent = "思考中…";
+      byId("agent-chat-status").textContent = "正在查询书架…";
+      try {
+        const result = await api("/api/agent/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt }),
+        });
+        appendBookviewAgentMessage(
+          "assistant",
+          result.response,
+          Array.isArray(result.sources) ? result.sources : [],
+        );
+        byId("agent-chat-status").textContent = "回答已返回 · 每次提问独立处理";
+      } catch (error) {
+        appendBookviewAgentMessage(
+          "error",
+          error.message || "书架查询失败，请稍后重试。",
+        );
+        byId("agent-chat-status").textContent = "书架查询失败，请稍后重试。";
+      } finally {
+        submit.disabled = false;
+        clear.disabled = false;
+        submit.textContent = "发送";
+        byId("agent-query-prompt").focus();
+      }
+    }
     async function loadAllBooks() {
       const books = [];
       const batchSize = 100;
@@ -2672,6 +2837,17 @@
     byId("open-category-delete").addEventListener("click", openCategoryDeleteDialog);
     byId("category-delete-name").addEventListener("change", renderCategoryReplacementOptions);
     byId("category-delete-form").addEventListener("submit", deleteCategory);
+    byId("open-agent-query").addEventListener("click", () => {
+      setBookviewAgentOpen(byId("open-agent-query").getAttribute("aria-expanded") !== "true");
+    });
+    byId("close-agent-chat").addEventListener("click", () => setBookviewAgentOpen(false));
+    byId("clear-agent-chat").addEventListener("click", resetBookviewAgentChat);
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && byId("open-agent-query").getAttribute("aria-expanded") === "true") {
+        setBookviewAgentOpen(false);
+      }
+    });
+    byId("agent-query-form").addEventListener("submit", runBookviewAgentQuery);
     byId("search").addEventListener("input", (event) => {
       state.query = event.target.value;
       state.page = 1;
