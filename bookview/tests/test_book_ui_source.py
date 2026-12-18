@@ -5,6 +5,35 @@ from pathlib import Path
 INDEX_HTML = Path(__file__).parents[1] / "src" / "static" / "index.html"
 
 
+def test_bookview_agent_ui_uses_ff_style_chat_with_protected_stateless_api():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    query_function = re.search(
+        r"function appendBookviewAgentMessage\(role, content, bookSources = \[\]\) \{"
+        r"(.*?)\n\s+async function loadAllBooks",
+        html,
+        re.DOTALL,
+    )
+
+    assert query_function is not None
+    agent_ui = query_function.group(1)
+    assert 'api("/api/agent/query"' in agent_ui
+    assert 'body: JSON.stringify({ prompt })' in agent_ui
+    assert 'appendBookviewAgentMessage(\n          "assistant",\n          result.response' in agent_ui
+    assert "bubble.textContent = content;" in agent_ui
+    assert "button.textContent =" in agent_ui
+    assert "bubble.innerHTML" not in agent_ui
+    assert "/bookview/query" not in html
+    assert "BOOKVIEW_AGENT_SERVICE_URL" not in html
+    assert 'id="open-agent-query"' in html
+    assert 'class="bookview-agent-chat" aria-labelledby="agent-chat-title" aria-hidden="true" inert' in html
+    assert 'role="log" aria-live="polite"' in html
+    assert "每次提问独立查询" in html
+    assert re.search(r"\.bookview-agent-launcher\s*\{\s*position:\s*fixed;", html)
+    assert re.search(r"\.bookview-agent-chat\s*\{\s*position:\s*fixed;", html)
+    assert "setBookviewAgentOpen(false)" in agent_ui
+    assert "resetBookviewAgentChat" in agent_ui
+
+
 def test_stalled_book_detail_requests_can_be_retried_without_refreshing():
     html = INDEX_HTML.read_text(encoding="utf-8")
     match = re.search(

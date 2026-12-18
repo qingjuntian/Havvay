@@ -549,6 +549,136 @@ def list_books(
     return books
 
 
+def list_member_reading_history(
+    database_path: Path,
+    member_id: str | None,
+    limit: int = 20,
+) -> dict:
+    """Return only the requesting member's own reading entries."""
+    limit = min(max(int(limit), 1), 20)
+    if not member_id:
+        return {"items": [], "total": 0}
+    with _database(database_path) as connection:
+        rows = connection.execute(
+            """SELECT rf.id, rf.book_id, rf.event_type, rf.occurred_on,
+                       rf.purchase_story, rf.reflection, rf.created_at,
+                       b.title AS book_title, b.categories AS book_categories
+                FROM reading_footprints AS rf
+                JOIN books AS b ON b.id = rf.book_id
+                WHERE rf.member_id = ?
+                ORDER BY rf.occurred_on DESC, rf.created_at DESC, rf.rowid DESC
+                LIMIT ?""",
+            (member_id, limit),
+        ).fetchall()
+        total = connection.execute(
+            "SELECT COUNT(*) FROM reading_footprints WHERE member_id = ?",
+            (member_id,),
+        ).fetchone()[0]
+    return {
+        "items": [
+            {
+                "id": row["id"],
+                "book_id": row["book_id"],
+                "book_title": row["book_title"],
+                "categories": json.loads(row["book_categories"]),
+                "event_type": row["event_type"],
+                "occurred_on": row["occurred_on"],
+                "purchase_story": (row["purchase_story"] or "")[:600],
+                "reflection": (row["reflection"] or "")[:600],
+            }
+            for row in rows
+        ],
+        "total": total,
+    }
+
+
+def recommendation_candidates(
+    database_path: Path,
+    limit: int = 20,
+    is_guest: bool = False,
+    member_id: str | None = None,
+) -> dict:
+    """Rank visible, not-yet-read books by overlap with the reader's categories."""
+    limit = min(max(int(limit), 1), 20)
+    visible_filter = "sharing_level = 'guest'" if is_guest else "1 = 1"
+    with _database(database_path) as connection:
+        books = connection.execute(
+            f"""SELECT id, title, authors, categories, description, sharing_level
+                FROM books
+                WHERE {visible_filter}
+                ORDER BY created_at DESC, id"""
+        ).fetchall()
+        if member_id and not is_guest:
+            history = connection.execute(
+                """SELECT b.categories, rf.event_type
+                   FROM reading_footprints AS rf
+                   JOIN books AS b ON b.id = rf.book_id
+                   WHERE rf.member_id = ?
+                     AND rf.event_type IN ('started', 'finished', 'reflection')""",
+                (member_id,),
+            ).fetchall()
+            read_ids = {
+                row["book_id"]
+                for row in connection.execute(
+                    """SELECT DISTINCT book_id FROM reading_footprints
+                       WHERE member_id = ?
+                         AND event_type IN ('started', 'finished', 'reflection')""",
+                    (member_id,),
+                )
+            }
+        else:
+            history = []
+            read_ids = set()
+
+    category_weights: dict[str, int] = {}
+    for row in history:
+        weight = 2 if row["event_type"] == "finished" else 1
+        for category in set(json.loads(row["categories"])):
+            if isinstance(category, str) and category:
+                category_weights[category] = category_weights.get(category, 0) + weight
+
+    if not category_weights:
+        for row in books:
+            for category in set(json.loads(row["categories"])):
+                if isinstance(category, str) and category:
+                    category_weights[category] = category_weights.get(category, 0) + 1
+
+    basis = [
+        category
+        for category, _ in sorted(
+            category_weights.items(), key=lambda item: (-item[1], item[0])
+        )[:5]
+    ]
+    candidates = []
+    for row in books:
+        if row["id"] in read_ids:
+            continue
+        categories = json.loads(row["categories"])
+        matches = sorted(
+            {category for category in categories if category in category_weights},
+            key=lambda category: (-category_weights[category], category),
+        )
+        candidates.append(
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "authors": json.loads(row["authors"]),
+                "categories": categories,
+                "description": row["description"],
+                "matching_categories": matches,
+            }
+        )
+    candidates.sort(
+        key=lambda book: (
+            -sum(category_weights[category] for category in book["matching_categories"]),
+            -len(book["matching_categories"]),
+            book["title"].casefold(),
+            book["id"],
+        )
+    )
+    return {"basis": basis, "items": candidates[:limit]}
+
+
 def category_distribution(
     database_path: Path, is_guest: bool = False, member_id: str | None = None
 ) -> dict:

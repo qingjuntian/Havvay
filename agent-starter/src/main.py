@@ -4,14 +4,16 @@ import json
 import uuid
 import hmac
 import os
+import re
 from queue import Empty
 from typing import Any, List, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, validator
 from starlette.concurrency import run_in_threadpool
 from .agent import Agent
+from .bookview_agent import BookviewAgentError, run_bookview_query
 from .graph_workflow import build_graph, default_checkpointer, describe_pending
 from .planner import Executor, Planner
 from .safety import UnsafePromptError
@@ -27,6 +29,22 @@ from scripts.index_pdfs import (
 app = FastAPI(title="Agent Starter")
 agent = Agent()
 logger = logging.getLogger("agent_starter")
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    incoming_request_id = request.headers.get("X-Request-ID", "")
+    request_id = (
+        incoming_request_id
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", incoming_request_id)
+        else uuid.uuid4().hex
+    )
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    if request.url.path == "/bookview/query":
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def sse_event(payload):
@@ -47,6 +65,20 @@ task_queue = TaskQueue(worker=run_background_task)
 class QueryRequest(BaseModel):
     prompt: str
     session_id: str = "default"
+
+
+class BookviewQueryRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=1000)
+
+    class Config:
+        extra = "forbid"
+
+    @validator("prompt")
+    def normalize_prompt(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("prompt must not be blank")
+        return value
 
 
 class TaskRequest(BaseModel):
@@ -82,6 +114,27 @@ def _require_ff_agent_token(request: Request) -> None:
     expected = os.getenv("FF_AGENT_TOKEN", "")
     provided = request.headers.get("authorization", "")
     if not expected or not hmac.compare_digest(provided, f"Bearer {expected}"):
+        raise HTTPException(status_code=401, detail="Invalid service token.")
+
+
+def _require_bookview_service_token(request: Request) -> None:
+    expected = os.getenv("BOOKVIEW_AGENT_SERVICE_TOKEN", "")
+    bookview_read_token = os.getenv("BOOKVIEW_AGENT_TOKEN", "")
+    provided = request.headers.get("authorization", "")
+    if (
+        not expected
+        or len(expected.encode("utf-8")) < 32
+        or len(bookview_read_token.encode("utf-8")) < 32
+        or (
+            bookview_read_token
+            and hmac.compare_digest(expected, bookview_read_token)
+        )
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Bookview Agent service credentials are not configured correctly.",
+        )
+    if not hmac.compare_digest(provided, f"Bearer {expected}"):
         raise HTTPException(status_code=401, detail="Invalid service token.")
 
 
@@ -140,6 +193,47 @@ def _workflow_response(snapshot, request_agent, session_id: str, thread_id: str)
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.post("/bookview/query", dependencies=[Depends(_require_bookview_service_token)])
+async def bookview_query(
+    req: BookviewQueryRequest,
+    request: Request,
+    response: Response,
+    delegation: str | None = Header(default=None, alias="X-Bookview-Delegation"),
+):
+    request_id = request.headers.get("X-Request-ID", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", request_id):
+        raise HTTPException(status_code=400, detail="A valid request ID is required.")
+    if not delegation:
+        raise HTTPException(status_code=401, detail="Delegated principal is required.")
+    response.headers["X-Request-ID"] = request_id
+    try:
+        result = await run_in_threadpool(
+            run_bookview_query,
+            req.prompt,
+            request_id,
+            delegation,
+        )
+    except BookviewAgentError as exc:
+        logger.warning(
+            "bookview_query_failed request_id=%s error_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=502, detail="Bookview Agent dependency failed."
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "bookview_query_failed request_id=%s error_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=502, detail="Bookview Agent request failed."
+        ) from exc
+    return result
 
 
 @app.put("/internal/policies/{policy_id}/document")
