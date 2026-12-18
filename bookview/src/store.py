@@ -476,14 +476,20 @@ def list_books(
     member_id: str | None = None,
 ) -> list[dict]:
     pattern = f"%{query.strip()}%"
-    category_pattern = f'%"{category}"%'
     with _database(database_path) as connection:
         rows = connection.execute(
             """SELECT * FROM books
                WHERE (? = '' OR title LIKE ? COLLATE NOCASE
                       OR description LIKE ? COLLATE NOCASE
                       OR authors LIKE ? COLLATE NOCASE)
-                 AND (? IS NULL OR categories LIKE ? COLLATE NOCASE)
+                 AND (
+                     ? IS NULL
+                     OR EXISTS (
+                         SELECT 1
+                         FROM json_each(books.categories) AS book_category
+                         WHERE book_category.value = ? COLLATE NOCASE
+                     )
+                 )
                  AND (? = 0 OR sharing_level = 'guest')
                ORDER BY CASE WHEN (
                    SELECT rf.event_type
@@ -502,7 +508,7 @@ def list_books(
                 pattern,
                 pattern,
                 category,
-                category_pattern,
+                category,
                 int(is_guest),
                 member_id if member_id and not is_guest else "",
                 limit,

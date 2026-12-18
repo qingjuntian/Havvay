@@ -19,7 +19,9 @@ def test_bookview_agent_ui_uses_ff_style_chat_with_protected_stateless_api():
     assert 'api("/api/agent/query"' in agent_ui
     assert 'body: JSON.stringify({ prompt })' in agent_ui
     assert 'appendBookviewAgentMessage(\n          "assistant",\n          result.response' in agent_ui
-    assert "bubble.textContent = content;" in agent_ui
+    assert 'content.includes("<｜｜DSML｜｜")' in agent_ui
+    assert "书架助手暂时无法生成可读回答，请稍后重试。" in agent_ui
+    assert "bubble.textContent = displayContent;" in agent_ui
     assert "button.textContent =" in agent_ui
     assert "bubble.innerHTML" not in agent_ui
     assert "/bookview/query" not in html
