@@ -2380,6 +2380,62 @@ def test_bookview_to_agent_request_uses_a_separate_service_credential(
     assert captured["trust_env"] is False
 
 
+def test_agent_query_logs_bounded_upstream_error_code_without_response_body(
+    monkeypatch, caplog
+):
+    service_token = "bookview-agent-service-" + "x" * 32
+    monkeypatch.setenv("BOOKVIEW_AGENT_SERVICE_URL", "http://agent-service:8000")
+    monkeypatch.setenv("BOOKVIEW_AGENT_SERVICE_TOKEN", service_token)
+    monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", "bookview-agent-read-" + "y" * 32)
+    caplog.set_level(logging.ERROR, logger="bookview")
+    request = httpx.Request("POST", "http://agent-service:8000/bookview/query")
+    upstream = httpx.Response(
+        502,
+        headers={
+            "X-Bookview-Agent-Error-Code": "INVALID_TOOL_RESPONSE",
+            "X-Bookview-Agent-Stage": "tool_parsing",
+        },
+        content=b"private provider response body",
+        request=request,
+    )
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return upstream
+
+    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeClient)
+
+    with pytest.raises(main_module.HTTPException) as raised:
+        asyncio.run(
+            main_module._call_agent_service(
+                "private prompt", "request-123", "signed-capability"
+            )
+        )
+
+    assert raised.value.status_code == 502
+    assert raised.value.detail == "Bookview Agent is unavailable."
+    failure = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.query.failed"
+    )
+    assert failure.fields["error_code"] == "INVALID_TOOL_RESPONSE"
+    assert failure.fields["stage"] == "tool_parsing"
+    assert failure.fields["upstream_status"] == 502
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "private provider response body" not in logs
+    assert "private prompt" not in logs
+
+
 def test_agent_query_logs_success_and_failure_without_sensitive_values(
     monkeypatch, tmp_path, caplog
 ):

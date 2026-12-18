@@ -790,15 +790,37 @@ async def _call_agent_service(prompt: str, request_id: str, delegation: str) -> 
             logging.WARNING,
             "agent.query.failed",
             error_type=type(exc).__name__,
+            error_code="AGENT_TIMEOUT",
+            stage="agent_service",
             status="timeout",
         )
         raise HTTPException(status_code=504, detail="Bookview Agent request timed out.") from exc
-    except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.headers.get("X-Bookview-Agent-Error-Code", "")
+        stage = exc.response.headers.get("X-Bookview-Agent-Stage", "")
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", code):
+            code = "AGENT_UPSTREAM_HTTP_ERROR"
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", stage):
+            stage = "agent_service"
         log_event(
             logger,
             logging.ERROR,
             "agent.query.failed",
             error_type=type(exc).__name__,
+            error_code=code,
+            stage=stage,
+            upstream_status=exc.response.status_code,
+            status="upstream_error",
+        )
+        raise HTTPException(status_code=502, detail="Bookview Agent is unavailable.") from exc
+    except (httpx.RequestError, ValueError) as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.query.failed",
+            error_type=type(exc).__name__,
+            error_code="AGENT_UNAVAILABLE",
+            stage="agent_service",
             status="upstream_error",
         )
         raise HTTPException(status_code=502, detail="Bookview Agent is unavailable.") from exc
@@ -813,6 +835,8 @@ async def _call_agent_service(prompt: str, request_id: str, delegation: str) -> 
             logging.ERROR,
             "agent.query.failed",
             error_type="InvalidAgentResponse",
+            error_code="INVALID_AGENT_RESPONSE",
+            stage="response_validation",
             status="upstream_error",
         )
         raise HTTPException(status_code=502, detail="Bookview Agent returned an invalid response.")
