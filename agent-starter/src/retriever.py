@@ -1,14 +1,12 @@
 """Retrieve relevant snippets from the configured Qdrant collections."""
 import logging
+from .structured_logging import event
 import os
 import json
 from typing import List, Optional
 
 from .embeddings import embedding_dimension, get_embedding
 from .vector_store import VectorStore
-
-logger = logging.getLogger(__name__)
-
 
 class Retriever:
     def __init__(self, collection_name: Optional[str] = None):
@@ -43,7 +41,12 @@ class Retriever:
                     VectorStore(collection_name=name, vector_size=embedding_dimension())
                 )
             except Exception as exc:
-                logger.warning("Qdrant collection %s is unavailable: %s", name, exc)
+                event(
+                    logging.WARNING,
+                    "agent.retriever.collection.unavailable",
+                    "Agent retriever collection is unavailable",
+                    error_type=type(exc).__name__,
+                )
         self.vs = self.vector_stores[0] if self.vector_stores else None
 
     def retrieve(self, query: str, top_k: int = 3) -> List[str]:
@@ -57,7 +60,12 @@ class Retriever:
             try:
                 hits.extend(vector_store.search_by_vector(embedding, top_k=top_k))
             except Exception as exc:
-                logger.warning("Qdrant search failed: %s", exc)
+                event(
+                    logging.WARNING,
+                    "agent.retriever.search.failed",
+                    "Agent retriever search failed",
+                    error_type=type(exc).__name__,
+                )
 
         hits.sort(key=lambda hit: hit.get("score") if hit.get("score") is not None else -1, reverse=True)
         results = []

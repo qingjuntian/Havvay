@@ -7,6 +7,7 @@ import re
 from typing import Callable, List, Optional
 
 from .safety import SafetyLayer
+from .structured_logging import run_tool
 
 
 TOOL_SCHEMAS = {
@@ -300,24 +301,10 @@ class Executor:
                     f"Previous step output:\n{previous_outputs}"
                 )
             if step.action == "tool":
-                if step.tool == "calc":
-                    output = self.tools.calc(step.arguments.get("expression", validated_input))
-                elif step.tool == "search_web":
-                    output = self.tools.search_web(step.arguments.get("query", validated_input))
-                elif step.tool == "query_policies":
-                    output = self.tools.query_policies(step.arguments)
-                elif step.tool == "query_member_policies":
-                    output = self.tools.query_member_policies(step.arguments)
-                elif step.tool == "get_family_summary":
-                    output = self.tools.get_family_summary(step.arguments)
-                elif step.tool == "get_family_members":
-                    output = self.tools.get_family_members(step.arguments)
-                elif step.tool == "get_member_insurance_summary":
-                    output = self.tools.get_member_insurance_summary(step.arguments)
-                elif step.tool == "get_upcoming_payments":
-                    output = self.tools.get_upcoming_payments(step.arguments)
-                else:
-                    raise ValueError(f"Unsupported tool: {step.tool}")
+                output = run_tool(
+                    step.tool,
+                    lambda: self._execute_tool(step, validated_input),
+                )
             elif step.action == "respond":
                 output = self.agent.run(validated_input, session_id=session_id)
             else:
@@ -363,6 +350,25 @@ class Executor:
             response = self.agent.run(summary_prompt, session_id=session_id)
             outputs.append(response)
         return ExecutionResult(response=response, steps=list(steps), outputs=outputs)
+
+    def _execute_tool(self, step, validated_input):
+        if step.tool == "calc":
+            return self.tools.calc(step.arguments.get("expression", validated_input))
+        if step.tool == "search_web":
+            return self.tools.search_web(step.arguments.get("query", validated_input))
+        if step.tool == "query_policies":
+            return self.tools.query_policies(step.arguments)
+        if step.tool == "query_member_policies":
+            return self.tools.query_member_policies(step.arguments)
+        if step.tool == "get_family_summary":
+            return self.tools.get_family_summary(step.arguments)
+        if step.tool == "get_family_members":
+            return self.tools.get_family_members(step.arguments)
+        if step.tool == "get_member_insurance_summary":
+            return self.tools.get_member_insurance_summary(step.arguments)
+        if step.tool == "get_upcoming_payments":
+            return self.tools.get_upcoming_payments(step.arguments)
+        raise ValueError(f"Unsupported tool: {step.tool}")
 
 
 class PlannerExecutor:

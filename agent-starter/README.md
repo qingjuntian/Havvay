@@ -36,6 +36,24 @@ cache with `AGENT_CACHE_TTL_SECONDS` (default `300`) and
 the cache. Query responses include `usage.cache_hit` and estimated token
 counts when the provider does not return usage metadata.
 
+## Structured request logs
+
+Agent logs are JSON records on stdout and use the same request ID returned in
+`X-Request-ID`. Baoview forwards its validated request ID to Agent; Bookview
+requests retain their existing correlation header. Query-start records include
+the full user query. Tool records include actual execution order, outcome,
+duration, and result size/count; model-call records include provider/model,
+token counts and source, cache status, duration, and estimated cost.
+
+Request summaries aggregate tool order, tokens, and estimated cost across model
+calls. Configure the per-million-token input and output rates with
+`<PROVIDER>_INPUT_COST_PER_1M_TOKENS` and
+`<PROVIDER>_OUTPUT_COST_PER_1M_TOKENS` (for example,
+`OPENAI_INPUT_COST_PER_1M_TOKENS`). Costs are explicitly estimates; if rates
+are not configured, logs mark cost as unknown. Raw tool arguments/results and
+credentials are not logged. Set `AGENT_LOG_LEVEL` to control verbosity, and
+`AGENT_ENVIRONMENT` to label the environment.
+
 In VS Code, select the project interpreter with **Python: Select Interpreter**
 and choose `.venv/bin/python` (or `.venv\Scripts\python.exe` on Windows).
 

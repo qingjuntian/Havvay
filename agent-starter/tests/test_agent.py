@@ -65,6 +65,7 @@ def test_agent_records_model_usage_and_cost(monkeypatch):
 
     monkeypatch.setenv("MOONSHOT_INPUT_COST_PER_1M_TOKENS", "1")
     monkeypatch.setenv("MOONSHOT_OUTPUT_COST_PER_1M_TOKENS", "2")
+    monkeypatch.setenv("MOONSHOT_API_KEY", "test-key")
     monkeypatch.setattr("src.agent.OpenAI", lambda **kwargs: FakeClient())
 
     agent = Agent(retriever=StubRetriever())

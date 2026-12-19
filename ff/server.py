@@ -1472,7 +1472,10 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             request = Request(
                 f"{AGENT_BASE_URL}/query",
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    **({"X-Request-ID": request_id.get()} if request_id.get() else {}),
+                },
                 method="POST",
             )
             with urlopen(request, timeout=90) as response:
