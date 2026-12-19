@@ -23,6 +23,8 @@ _SYSTEM_PROMPT = """你是书无忧书架助手。你只能使用下列明确提
 不得推断书目中未提供的适读年龄、阅读状态或其他属性。
 按用户意图选择下列只读能力。若用户在问某一分类下有哪些书，先调用 list_categories，
 再从其返回的真实分类名中选择精确分类并调用 search_catalog；分类意图含糊时先澄清。
+用户明确指定体裁或分类时，必须将其作为精确分类过滤条件，不得扩展为无分类搜索或其他分类。
+书目未提供的限定属性（如适读年龄或是否适合儿童）应明确说明无法确认，不得改用其他分类搜索替代。
 只有用户明确询问阅读故事/阅读人数排名时，才在 analyze_collections 中设置 include_activity=true。
 完成只读能力调用后，只生成简洁、面向用户的纯文本回答；使用短段落或项目符号，不用 Markdown 表格，也不要再请求能力或输出工具调用协议、JSON、XML。
 系统会单独附上已授权的书籍来源，
@@ -661,6 +663,7 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
     ]
     evidence = []
     visible_categories: list[str] | None = None
+    category_route_requested = False
     searched_categories = set()
     seen_book_ids = set()
     total_tool_calls = 0
@@ -719,8 +722,9 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
         ):
             return _response_fallback(evidence)
 
-        categories_visible_at_round_start = (
-            set(visible_categories) if visible_categories is not None else None
+        category_route_requested = category_route_requested or any(
+            capability == "list_categories"
+            for _, capability, _ in tool_calls
         )
         assistant_calls = []
         tool_messages = []
@@ -733,13 +737,21 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
                 tool_result = {"error": "Unsupported or invalid read request."}
             else:
                 category = arguments.get("category") if capability == "search_catalog" else None
-                if category is not None and categories_visible_at_round_start is None:
+                if (
+                    capability == "search_catalog"
+                    and category_route_requested
+                    and category is None
+                ):
+                    tool_result = {
+                        "error": "Category searches must use an exact visible category.",
+                    }
+                elif category is not None and visible_categories is None:
                     tool_result = {
                         "error": "Call list_categories before searching an exact category.",
                     }
                 elif (
                     category is not None
-                    and category not in categories_visible_at_round_start
+                    and category not in visible_categories
                 ):
                     tool_result = {
                         "error": "The category is not in the authorized category list.",

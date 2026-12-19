@@ -467,9 +467,10 @@
     .reading-footprint-card { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 0; margin-bottom: 12px; }
     .footprint-drawer-trigger { border: 1px solid var(--line); background: var(--green-soft); color: var(--muted); }
     .footprint-drawer-trigger:hover { background: var(--card); color: var(--green-dark); box-shadow: 0 1px 5px rgba(32,46,37,.1); }
-    .book-pagination { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin: 24px 0 0; }
-    .pagination-status { color: var(--muted); font-size: 12px; }
-    .pagination-controls { display: flex; align-items: center; gap: 5px; }
+    .book-pagination { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 14px; margin: 24px 0 0; }
+    .pagination-status { grid-column: 1; min-width: 0; color: var(--muted); font-size: 12px; }
+    .pagination-controls { grid-column: 2; justify-self: center; display: flex; align-items: center; gap: 5px; }
+    .pagination-ellipsis { min-width: 18px; color: var(--muted); font-size: 12px; text-align: center; }
     .pagination-btn {
       min-width: 34px; min-height: 34px; padding: 5px 9px; border: 1px solid var(--line);
       border-radius: 8px; background: var(--card); color: var(--ink); font-size: 12px;
@@ -775,7 +776,9 @@
       .toolbar { margin: 18px 0 14px; }
       .toolbar-actions { align-items: stretch; gap: 7px; }
       .search { width: auto; flex: 1 1 170px; }
-      .book-pagination { align-items: flex-start; flex-direction: column; }
+      .book-pagination { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 8px; }
+      .pagination-status { grid-column: 1; text-align: center; }
+      .pagination-controls { grid-column: 1; width: 100%; max-width: 100%; flex-wrap: wrap; justify-content: center; }
       .story-card { grid-template-columns: 1fr; gap: 13px; }
       .story-book-drawer { width: min(440px, 100vw); border-radius: 0; }
       .reading-footprints-drawer { width: min(460px, 100vw); border-radius: 0; }
@@ -1516,9 +1519,18 @@
         return matchesCategory && (!query || searchable.includes(query));
       });
     }
+    function paginationPages(totalPages, currentPage) {
+      if (totalPages <= 7) return Array.from({ length: totalPages }, (_, index) => index + 1);
+      if (currentPage <= 4) return [1, 2, 3, 4, 5, "ellipsis", totalPages];
+      if (currentPage >= totalPages - 3) {
+        return [1, "ellipsis", ...Array.from({ length: 5 }, (_, index) => totalPages - 4 + index)];
+      }
+      return [1, "ellipsis", currentPage - 1, currentPage, currentPage + 1, "ellipsis", totalPages];
+    }
     function renderPagination(total, pageSize, unit, onPageChange) {
       const pagination = byId("book-pagination");
       const totalPages = Math.ceil(total / pageSize);
+      state.page = Math.max(1, Math.min(state.page, totalPages));
       const firstItem = (state.page - 1) * pageSize + 1;
       const lastItem = Math.min(state.page * pageSize, total);
       const status = `<span class="pagination-status">显示 ${firstItem}–${lastItem} ${unit}，共 ${total} ${unit}</span>`;
@@ -1527,13 +1539,14 @@
         return;
       }
 
-      const firstPage = Math.max(1, Math.min(state.page - 2, totalPages - 4));
-      const pages = Array.from({ length: Math.min(5, totalPages) }, (_, index) => firstPage + index);
+      const pages = paginationPages(totalPages, state.page);
       const pageButton = (page, label, disabled = false) =>
         `<button class="pagination-btn" type="button" data-page="${page}" aria-label="${label}" ${disabled ? "disabled" : ""}>${label}</button>`;
-      pagination.innerHTML = `${status}<div class="pagination-controls">
+      pagination.innerHTML = `${status}<div class="pagination-controls" role="group" aria-label="页码导航，共 ${totalPages} 页">
         ${pageButton(state.page - 1, "上一页", state.page === 1)}
-        ${pages.map((page) => `<button class="pagination-btn" type="button" data-page="${page}" aria-label="第 ${page} 页" ${page === state.page ? 'aria-current="page"' : ""}>${page}</button>`).join("")}
+        ${pages.map((page) => page === "ellipsis"
+          ? '<span class="pagination-ellipsis" aria-hidden="true">…</span>'
+          : `<button class="pagination-btn" type="button" data-page="${page}" aria-label="第 ${page} 页，共 ${totalPages} 页" ${page === state.page ? 'aria-current="page"' : ""}>${page}</button>`).join("")}
         ${pageButton(state.page + 1, "下一页", state.page === totalPages)}
       </div>`;
       pagination.querySelectorAll("[data-page]").forEach((button) => {

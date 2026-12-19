@@ -843,6 +843,101 @@ def test_child_novel_query_returns_grounded_category_results_without_age_claim(
     assert all(entry[2:] == ("request-123", "signed-context") for entry in reads)
 
 
+@pytest.mark.parametrize(
+    "broad_arguments",
+    [
+        '{"query":"children","limit":20}',
+        '{"query":"","category":"儿童读物","limit":20}',
+    ],
+)
+def test_category_route_excludes_unfiltered_or_other_category_searches(
+    monkeypatch, broad_arguments
+):
+    calls = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            routing_calls = [call for call in calls if "tools" in call]
+            if "tools" not in kwargs:
+                evidence = json.loads(
+                    kwargs["messages"][-1]["content"].split("\n", 1)[1]
+                )
+                assert [source["capability"] for source in evidence["sources"]] == [
+                    "list_categories",
+                    "search_catalog",
+                ]
+                assert [source["record_ids"] for source in evidence["sources"]] == [
+                    [],
+                    ["book-novel"],
+                ]
+                message = SimpleNamespace(
+                    content="小说类有《星河边的孩子》；书目没有适读年龄信息。",
+                    tool_calls=None,
+                )
+            elif len(routing_calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="categories-1",
+                            function=SimpleNamespace(
+                                name="list_categories", arguments="{}"
+                            ),
+                        ),
+                        SimpleNamespace(
+                            id="novels-1",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments='{"query":"","category":"小说","limit":20}',
+                            ),
+                        ),
+                        SimpleNamespace(
+                            id="broad-1",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments=broad_arguments,
+                            ),
+                        ),
+                    ],
+                )
+            else:
+                message = SimpleNamespace(content="正在整理结果。", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    reads = []
+    novel = {
+        "id": "book-novel",
+        "title": "星河边的孩子",
+        "authors": ["作者甲"],
+        "categories": ["小说"],
+    }
+
+    def fake_read(capability, arguments, request_id, delegation):
+        reads.append((capability, arguments, request_id, delegation))
+        if capability == "list_categories":
+            return ["小说", "自传"]
+        assert arguments == {"query": "", "category": "小说", "limit": 20}
+        return [novel]
+
+    monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
+    monkeypatch.setattr(bookview_agent, "_read_bookview", fake_read)
+
+    result = bookview_agent.run_bookview_query(
+        "我家有哪些适合孩子读的小说？", "request-123", "signed-context"
+    )
+
+    assert result == {
+        "response": "小说类有《星河边的孩子》；书目没有适读年龄信息。",
+        "book_ids": ["book-novel"],
+    }
+    assert [entry[0] for entry in reads] == ["list_categories", "search_catalog"]
+    assert reads[1][1] == {"query": "", "category": "小说", "limit": 20}
+
+
 def test_category_query_without_book_keyword_routes_to_real_category_books(
     monkeypatch,
 ):

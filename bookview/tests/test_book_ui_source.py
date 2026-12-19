@@ -250,6 +250,36 @@ def test_shelf_navigation_icons_search_width_and_account_trigger_layout():
     assert ".account-trigger::after" in html
 
 
+def test_bookview_pagination_is_centered_and_shows_page_total():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    pagination = re.search(
+        r"function paginationPages\(totalPages, currentPage\) \{(.*?)\n\s+function renderPagination",
+        html,
+        re.DOTALL,
+    )
+    mobile_css = re.search(
+        r"@media \(max-width: 640px\) \{(.*?)\n\s+\}",
+        html,
+        re.DOTALL,
+    )
+
+    assert pagination is not None
+    assert mobile_css is not None
+    pagination_code = pagination.group(1)
+
+    assert ".book-pagination { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);" in html
+    assert ".pagination-controls { grid-column: 2; justify-self: center;" in html
+    assert ".book-pagination { grid-template-columns: minmax(0, 1fr); justify-items: center;" in mobile_css.group(1)
+    assert ".pagination-controls { grid-column: 1; width: 100%; max-width: 100%; flex-wrap: wrap; justify-content: center; }" in mobile_css.group(1)
+    assert "if (totalPages <= 7)" in pagination_code
+    assert "if (currentPage <= 4)" in pagination_code
+    assert "currentPage >= totalPages - 3" in pagination_code
+    assert 'return [1, "ellipsis", currentPage - 1, currentPage, currentPage + 1, "ellipsis", totalPages];' in pagination_code
+    assert 'aria-label="页码导航，共 ${totalPages} 页"' in html
+    assert 'aria-label="第 ${page} 页，共 ${totalPages} 页"' in html
+    assert '<span class="pagination-ellipsis" aria-hidden="true">…</span>' in html
+
+
 def test_guest_ui_hides_mutations_and_exposes_family_sharing_controls():
     html = INDEX_HTML.read_text(encoding="utf-8")
 
