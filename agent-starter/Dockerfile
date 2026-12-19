@@ -6,7 +6,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src
 COPY scripts/ ./scripts
-COPY data/ ./data
+RUN mkdir -p /app/data
 COPY .env.example ./
 
 EXPOSE 8000

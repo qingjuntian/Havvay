@@ -67,14 +67,16 @@ https://<Bookview 域名>/auth/callback
 
 ## Agent API
 
-当前为家庭书架提供只读检索接口：
+代码已接入现有 Havvay Agent Service，完成服务端凭据配置后可提供经过 Bookview 登录会话授权的只读自然语言查询：书目搜索、分类/主题分析、当前成员自己的阅读记录分析，以及按可见书架和个人阅读分类排序的推荐。访客只会检索访客可见书目，且没有个人阅读记录。
 
 ```text
-GET /api/internal/catalog/search?query=...
-Authorization: Bearer <BOOKVIEW_AGENT_TOKEN>
+POST /api/agent/query
+{"prompt":"推荐几本适合喜欢科幻的书"}
 ```
 
-自然语言 Agent 集成和向量检索尚未接入。
+浏览器请求使用已验证的 Bookview session 或显式访客 session；不接受用户 ID 参数或请求头。Bookview 会签发 60 秒有效、绑定当前 Request ID 和固定只读 scope 的 HMAC principal capability。Agent 只可调用固定 allowlist 的 Bookview GET API；Bookview 仍负责书目/故事可见性检查。Agent 请求不写入通用会话记忆或 Qdrant，也不修改 Bookview 数据。返回的书籍来源由 Bookview 再次按当前用户可见性校验。
+
+Bookview 与 Agent Service 使用不同的服务凭证：`BOOKVIEW_AGENT_SERVICE_TOKEN` 用于 Bookview → Agent；`BOOKVIEW_AGENT_TOKEN` 用于 Agent → Bookview；`BOOKVIEW_AGENT_DELEGATION_SECRET` 是 Bookview 专用签名密钥。两端服务凭证须在对应服务的 `.env` 中分别配置为匹配值，签名密钥至少 32 字节。设置 `BOOKVIEW_AGENT_SERVICE_URL` 为现有 Agent Service 的 HTTP(S) 服务根地址；Agent 端设置 `BOOKVIEW_BASE_URL` 为 Bookview 服务根地址。自然语言查询不使用向量检索或 Qdrant。
 
 ## 本地视觉预览
 

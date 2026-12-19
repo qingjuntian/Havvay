@@ -106,7 +106,10 @@ empty when the public Authentik endpoints are reachable from the container.
 | `BOOKVIEW_DATABASE_PATH` | Set by Compose to `/app/data/bookview-v2.sqlite3`; do not change for this deployment. |
 | `BOOKVIEW_ENVIRONMENT` | Set by Compose to `production`; included in structured application logs. |
 | `LOG_LEVEL` | Set by Compose to `INFO`; accepts `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. `BOOKVIEW_LOG_LEVEL` remains a supported fallback. |
-| `BOOKVIEW_AGENT_TOKEN` | Optional unless the Agent calls `/api/internal/catalog/search`; if used, generate a separate random secret of at least 32 bytes. |
+| `BOOKVIEW_AGENT_TOKEN` | Required for Agent → Bookview allowlisted read requests; at least 32 random bytes, and must match the value configured in the existing Agent Service. |
+| `BOOKVIEW_AGENT_SERVICE_URL` | Optional until enabling natural-language queries; HTTP(S) service root for the existing Havvay Agent Service. Do not deploy another Agent instance for Bookview. |
+| `BOOKVIEW_AGENT_SERVICE_TOKEN` | Required when enabling natural-language queries; at least 32 random bytes, shared only by Bookview and the existing Agent Service, and distinct from `BOOKVIEW_AGENT_TOKEN`. |
+| `BOOKVIEW_AGENT_DELEGATION_SECRET` | Required when enabling natural-language queries; dedicated Bookview HMAC signing secret of at least 32 bytes. Do not reuse the session secret or either service credential. |
 | `BOOKVIEW_TANSHU_API_KEY` | Optional. 探数 ISBN API key; used only after a confirmed import when a record contains an ISBN but no downloaded cover. The key is sent to the provider and never stored in the database. ISBN lookups may use the provider's quota or incur charges. |
 | `BOOKVIEW_ENABLE_API_DOCS` | Compose forces `false` in production. Set `true` only for local development. |
 
@@ -125,6 +128,15 @@ required for stable sessions; the development fallback is random and must not
 be relied on for deployment. Starlette signs session-cookie contents but does
 not encrypt them, so the session must not be used to store access tokens or
 other sensitive data.
+
+For Bookview Agent queries, configure the three variables above in Bookview's
+`.env`. Configure the matching `BOOKVIEW_AGENT_SERVICE_TOKEN`,
+`BOOKVIEW_AGENT_TOKEN`, and `BOOKVIEW_BASE_URL` in the existing Agent Service's
+`.env`. These application changes do not deploy or reconfigure the Agent
+Service. The signed principal capability is short-lived, audience-bound, and
+bound to the propagated request ID; Agent read requests also require the
+separate Bookview service credential. Do not expose these internal endpoints
+or credentials to the browser.
 
 ## Prepare the NAS project directory
 

@@ -5,6 +5,116 @@ from pathlib import Path
 INDEX_HTML = Path(__file__).parents[1] / "src" / "static" / "index.html"
 
 
+def test_bookview_agent_ui_uses_ff_style_chat_with_protected_stateless_api():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    query_function = re.search(
+        r"function appendBookviewAgentMessage\(role, content, bookSources = \[\]\) \{"
+        r"(.*?)\n\s+async function loadAllBooks",
+        html,
+        re.DOTALL,
+    )
+
+    assert query_function is not None
+    agent_ui = query_function.group(1)
+    assert 'api("/api/agent/query"' in agent_ui
+    assert 'body: JSON.stringify({ prompt })' in agent_ui
+    assert 'appendBookviewAgentMessage(\n          "assistant",\n          result.response' in agent_ui
+    assert "containsAgentProtocol(content)" in agent_ui
+    assert "书架助手暂时无法生成可读回答，请稍后重试。" in agent_ui
+    assert "bubble.innerHTML = formatAssistantMessage(displayContent);" in agent_ui
+    assert "bubble.textContent = content;" in agent_ui
+    assert "button.textContent =" in agent_ui
+    assert "bubble.innerHTML = displayContent" not in agent_ui
+    assert "/bookview/query" not in html
+    assert "BOOKVIEW_AGENT_SERVICE_URL" not in html
+    assert 'id="open-agent-query"' in html
+    assert 'class="bookview-agent-chat" aria-labelledby="agent-chat-title" aria-hidden="true" inert' in html
+    assert 'role="log" aria-live="polite"' in html
+    assert "每次提问独立查询" in html
+    assert re.search(r"\.bookview-agent-launcher\s*\{\s*position:\s*fixed;", html)
+    assert re.search(r"\.bookview-agent-chat\s*\{\s*position:\s*fixed;", html)
+    assert "setBookviewAgentOpen(false)" in agent_ui
+    assert "resetBookviewAgentChat" in agent_ui
+
+
+def test_bookview_markdown_renderer_supports_common_readable_blocks():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    renderer = re.search(
+        r"function formatInlineMarkdown\(value\) \{(.*?)\n\s+const bookviewAgentWelcome",
+        html,
+        re.DOTALL,
+    )
+    assert renderer is not None
+    code = renderer.group(1)
+
+    assert "function formatAssistantMessage(content)" in code
+    assert "function isMarkdownTable(lines, index)" in code
+    assert 'const table = ["<table><thead><tr>"];' in code
+    assert "blocks.push(`<${listTag}>${items.join(\"\")}</${listTag}>`)" in code
+    assert "blocks.push(`<p>${paragraphLines.map(formatInlineMarkdown).join(\"<br>\")}</p>`)" in code
+    assert "blocks.push(`<h${level}>${formatInlineMarkdown(heading[2])}</h${level}>`)" in code
+    assert "blocks.push(`<pre><code>${escapeHtml(codeLines.join(\"\\n\"))}</code></pre>`)" in code
+    assert '.replace(/\\*\\*(.+?)\\*\\*/g, "<strong>$1</strong>")' in code
+
+
+def test_bookview_markdown_renderer_escapes_html_and_restricts_links():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    renderer = re.search(
+        r"function safeMarkdownHref\(value\) \{(.*?)\n\s+function markdownTableCells",
+        html,
+        re.DOTALL,
+    )
+    escape_html = re.search(
+        r"const escapeHtml = \(value\) => (.*?)\n\s+const safeUrl",
+        html,
+        re.DOTALL,
+    )
+    assert renderer is not None
+    assert escape_html is not None
+    code = renderer.group(1)
+
+    assert 'if (!/^(https?:\\/\\/|mailto:)/i.test(href)' in code
+    assert '["http:", "https:", "mailto:"].includes(url.protocol)' in code
+    assert "if (url.username || url.password) return" in code
+    assert 'escapeHtml(href)' in code
+    assert 'rel="noopener noreferrer"' in code
+    assert "if (!href) return label;" in code
+    assert "let formatted = escapeHtml(text)" in code
+    for escaped_character in ('"&": "&amp;"', '"<": "&lt;"', '">": "&gt;"'):
+        assert escaped_character in escape_html.group(1)
+
+
+def test_bookview_markdown_renderer_suppresses_dsml_and_keeps_user_text_inert():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    protocol_check = re.search(
+        r"function containsAgentProtocol\(value\) \{(.*?)\n\s+function safeMarkdownHref",
+        html,
+        re.DOTALL,
+    )
+    renderer = re.search(
+        r"function formatAssistantMessage\(content\) \{(.*?)\n\s+const bookviewAgentWelcome",
+        html,
+        re.DOTALL,
+    )
+    append_message = re.search(
+        r"function appendBookviewAgentMessage\(role, content, bookSources = \[\]\) \{"
+        r"(.*?)\n\s+async function loadAllBooks",
+        html,
+        re.DOTALL,
+    )
+    assert protocol_check is not None
+    assert renderer is not None
+    assert append_message is not None
+
+    assert "<｜｜DSML｜｜" in protocol_check.group(1)
+    assert "<\\|(?:tool|function)" in protocol_check.group(1)
+    assert "containsAgentProtocol(source)" in renderer.group(1)
+    assert "书架助手暂时无法生成可读回答，请稍后重试。" in renderer.group(1)
+    assert 'bubble.innerHTML = formatAssistantMessage(displayContent);' in append_message.group(1)
+    assert "containsAgentProtocol(content)" in append_message.group(1)
+    assert "bubble.textContent = content;" in append_message.group(1)
+
+
 def test_stalled_book_detail_requests_can_be_retried_without_refreshing():
     html = INDEX_HTML.read_text(encoding="utf-8")
     match = re.search(
@@ -138,6 +248,36 @@ def test_shelf_navigation_icons_search_width_and_account_trigger_layout():
     assert "user-avatar" not in account_trigger
     assert 'id="user-avatar"' not in html
     assert ".account-trigger::after" in html
+
+
+def test_bookview_pagination_is_centered_and_shows_page_total():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    pagination = re.search(
+        r"function paginationPages\(totalPages, currentPage\) \{(.*?)\n\s+function renderPagination",
+        html,
+        re.DOTALL,
+    )
+    mobile_css = re.search(
+        r"@media \(max-width: 640px\) \{(.*?)\n\s+\}",
+        html,
+        re.DOTALL,
+    )
+
+    assert pagination is not None
+    assert mobile_css is not None
+    pagination_code = pagination.group(1)
+
+    assert ".book-pagination { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);" in html
+    assert ".pagination-controls { grid-column: 2; justify-self: center;" in html
+    assert ".book-pagination { grid-template-columns: minmax(0, 1fr); justify-items: center;" in mobile_css.group(1)
+    assert ".pagination-controls { grid-column: 1; width: 100%; max-width: 100%; flex-wrap: wrap; justify-content: center; }" in mobile_css.group(1)
+    assert "if (totalPages <= 7)" in pagination_code
+    assert "if (currentPage <= 4)" in pagination_code
+    assert "currentPage >= totalPages - 3" in pagination_code
+    assert 'return [1, "ellipsis", currentPage - 1, currentPage, currentPage + 1, "ellipsis", totalPages];' in pagination_code
+    assert 'aria-label="页码导航，共 ${totalPages} 页"' in html
+    assert 'aria-label="第 ${page} 页，共 ${totalPages} 页"' in html
+    assert '<span class="pagination-ellipsis" aria-hidden="true">…</span>' in html
 
 
 def test_guest_ui_hides_mutations_and_exposes_family_sharing_controls():

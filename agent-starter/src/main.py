@@ -4,20 +4,31 @@ import json
 import uuid
 import hmac
 import os
+import re
+import contextvars
+from functools import wraps
 from queue import Empty
 from typing import Any, List, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, validator
 from starlette.concurrency import run_in_threadpool
 from .agent import Agent
+from .bookview_agent import BookviewAgentError, run_bookview_query
 from .graph_workflow import build_graph, default_checkpointer, describe_pending
 from .planner import Executor, Planner
 from .safety import UnsafePromptError
 from .task_queue import TaskQueue, is_long_running_prompt
 from .embeddings import embedding_dimension
 from .vector_store import VectorStore
+from .structured_logging import (
+    configure_logging,
+    event as log_event,
+    query_scope,
+    request_id_context,
+    run_tool,
+)
 from scripts.index_pdfs import (
     delete_policy_document,
     index_contract_pages,
@@ -26,11 +37,65 @@ from scripts.index_pdfs import (
 
 app = FastAPI(title="Agent Starter")
 agent = Agent()
-logger = logging.getLogger("agent_starter")
+configure_logging()
+
+
+def query_logged(operation):
+    def decorate(handler):
+        @wraps(handler)
+        async def wrapped(*args, **kwargs):
+            req = kwargs.get("req") or next(
+                (value for value in args if hasattr(value, "prompt")),
+                None,
+            )
+            with query_scope(
+                request_id_context.get(),
+                operation,
+                getattr(req, "prompt", getattr(req, "prompts", None)),
+            ) as outcome:
+                result = await handler(*args, **kwargs)
+                if (
+                    getattr(result, "status_code", None) == 202
+                    or (isinstance(result, dict) and result.get("status") == "queued")
+                ):
+                    outcome["status"] = "queued"
+                return result
+        return wrapped
+    return decorate
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    incoming_request_id = request.headers.get("X-Request-ID", "")
+    request_id = (
+        incoming_request_id
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", incoming_request_id)
+        else uuid.uuid4().hex
+    )
+    request.state.request_id = request_id
+    token = request_id_context.set(request_id)
+    try:
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        if request.url.path == "/bookview/query":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+    finally:
+        request_id_context.reset(token)
 
 
 def sse_event(payload):
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def context_preserving_iterator(iterator):
+    """Keep request ContextVars stable across Starlette's threadpool iterator."""
+    context = contextvars.copy_context()
+    while True:
+        try:
+            yield context.run(next, iterator)
+        except StopIteration:
+            return
 
 
 def new_request_agent():
@@ -47,6 +112,20 @@ task_queue = TaskQueue(worker=run_background_task)
 class QueryRequest(BaseModel):
     prompt: str
     session_id: str = "default"
+
+
+class BookviewQueryRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=1000)
+
+    class Config:
+        extra = "forbid"
+
+    @validator("prompt")
+    def normalize_prompt(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("prompt must not be blank")
+        return value
 
 
 class TaskRequest(BaseModel):
@@ -82,6 +161,27 @@ def _require_ff_agent_token(request: Request) -> None:
     expected = os.getenv("FF_AGENT_TOKEN", "")
     provided = request.headers.get("authorization", "")
     if not expected or not hmac.compare_digest(provided, f"Bearer {expected}"):
+        raise HTTPException(status_code=401, detail="Invalid service token.")
+
+
+def _require_bookview_service_token(request: Request) -> None:
+    expected = os.getenv("BOOKVIEW_AGENT_SERVICE_TOKEN", "")
+    bookview_read_token = os.getenv("BOOKVIEW_AGENT_TOKEN", "")
+    provided = request.headers.get("authorization", "")
+    if (
+        not expected
+        or len(expected.encode("utf-8")) < 32
+        or len(bookview_read_token.encode("utf-8")) < 32
+        or (
+            bookview_read_token
+            and hmac.compare_digest(expected, bookview_read_token)
+        )
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Bookview Agent service credentials are not configured correctly.",
+        )
+    if not hmac.compare_digest(provided, f"Bearer {expected}"):
         raise HTTPException(status_code=401, detail="Invalid service token.")
 
 
@@ -142,6 +242,51 @@ async def health():
     return {"status": "ok"}
 
 
+@app.post("/bookview/query", dependencies=[Depends(_require_bookview_service_token)])
+@query_logged("bookview.query")
+async def bookview_query(
+    req: BookviewQueryRequest,
+    request: Request,
+    response: Response,
+    delegation: str | None = Header(default=None, alias="X-Bookview-Delegation"),
+):
+    request_id = request.headers.get("X-Request-ID", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", request_id):
+        raise HTTPException(status_code=400, detail="A valid request ID is required.")
+    if not delegation:
+        raise HTTPException(status_code=401, detail="Delegated principal is required.")
+    response.headers["X-Request-ID"] = request_id
+    try:
+        result = await run_in_threadpool(
+            run_bookview_query,
+            req.prompt,
+            request_id,
+            delegation,
+        )
+    except BookviewAgentError as exc:
+        log_event(
+            logging.WARNING, "agent.bookview.query.failed", "Bookview query failed",
+            error_type=type(exc).__name__, error_code=exc.error_code, stage=exc.stage,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Bookview Agent dependency failed.",
+            headers={
+                "X-Bookview-Agent-Error-Code": exc.error_code,
+                "X-Bookview-Agent-Stage": exc.stage,
+            },
+        ) from exc
+    except Exception as exc:
+        log_event(
+            logging.ERROR, "agent.bookview.query.failed", "Bookview query failed",
+            error_type=type(exc).__name__, error_code="UNEXPECTED_AGENT_ERROR", stage="request",
+        )
+        raise HTTPException(
+            status_code=502, detail="Bookview Agent request failed."
+        ) from exc
+    return result
+
+
 @app.put("/internal/policies/{policy_id}/document")
 async def upsert_policy_document(policy_id: str, req: PolicyDocumentRequest, request: Request):
     _require_ff_agent_token(request)
@@ -160,7 +305,8 @@ async def upsert_policy_document(policy_id: str, req: PolicyDocumentRequest, req
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("policy_document_index_failed policy_id=%s", policy_id)
+        log_event(logging.ERROR, "agent.policy_document.index.failed",
+                  "Policy document indexing failed", error_type=type(exc).__name__)
         raise HTTPException(status_code=502, detail="Policy document indexing failed.") from exc
     return result
 
@@ -190,7 +336,8 @@ async def ingest_contract_document(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("contract_document_index_failed document_id=%s", document_id)
+        log_event(logging.ERROR, "agent.contract_document.index.failed",
+                  "Contract document indexing failed", error_type=type(exc).__name__)
         raise HTTPException(status_code=502, detail="Contract document indexing failed.") from exc
     return result
 
@@ -205,17 +352,21 @@ async def remove_policy_document(policy_id: str, request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("policy_document_delete_failed policy_id=%s", policy_id)
+        log_event(logging.ERROR, "agent.policy_document.delete.failed",
+                  "Policy document deletion failed", error_type=type(exc).__name__)
         raise HTTPException(status_code=502, detail="Policy document deletion failed.") from exc
     return {"deleted": True, "policy_id": policy_id}
 
 
 @app.post("/tasks", status_code=202)
+@query_logged("query.tasks")
 async def submit_task(req: TaskRequest):
     prompts = [prompt.strip() for prompt in req.prompts if prompt.strip()]
     if not prompts:
         raise HTTPException(status_code=422, detail="At least one non-empty prompt is required.")
-    task_id = task_queue.submit(prompts, session_id=req.session_id)
+    task_id = task_queue.submit(
+        prompts, session_id=req.session_id, request_id=request_id_context.get()
+    )
     return {"task_id": task_id, "status": "queued"}
 
 
@@ -227,14 +378,17 @@ async def task_status(task_id: str):
     return task
 
 @app.post("/query")
+@query_logged("query")
 async def query(req: QueryRequest):
 
-    started = time.perf_counter()
     request_agent = new_request_agent()
     try:
         prompt = request_agent.safety.validate(req.prompt)
         if is_long_running_prompt(prompt):
-            task_id = task_queue.submit([prompt], session_id=req.session_id)
+            task_id = task_queue.submit(
+                [prompt], session_id=req.session_id,
+                request_id=request_id_context.get(),
+            )
             return JSONResponse(
                 status_code=202,
                 content={
@@ -252,21 +406,17 @@ async def query(req: QueryRequest):
         else:
             resp = await run_in_threadpool(request_agent.run, req.prompt, req.session_id)
     except UnsafePromptError as exc:
-        logger.warning("query_rejected session_id=%s reason=%s", req.session_id, str(exc))
+        log_event(logging.WARNING, "agent.query.rejected", "Agent query rejected",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        logger.error("query_failed session_id=%s error=%s", req.session_id, str(exc))
+        log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=502, detail="Upstream agent service failed.") from exc
     except Exception as exc:
-        logger.exception("query_unexpected_failure session_id=%s", req.session_id)
+        log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=500, detail="Internal agent error.") from exc
-    finally:
-        logger.info(
-            "query_complete session_id=%s duration_ms=%.2f usage=%s",
-            req.session_id,
-            (time.perf_counter() - started) * 1000,
-            getattr(request_agent, "last_usage", {}),
-        )
     return {
         "response": resp,
         "session_id": req.session_id,
@@ -275,8 +425,8 @@ async def query(req: QueryRequest):
 
 
 @app.post("/query/multi-agent")
+@query_logged("query.multi_agent")
 async def query_multi_agent(req: QueryRequest):
-    started = time.perf_counter()
     request_agent = new_request_agent()
     try:
         prompt = request_agent.safety.validate(req.prompt)
@@ -284,21 +434,17 @@ async def query_multi_agent(req: QueryRequest):
             request_agent.multi_agent_plan_and_execute, prompt, req.session_id
         )
     except UnsafePromptError as exc:
-        logger.warning("multi_agent_query_rejected session_id=%s reason=%s", req.session_id, str(exc))
+        log_event(logging.WARNING, "agent.query.rejected", "Agent query rejected",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        logger.error("multi_agent_query_failed session_id=%s error=%s", req.session_id, str(exc))
+        log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=502, detail="Upstream agent service failed.") from exc
     except Exception as exc:
-        logger.exception("multi_agent_query_unexpected_failure session_id=%s", req.session_id)
+        log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=500, detail="Internal agent error.") from exc
-    finally:
-        logger.info(
-            "multi_agent_query_complete session_id=%s duration_ms=%.2f usage=%s",
-            req.session_id,
-            (time.perf_counter() - started) * 1000,
-            getattr(request_agent, "last_usage", {}),
-        )
     return {
         "response": result.response,
         "session_id": req.session_id,
@@ -307,6 +453,7 @@ async def query_multi_agent(req: QueryRequest):
 
 
 @app.post("/query/workflow")
+@query_logged("query.workflow")
 async def query_workflow(req: WorkflowRequest):
     """LangGraph workflow: branching, model retry, and human tool approval.
 
@@ -328,18 +475,22 @@ async def query_workflow(req: WorkflowRequest):
             _run_workflow, request_agent, thread_id, initial_state
         )
     except UnsafePromptError as exc:
-        logger.warning("workflow_query_rejected session_id=%s reason=%s", req.session_id, str(exc))
+        log_event(logging.WARNING, "agent.query.rejected", "Agent query rejected",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        logger.error("workflow_query_failed session_id=%s error=%s", req.session_id, str(exc))
+        log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=502, detail="Upstream agent service failed.") from exc
     except Exception as exc:
-        logger.exception("workflow_query_unexpected_failure session_id=%s", req.session_id)
+        log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=500, detail="Internal agent error.") from exc
     return _workflow_response(snapshot, request_agent, req.session_id, thread_id)
 
 
 @app.post("/query/workflow/{thread_id}/resume")
+@query_logged("query.workflow.resume")
 async def resume_workflow(thread_id: str, req: WorkflowResumeRequest):
     """Approve or reject a paused workflow run and resume it."""
     request_agent = new_request_agent()
@@ -348,7 +499,8 @@ async def resume_workflow(thread_id: str, req: WorkflowResumeRequest):
             _run_workflow, request_agent, thread_id, None, req.approved
         )
     except Exception as exc:
-        logger.exception("workflow_resume_unexpected_failure thread_id=%s", thread_id)
+        log_event(logging.ERROR, "agent.workflow.resume.failed", "Workflow resume failed",
+                  error_type=type(exc).__name__)
         raise HTTPException(status_code=500, detail="Internal agent error.") from exc
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Workflow run not found or already finished.")
@@ -357,15 +509,24 @@ async def resume_workflow(thread_id: str, req: WorkflowResumeRequest):
 
 @app.post("/query/stream")
 async def query_stream(req: QueryRequest):
+    request_correlation_id = request_id_context.get()
+
     def event_stream():
-        started = time.perf_counter()
-        request_agent = new_request_agent()
+        query_manager = query_scope(
+            request_correlation_id, "query.stream", req.prompt
+        )
+        query_outcome = query_manager.__enter__()
         try:
+            request_agent = new_request_agent()
             request_agent.last_usage = request_agent._empty_usage()
             yield sse_event({"type": "status", "status": "started"})
             prompt = request_agent.safety.validate(req.prompt)
             if is_long_running_prompt(prompt):
-                task_id = task_queue.submit([prompt], session_id=req.session_id)
+                task_id = task_queue.submit(
+                    [prompt], session_id=req.session_id,
+                    request_id=request_correlation_id,
+                )
+                query_outcome["status"] = "queued"
                 subscriber = task_queue.subscribe(task_id)
                 try:
                     while True:
@@ -384,6 +545,7 @@ async def query_stream(req: QueryRequest):
                             yield sse_event({"type": "final", "task_id": task_id, "content": result, "session_id": req.session_id})
                             return
                         if event.get("status") == "failed":
+                            query_outcome["status"] = "failed"
                             yield sse_event({"type": "error", "task_id": task_id, "message": event.get("error", "Task failed")})
                             return
                 finally:
@@ -440,7 +602,7 @@ the documents.
                 )
 
             if "calculate" in prompt.lower():
-                result = request_agent.tools.calc(prompt)
+                result = run_tool("calc", lambda: request_agent.tools.calc(prompt))
                 request_agent.last_usage = request_agent._empty_usage()
                 payload = {
                     "type": "final",
@@ -466,24 +628,25 @@ the documents.
             request_agent.memory.add(req.session_id, prompt, response)
             request_agent.long_term_memory.add(req.session_id, prompt, response)
         except UnsafePromptError as exc:
-            logger.warning("query_rejected session_id=%s reason=%s", req.session_id, str(exc))
+            query_outcome["status"] = "failed"
+            log_event(logging.WARNING, "agent.query.rejected", "Agent query rejected",
+                      error_type=type(exc).__name__)
             yield sse_event({"type": "error", "message": str(exc)})
         except RuntimeError as exc:
-            logger.error("query_failed session_id=%s error=%s", req.session_id, str(exc))
+            query_outcome["status"] = "failed"
+            log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                      error_type=type(exc).__name__)
             yield sse_event({"type": "error", "message": "Upstream agent service failed."})
         except Exception as exc:
-            logger.exception("query_unexpected_failure session_id=%s", req.session_id)
+            query_outcome["status"] = "failed"
+            log_event(logging.ERROR, "agent.query.failed", "Agent query failed",
+                      error_type=type(exc).__name__)
             yield sse_event({"type": "error", "message": "Internal agent error."})
         finally:
-            logger.info(
-                "query_complete session_id=%s duration_ms=%.2f usage=%s",
-                req.session_id,
-                (time.perf_counter() - started) * 1000,
-                getattr(request_agent, "last_usage", {}),
-            )
+            query_manager.__exit__(None, None, None)
 
     return StreamingResponse(
-        event_stream(),
+        context_preserving_iterator(event_stream()),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

@@ -36,6 +36,24 @@ cache with `AGENT_CACHE_TTL_SECONDS` (default `300`) and
 the cache. Query responses include `usage.cache_hit` and estimated token
 counts when the provider does not return usage metadata.
 
+## Structured request logs
+
+Agent logs are JSON records on stdout and use the same request ID returned in
+`X-Request-ID`. Baoview forwards its validated request ID to Agent; Bookview
+requests retain their existing correlation header. Query-start records include
+the full user query. Tool records include actual execution order, outcome,
+duration, and result size/count; model-call records include provider/model,
+token counts and source, cache status, duration, and estimated cost.
+
+Request summaries aggregate tool order, tokens, and estimated cost across model
+calls. Configure the per-million-token input and output rates with
+`<PROVIDER>_INPUT_COST_PER_1M_TOKENS` and
+`<PROVIDER>_OUTPUT_COST_PER_1M_TOKENS` (for example,
+`OPENAI_INPUT_COST_PER_1M_TOKENS`). Costs are explicitly estimates; if rates
+are not configured, logs mark cost as unknown. Raw tool arguments/results and
+credentials are not logged. Set `AGENT_LOG_LEVEL` to control verbosity, and
+`AGENT_ENVIRONMENT` to label the environment.
+
 In VS Code, select the project interpreter with **Python: Select Interpreter**
 and choose `.venv/bin/python` (or `.venv\Scripts\python.exe` on Windows).
 
@@ -198,6 +216,31 @@ curl -X POST http://localhost:8000/query \
   -H "Content-Type: application/json" \
   -d '{"prompt":"Hello","session_id":"demo"}'
 ```
+
+### Bookview integration
+
+The existing Agent Service exposes a separate stateless endpoint for authenticated
+Bookview requests:
+
+```text
+POST /bookview/query
+Authorization: Bearer <BOOKVIEW_AGENT_SERVICE_TOKEN>
+X-Bookview-Delegation: <short-lived Bookview-signed capability>
+X-Request-ID: <Bookview request ID>
+```
+
+Only the existing Bookview allowlist is available: catalog search, visible
+collection statistics, the requesting member's own reading history, and
+collection-based recommendations. The dedicated path does not use generic
+query tools, conversation memory, long-term memory, or Qdrant. It calls fixed
+Bookview GET routes with `BOOKVIEW_AGENT_TOKEN`; it does not accept a URL,
+member ID, or SQL from the caller.
+
+Configure `BOOKVIEW_AGENT_SERVICE_TOKEN` to match Bookview's outbound service
+credential, `BOOKVIEW_AGENT_TOKEN` to match Bookview's Agent-read credential,
+and `BOOKVIEW_BASE_URL` to the Bookview service root. The two tokens must be
+different random secrets of at least 32 bytes. Bookview signs and validates the
+delegated principal; the Agent only forwards that capability and request ID.
 
 Coordinated query:
 
@@ -442,6 +485,7 @@ provider's current prices and adjust the profiles in
 
 - `src/main.py` - FastAPI health, query, SSE, and background-task endpoints
 - `src/agent.py` - RAG context, memory, provider calls, usage, and response cache
+- `src/bookview_agent.py` - stateless Bookview-only read capabilities
 - `src/planner.py` - deterministic planner and tool/agent executor
 - `src/multi_agent.py` - experimental worker-message coordinator and ordered result aggregator
 - `src/task_queue.py` - in-process task queue and event subscriptions

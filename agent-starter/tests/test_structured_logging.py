@@ -1,0 +1,392 @@
+import io
+import json
+import logging
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.agent import Agent
+from src.main import app
+from src import main as main_module
+from src.structured_logging import (
+    JsonLogFormatter,
+    call_model,
+    logger as structured_logger,
+    query_scope,
+    record_model_call,
+    run_tool,
+)
+
+
+def _capture_logs(monkeypatch):
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonLogFormatter())
+    monkeypatch.setattr(structured_logger, "handlers", [handler])
+    monkeypatch.setattr(structured_logger, "propagate", False)
+    return stream
+
+
+class _FakeAgent:
+    def __init__(self):
+        self.last_usage = {}
+        self.safety = type("Safety", (), {"validate": lambda _self, value: value})()
+        self.memory = type("Memory", (), {
+            "get": lambda _self, _session: [],
+            "add": lambda _self, *_args: None,
+        })()
+        self.long_term_memory = type("LongTermMemory", (), {
+            "search": lambda _self, _prompt, top_k=2: [],
+            "add": lambda _self, *_args: None,
+        })()
+        self.retriever = type("Retriever", (), {
+            "retrieve": lambda _self, _prompt, top_k=3: [],
+        })()
+        self.tools = type("Tools", (), {
+            "calc": lambda _self, _prompt: "Calculation result: 3",
+        })()
+
+    def new_request(self):
+        return self
+
+    def plan_and_execute(self, prompt, session_id="default"):
+        return type("Result", (), {"response": "safe answer"})()
+
+    def multi_agent_plan_and_execute(self, prompt, session_id="default"):
+        return type("Result", (), {"response": "safe answer"})()
+
+    @staticmethod
+    def _is_follow_up(prompt, history):
+        return False
+
+    @staticmethod
+    def _empty_usage():
+        return {}
+
+    @staticmethod
+    def iter_model_stream(prompt):
+        yield "safe answer"
+
+
+def test_query_events_capture_prompt_and_request_id(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "test")
+    monkeypatch.setattr(main_module, "agent", _FakeAgent())
+    query = "What is my private policy question?"
+    response = TestClient(app).post(
+        "/query",
+        json={"prompt": query},
+        headers={"X-Request-ID": "e2e-request.123"},
+    )
+
+    assert response.status_code == 200
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    query_records = [item for item in records if item["event"].startswith("agent.query.")]
+    assert [item["event"] for item in query_records] == [
+        "agent.query.started", "agent.query.completed",
+    ]
+    assert query_records[0]["timestamp"].endswith("Z")
+    assert query_records[0]["level"] == "INFO"
+    assert query_records[0]["service"] == "agent"
+    assert query_records[0]["environment"] == "test"
+    assert query_records[0]["message"] == "Agent query started"
+    assert all(item["request_id"] == "e2e-request.123" for item in query_records)
+    assert query_records[0]["query"] == query
+    assert query_records[-1]["status"] == "completed"
+    assert query_records[-1]["tool_sequence"] == []
+
+
+def test_multi_agent_and_stream_queries_keep_request_id(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setattr(main_module, "agent", _FakeAgent())
+    client = TestClient(app)
+    for path in ("/query/multi-agent", "/query/stream"):
+        identifier = f"request-{path.rsplit('/', 1)[-1]}"
+        response = client.post(
+            path,
+            json={"prompt": "follow this safe query"},
+            headers={"X-Request-ID": identifier},
+        )
+        assert response.status_code == 200
+        assert response.headers["X-Request-ID"] == identifier
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    queries = [item for item in records if item["event"].startswith("agent.query.")]
+    assert {item["request_id"] for item in queries} == {
+        "request-multi-agent", "request-stream",
+    }
+    assert len(queries) == 4
+
+
+def test_workflow_and_bookview_query_events_are_correlated(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setattr(main_module, "new_request_agent", _FakeAgent)
+    monkeypatch.setattr(
+        main_module,
+        "_run_workflow",
+        lambda *_args, **_kwargs: type(
+            "Snapshot", (), {"values": {"response": "safe answer", "log": []}, "next": []}
+        )(),
+    )
+    workflow_response = TestClient(app).post(
+        "/query/workflow",
+        json={"prompt": "workflow question"},
+        headers={"X-Request-ID": "workflow-request"},
+    )
+    assert workflow_response.status_code == 200
+
+    monkeypatch.setenv("BOOKVIEW_AGENT_SERVICE_TOKEN", "a" * 40)
+    monkeypatch.setenv("BOOKVIEW_AGENT_TOKEN", "b" * 40)
+    monkeypatch.setattr(
+        main_module, "run_bookview_query",
+        lambda prompt, request_id, delegation: {"response": "safe answer"},
+    )
+    bookview_response = TestClient(app).post(
+        "/bookview/query",
+        json={"prompt": "bookview question"},
+        headers={
+            "X-Request-ID": "bookview-request",
+            "Authorization": f"Bearer {'a' * 40}",
+            "X-Bookview-Delegation": "delegated-user",
+        },
+    )
+    assert bookview_response.status_code == 200
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    queries = [item for item in records if item["event"].startswith("agent.query.")]
+    assert {
+        item["request_id"] for item in queries
+    } == {"workflow-request", "bookview-request"}
+    assert len(queries) == 4
+    assert next(item for item in queries if item["operation"] == "bookview.query")["query"] == (
+        "bookview question"
+    )
+
+
+def test_tool_events_record_order_status_and_never_result_content(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    with query_scope("tool-request", "test", "safe query"):
+        assert run_tool("calc", lambda: "Calculation result: 3") == "Calculation result: 3"
+        assert run_tool(
+            "query_policies",
+            lambda: "FF policy query failed: HTTP 503. secret-tool-result",
+        )
+        run_tool("secret-untrusted-tool-name", lambda: "safe metadata only")
+
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    tools = [item for item in records if item["event"].startswith("agent.tool.")]
+    assert [(item["tool_name"], item["sequence_index"], item["status"]) for item in tools] == [
+        ("calc", 1, "succeeded"),
+        ("query_policies", 2, "failed"),
+        ("unknown", 3, "succeeded"),
+    ]
+    assert all(item["request_id"] == "tool-request" for item in tools)
+    assert "secret-tool-result" not in stream.getvalue()
+    assert "secret-untrusted-tool-name" not in stream.getvalue()
+    summary = next(item for item in records if item["event"] == "agent.query.completed")
+    assert summary["tool_sequence"] == [
+        {"index": 1, "name": "calc", "status": "succeeded"},
+        {"index": 2, "name": "query_policies", "status": "failed"},
+        {"index": 3, "name": "unknown", "status": "succeeded"},
+    ]
+
+
+def test_model_call_usage_aggregates_multiple_calls_and_labels_estimates(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("MODEL_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("OPENAI_INPUT_COST_PER_1M_TOKENS", "2")
+    monkeypatch.setenv("OPENAI_OUTPUT_COST_PER_1M_TOKENS", "4")
+
+    class _Usage:
+        prompt_tokens = 10
+        completion_tokens = 5
+        total_tokens = 15
+
+    class _Completions:
+        def create(self, **kwargs):
+            return type(
+                "Completion",
+                (),
+                {
+                    "choices": [
+                        type(
+                            "Choice",
+                            (),
+                            {"message": type("Message", (), {"content": "answer"})()},
+                        )()
+                    ],
+                    "usage": _Usage(),
+                },
+            )()
+
+    fake_client = type(
+        "Client",
+        (),
+        {"chat": type("Chat", (), {"completions": _Completions()})()},
+    )()
+    monkeypatch.setattr("src.agent.OpenAI", lambda **kwargs: fake_client)
+    agent = Agent()
+    with query_scope("model-request", "test", "query text"):
+        assert agent.model_call("first prompt") == "answer"
+        assert agent.model_call("second prompt") == "answer"
+
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    calls = [item for item in records if item["event"] == "agent.model.call.completed"]
+    assert len(calls) == 2
+    assert all(item["token_source"] == "provider_reported" for item in calls)
+    assert all(item["cost_status"] == "estimated" for item in calls)
+    summary = next(item for item in records if item["event"] == "agent.query.completed")
+    assert (summary["input_tokens"], summary["output_tokens"], summary["total_tokens"]) == (
+        20, 10, 30,
+    )
+    assert summary["estimated_cost_usd"] == 0.00008
+
+
+def test_query_correlates_multiple_model_calls_and_aggregates_usage(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("MODEL_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("OPENAI_INPUT_COST_PER_1M_TOKENS", "2")
+    monkeypatch.setenv("OPENAI_OUTPUT_COST_PER_1M_TOKENS", "4")
+    contents = iter([
+        '{"steps":[{"action":"respond","input":"answer safely"}]}',
+        "answer",
+    ])
+
+    class _Usage:
+        prompt_tokens = 10
+        completion_tokens = 5
+        total_tokens = 15
+
+    class _Completions:
+        def create(self, **kwargs):
+            return type(
+                "Completion",
+                (),
+                {
+                    "choices": [
+                        type(
+                            "Choice",
+                            (),
+                            {"message": type("Message", (), {"content": next(contents)})()},
+                        )()
+                    ],
+                    "usage": _Usage(),
+                },
+            )()
+
+    client = type(
+        "Client",
+        (),
+        {"chat": type("Chat", (), {"completions": _Completions()})()},
+    )()
+    monkeypatch.setattr("src.agent.OpenAI", lambda **kwargs: client)
+
+    class _Memory:
+        get = lambda _self, _session: []
+        add = lambda _self, *_args: None
+
+    class _LongTermMemory(_Memory):
+        search = lambda _self, _prompt, top_k=2: []
+
+    class _Retriever:
+        retrieve = lambda _self, _prompt, top_k=3: []
+
+    monkeypatch.setattr(
+        main_module,
+        "agent",
+        Agent(
+            retriever=_Retriever(),
+            memory=_Memory(),
+            long_term_memory=_LongTermMemory(),
+            tools=object(),
+        ),
+    )
+    response = TestClient(app).post(
+        "/query",
+        json={"prompt": "integration request question"},
+        headers={"X-Request-ID": "model-e2e-request"},
+    )
+    assert response.status_code == 200
+
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    model_events = [item for item in records if item["event"] == "agent.model.call.completed"]
+    assert len(model_events) == 2
+    assert all(item["request_id"] == "model-e2e-request" for item in model_events)
+    summary = next(item for item in records if item["event"] == "agent.query.completed")
+    assert summary["request_id"] == "model-e2e-request"
+    assert (summary["input_tokens"], summary["output_tokens"], summary["total_tokens"]) == (
+        20, 10, 30,
+    )
+    assert summary["estimated_cost_usd"] == 0.00008
+
+
+def test_model_cost_is_unknown_without_configured_rates(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("MODEL_PROVIDER", "openai")
+    monkeypatch.delenv("OPENAI_INPUT_COST_PER_1M_TOKENS", raising=False)
+    monkeypatch.delenv("OPENAI_OUTPUT_COST_PER_1M_TOKENS", raising=False)
+    record_model_call(
+        provider="openai", model="test-model", input_tokens=3, output_tokens=2,
+        token_source="estimated", cache_status="miss", duration_ms=1.0,
+        estimated_cost_usd=None,
+    )
+    with query_scope("unknown-cost", "test", "query"):
+        record_model_call(
+            provider="openai", model="test-model", input_tokens=3, output_tokens=2,
+            token_source="estimated", cache_status="miss", duration_ms=1.0,
+            estimated_cost_usd=None,
+        )
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert records[0]["token_source"] == "estimated"
+    assert records[0]["estimated_cost_usd"] is None
+    assert records[0]["cost_status"] == "unknown"
+    summary = next(item for item in records if item["event"] == "agent.query.completed")
+    assert summary["estimated_cost_usd"] is None
+    assert summary["cost_status"] == "unknown"
+
+
+def test_bookview_model_calls_use_structured_usage_events(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("OPENAI_INPUT_COST_PER_1M_TOKENS", "1")
+    monkeypatch.setenv("OPENAI_OUTPUT_COST_PER_1M_TOKENS", "2")
+    completion = type(
+        "Completion",
+        (),
+        {
+            "usage": {"prompt_tokens": 12, "completion_tokens": 7},
+            "choices": [
+                type("Choice", (), {
+                    "message": type("Message", (), {"content": "private result"})()
+                })()
+            ],
+        },
+    )()
+    with query_scope("bookview-model", "bookview.query", "private query"):
+        assert call_model(
+            "openai", "test-model", [{"role": "user", "content": "private query"}],
+            lambda: completion,
+        ) is completion
+
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    model_event = next(item for item in records if item["event"] == "agent.model.call.completed")
+    assert model_event["request_id"] == "bookview-model"
+    assert (model_event["input_tokens"], model_event["output_tokens"]) == (12, 7)
+    assert model_event["cost_status"] == "estimated"
+    assert "private result" not in stream.getvalue()
+    assert "private query" in stream.getvalue()
+
+
+def test_tool_exception_logs_type_without_exception_content(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    with query_scope("tool-error-request", "test", "safe query"):
+        with pytest.raises(RuntimeError):
+            run_tool("search_web", lambda: (_ for _ in ()).throw(
+                RuntimeError("private-result-and-token")
+            ))
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    failed = next(item for item in records if item["event"] == "agent.tool.failed")
+    assert failed["tool_name"] == "search_web"
+    assert failed["status"] == "failed"
+    assert failed["error_type"] == "RuntimeError"
+    assert failed["request_id"] == "tool-error-request"
+    assert "private-result-and-token" not in stream.getvalue()

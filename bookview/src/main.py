@@ -31,6 +31,11 @@ from pydantic import BaseModel, Field, root_validator, validator
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import store
+from .agent_security import (
+    DelegationError,
+    issue_principal_capability,
+    verify_principal_capability,
+)
 from .logging_config import configure_logging, log_event, request_id_context
 
 
@@ -106,6 +111,10 @@ async def request_logging_middleware(
                 headers={"X-Request-ID": request_id},
             )
         response.headers["X-Request-ID"] = request_id
+        if request.url.path == "/api/agent/query" or request.url.path.startswith(
+            "/api/internal/agent/"
+        ) or request.url.path == "/api/internal/catalog/search":
+            response.headers["Cache-Control"] = "no-store"
         if request.url.path != "/health":
             status_code = response.status_code
             level = (
@@ -143,6 +152,17 @@ app.add_middleware(
 class StrictModel(BaseModel):
     class Config:
         extra = "forbid"
+
+
+class AgentQueryRequest(StrictModel):
+    prompt: str = Field(..., min_length=1, max_length=1000)
+
+    @validator("prompt")
+    def normalize_prompt(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("prompt must not be blank")
+        return value
 
 
 class CategoryCreate(StrictModel):
@@ -588,15 +608,7 @@ def _oidc_client():
     return oauth.authentik
 
 
-def require_user(request: Request) -> dict:
-    if request.session.get("guest_mode") is True:
-        log_event(
-            logger,
-            logging.WARNING,
-            "auth.access.denied",
-            reason="guest_read_only",
-        )
-        raise HTTPException(status_code=403, detail="Guest access is read-only.")
+def _session_authenticated_user(request: Request, register_member: bool = True) -> dict:
     user = request.session.get("user")
     if not isinstance(user, dict) or not user.get("email"):
         log_event(
@@ -617,13 +629,26 @@ def require_user(request: Request) -> dict:
         )
         raise HTTPException(status_code=403, detail="This account is not allowed to use Bookview.")
     member_id = str(user.get("sub") or email)
-    store.register_member(
-        _database_path(),
-        member_id,
-        email,
-        str(user.get("name") or email),
-    )
+    if register_member:
+        store.register_member(
+            _database_path(),
+            member_id,
+            email,
+            str(user.get("name") or email),
+        )
     return user
+
+
+def require_user(request: Request) -> dict:
+    if request.session.get("guest_mode") is True:
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.access.denied",
+            reason="guest_read_only",
+        )
+        raise HTTPException(status_code=403, detail="Guest access is read-only.")
+    return _session_authenticated_user(request)
 
 
 def require_reader(request: Request) -> dict:
@@ -638,8 +663,20 @@ def require_reader(request: Request) -> dict:
     return {**user, "guest": False}
 
 
+def require_agent_query_reader(request: Request) -> dict:
+    if request.session.get("guest_mode") is True:
+        return {
+            "sub": "guest",
+            "name": "访客",
+            "email": "",
+            "guest": True,
+        }
+    return {**_session_authenticated_user(request, register_member=False), "guest": False}
+
+
 def require_agent_token(authorization: str | None = Header(default=None)) -> None:
     expected = os.getenv("BOOKVIEW_AGENT_TOKEN", "")
+    service_token = os.getenv("BOOKVIEW_AGENT_SERVICE_TOKEN", "")
     if not expected:
         raise HTTPException(status_code=503, detail="Bookview Agent access is not configured.")
     if len(expected.encode("utf-8")) < 32:
@@ -647,12 +684,182 @@ def require_agent_token(authorization: str | None = Header(default=None)) -> Non
             status_code=503,
             detail="BOOKVIEW_AGENT_TOKEN must be at least 32 bytes.",
         )
+    if service_token and hmac.compare_digest(expected, service_token):
+        raise HTTPException(
+            status_code=503,
+            detail="Bookview Agent service credentials must be distinct.",
+        )
     if not authorization or not hmac.compare_digest(authorization, f"Bearer {expected}"):
         raise HTTPException(
             status_code=401,
             detail="Invalid service token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def require_agent_principal(
+    request: Request,
+    delegation: str | None = Header(default=None, alias="X-Bookview-Delegation"),
+    _: None = Depends(require_agent_token),
+) -> dict:
+    if not delegation:
+        raise HTTPException(status_code=401, detail="Delegated principal is required.")
+    try:
+        return verify_principal_capability(
+            delegation,
+            request.state.request_id,
+            required_scope=None,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Bookview Agent delegation is not configured."
+        ) from exc
+    except DelegationError as exc:
+        raise HTTPException(status_code=401, detail="Invalid delegated principal.") from exc
+
+
+def _require_agent_scope(principal: dict, scope: str) -> None:
+    if scope not in principal["scope"]:
+        raise HTTPException(status_code=403, detail="Delegated capability is insufficient.")
+
+
+def _agent_service_url() -> str:
+    value = os.getenv("BOOKVIEW_AGENT_SERVICE_URL", "").strip().rstrip("/")
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise RuntimeError("BOOKVIEW_AGENT_SERVICE_URL is invalid.") from exc
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.path not in {"", "/"}
+        or parts.query
+        or parts.fragment
+    ):
+        raise RuntimeError("BOOKVIEW_AGENT_SERVICE_URL must be an HTTP(S) service root.")
+    token = os.getenv("BOOKVIEW_AGENT_SERVICE_TOKEN", "")
+    if len(token.encode("utf-8")) < 32:
+        raise RuntimeError("BOOKVIEW_AGENT_SERVICE_TOKEN must be at least 32 bytes.")
+    read_token = os.getenv("BOOKVIEW_AGENT_TOKEN", "")
+    if (
+        len(read_token.encode("utf-8")) < 32
+        or hmac.compare_digest(token, read_token)
+    ):
+        raise RuntimeError("Bookview Agent service credentials must be distinct.")
+    return value
+
+
+async def _call_agent_service(prompt: str, request_id: str, delegation: str) -> dict:
+    try:
+        url = f"{_agent_service_url()}/bookview/query"
+        token = os.environ["BOOKVIEW_AGENT_SERVICE_TOKEN"]
+    except RuntimeError as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.query.failed",
+            error_type=type(exc).__name__,
+            status="not_configured",
+        )
+        raise HTTPException(
+            status_code=503, detail="Bookview Agent is not configured."
+        ) from exc
+    timeout = httpx.Timeout(connect=3.0, read=65.0, write=3.0, pool=3.0)
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            response = await client.post(
+                url,
+                json={"prompt": prompt},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Bookview-Delegation": delegation,
+                    "X-Request-ID": request_id,
+                },
+            )
+        response.raise_for_status()
+        result = response.json()
+    except httpx.TimeoutException as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            "agent.query.failed",
+            error_type=type(exc).__name__,
+            error_code="AGENT_TIMEOUT",
+            stage="agent_service",
+            status="timeout",
+        )
+        raise HTTPException(status_code=504, detail="Bookview Agent request timed out.") from exc
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.headers.get("X-Bookview-Agent-Error-Code", "")
+        stage = exc.response.headers.get("X-Bookview-Agent-Stage", "")
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", code):
+            code = "AGENT_UPSTREAM_HTTP_ERROR"
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", stage):
+            stage = "agent_service"
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.query.failed",
+            error_type=type(exc).__name__,
+            error_code=code,
+            stage=stage,
+            upstream_status=exc.response.status_code,
+            status="upstream_error",
+        )
+        raise HTTPException(status_code=502, detail="Bookview Agent is unavailable.") from exc
+    except (httpx.RequestError, ValueError) as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.query.failed",
+            error_type=type(exc).__name__,
+            error_code="AGENT_UNAVAILABLE",
+            stage="agent_service",
+            status="upstream_error",
+        )
+        raise HTTPException(status_code=502, detail="Bookview Agent is unavailable.") from exc
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("response"), str)
+        or len(result["response"]) > 10000
+        or not isinstance(result.get("book_ids"), list)
+    ):
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.query.failed",
+            error_type="InvalidAgentResponse",
+            error_code="INVALID_AGENT_RESPONSE",
+            stage="response_validation",
+            status="upstream_error",
+        )
+        raise HTTPException(status_code=502, detail="Bookview Agent returned an invalid response.")
+    return result
+
+
+def _authorized_agent_sources(book_ids: list, is_guest: bool) -> list[dict]:
+    sources = []
+    for book_id in book_ids[:20]:
+        if not isinstance(book_id, str) or not book_id.startswith("book-"):
+            continue
+        try:
+            book = store.get_book(_database_path(), book_id, is_guest=is_guest)
+        except store.BookNotFoundError:
+            continue
+        sources.append(
+            {
+                "id": book["id"],
+                "title": book["title"],
+                "authors": book["authors"],
+            }
+        )
+    return sources
 
 
 @app.on_event("startup")
@@ -1298,6 +1505,46 @@ def get_current_user(user: dict = Depends(require_reader)) -> dict:
     }
 
 
+@app.post("/api/agent/query")
+async def query_bookview_agent(
+    payload: AgentQueryRequest,
+    request: Request,
+    response: Response,
+    user: dict = Depends(require_agent_query_reader),
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    started_at = time.perf_counter()
+    request_id = request.state.request_id
+    try:
+        delegation = issue_principal_capability(
+            str(user.get("sub") or user.get("email") or ""),
+            bool(user["guest"]),
+            request_id,
+        )
+    except RuntimeError as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.query.failed",
+            error_type=type(exc).__name__,
+            status="not_configured",
+        )
+        raise HTTPException(
+            status_code=503, detail="Bookview Agent delegation is not configured."
+        ) from exc
+    result = await _call_agent_service(payload.prompt, request_id, delegation)
+    sources = _authorized_agent_sources(result["book_ids"], user["guest"])
+    log_event(
+        logger,
+        logging.INFO,
+        "agent.query.completed",
+        duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+        result_count=len(sources),
+        status="success",
+    )
+    return {"response": result["response"], "sources": sources}
+
+
 @app.get("/api/statistics/annual")
 def get_annual_statistics(
     year: Optional[int] = Query(default=None, ge=1900),
@@ -1790,15 +2037,25 @@ def search_catalog(
     )
 
 
-@app.get("/api/internal/catalog/search", dependencies=[Depends(require_agent_token)])
+@app.get("/api/internal/catalog/search")
 def search_catalog_for_agent(
     query: str = Query("", max_length=250),
+    category: Optional[str] = Query(None, max_length=60),
     limit: int = Query(20, ge=1, le=50),
+    principal: dict = Depends(require_agent_principal),
 ) -> list[dict]:
+    _require_agent_scope(principal, "catalog:search")
     started_at = time.perf_counter()
     log_event(logger, logging.INFO, "agent.query.started")
     try:
-        books = store.list_books(_database_path(), query, None, limit)
+        books = store.list_books(
+            _database_path(),
+            query,
+            category,
+            limit,
+            is_guest=principal["is_guest"],
+            member_id=principal["member_id"],
+        )
     except Exception as exc:
         log_event(
             logger,
@@ -1807,7 +2064,9 @@ def search_catalog_for_agent(
             duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
             error_type=type(exc).__name__,
         )
-        raise
+        raise HTTPException(
+            status_code=502, detail="Bookview catalog search failed."
+        ) from exc
     log_event(
         logger,
         logging.INFO,
@@ -1816,4 +2075,107 @@ def search_catalog_for_agent(
         result_count=len(books),
         status="success",
     )
-    return books
+    return [
+        {
+            "id": book["id"],
+            "title": book["title"],
+            "authors": book["authors"],
+            "categories": book["categories"],
+            "description": book["description"],
+        }
+        for book in books
+    ]
+
+
+@app.get("/api/internal/agent/collections")
+def read_agent_collections(
+    include_activity: bool = Query(default=False),
+    principal: dict = Depends(require_agent_principal),
+) -> dict:
+    _require_agent_scope(principal, "collections:read")
+    try:
+        return store.category_distribution(
+            _database_path(),
+            is_guest=principal["is_guest"],
+            member_id=principal["member_id"],
+            include_activity=include_activity,
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.read.failed",
+            capability="collections",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(status_code=502, detail="Bookview collection analysis failed.") from exc
+
+
+@app.get("/api/internal/agent/categories")
+def read_agent_categories(
+    principal: dict = Depends(require_agent_principal),
+) -> list[str]:
+    _require_agent_scope(principal, "collections:read")
+    try:
+        return store.list_categories(
+            _database_path(),
+            is_guest=principal["is_guest"],
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.read.failed",
+            capability="categories",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=502, detail="Bookview categories are unavailable."
+        ) from exc
+
+
+@app.get("/api/internal/agent/reading-history")
+def read_agent_history(
+    limit: int = Query(20, ge=1, le=20),
+    principal: dict = Depends(require_agent_principal),
+) -> dict:
+    _require_agent_scope(principal, "reading-history:read")
+    try:
+        return store.list_member_reading_history(
+            _database_path(),
+            None if principal["is_guest"] else principal["member_id"],
+            limit,
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.read.failed",
+            capability="reading_history",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(status_code=502, detail="Bookview reading history is unavailable.") from exc
+
+
+@app.get("/api/internal/agent/recommendations")
+def read_agent_recommendations(
+    limit: int = Query(20, ge=1, le=20),
+    principal: dict = Depends(require_agent_principal),
+) -> dict:
+    _require_agent_scope(principal, "recommendations:read")
+    try:
+        return store.recommendation_candidates(
+            _database_path(),
+            limit,
+            is_guest=principal["is_guest"],
+            member_id=principal["member_id"],
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.read.failed",
+            capability="recommendations",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(status_code=502, detail="Bookview recommendations are unavailable.") from exc
