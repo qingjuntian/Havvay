@@ -2131,6 +2131,96 @@ def test_agent_category_search_matches_exact_categories_only(monkeypatch, tmp_pa
     assert response.json()[0]["categories"] == ["科普"]
 
 
+def test_internal_agent_categories_respect_guest_visibility(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    database_path = tmp_path / "bookview.sqlite3"
+    store.initialize_store(database_path)
+    guest_book = store.create_book(
+        database_path,
+        {
+            "title": "Shared history",
+            "authors": [],
+            "categories": ["访客可见历史"],
+            "sharing_level": "guest",
+        },
+    )
+    store.create_book(
+        database_path,
+        {
+            "title": "Private history",
+            "authors": [],
+            "categories": ["家庭私有分类"],
+            "sharing_level": "family",
+        },
+    )
+
+    with client:
+        response = client.get(
+            "/api/internal/agent/categories",
+            headers=_agent_read_headers(
+                monkeypatch,
+                request_id="guest-category-request",
+                member_id="guest",
+                is_guest=True,
+            ),
+        )
+
+    assert response.status_code == 200
+    assert response.json() == ["访客可见历史"]
+    assert guest_book["categories"] == ["访客可见历史"]
+
+
+def test_internal_agent_collections_omit_activity_rankings_by_default(
+    monkeypatch, tmp_path
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    database_path = tmp_path / "bookview.sqlite3"
+    store.initialize_store(database_path)
+    book = store.create_book(
+        database_path,
+        {
+            "title": "History with stories",
+            "authors": [],
+            "categories": ["历史"],
+            "sharing_level": "family",
+        },
+    )
+    store.create_reading_footprint(
+        database_path,
+        book["id"],
+        "authentik-user",
+        "Reader",
+        {
+            "event_type": "finished",
+            "occurred_on": "2025-01-01",
+            "sharing_level": "family",
+        },
+    )
+
+    with client:
+        headers = _agent_read_headers(monkeypatch, member_id="authentik-user")
+        categories_only = client.get(
+            "/api/internal/agent/collections",
+            headers=headers,
+        )
+        with_activity = client.get(
+            "/api/internal/agent/collections",
+            params={"include_activity": "true"},
+            headers=headers,
+        )
+
+    assert categories_only.status_code == with_activity.status_code == 200
+    assert categories_only.json()["categories"] == [{"name": "历史", "count": 1}]
+    assert categories_only.json()["most_stories"] == []
+    assert categories_only.json()["most_readers"] == []
+    assert with_activity.json()["most_stories"] == [
+        {"id": book["id"], "title": "History with stories", "count": 1}
+    ]
+    assert with_activity.json()["most_readers"] == [
+        {"id": book["id"], "title": "History with stories", "count": 1}
+    ]
+
+
 def test_agent_reading_history_is_self_only_and_recommendations_are_visible(
     monkeypatch, tmp_path
 ):
