@@ -6,6 +6,7 @@ from queue import Queue
 from threading import Lock
 from typing import Dict, List
 from uuid import uuid4
+from .structured_logging import query_scope
 
 
 def is_long_running_prompt(prompt: str) -> bool:
@@ -36,7 +37,9 @@ class TaskQueue:
         self._subscribers: Dict[str, List[Queue]] = {}
         self._lock = Lock()
 
-    def submit(self, prompts: List[str], session_id: str = "default") -> str:
+    def submit(
+        self, prompts: List[str], session_id: str = "default", request_id=None
+    ) -> str:
         task_id = str(uuid4())
         task = {
             "task_id": task_id,
@@ -56,7 +59,9 @@ class TaskQueue:
             self._publish_locked(task_id, {"type": "status", "status": "queued"})
             self._prune_terminal_tasks_locked()
         for prompt_index, prompt in enumerate(prompts):
-            self._executor.submit(self._run_prompt, task_id, prompt_index, prompt, session_id)
+            self._executor.submit(
+                self._run_prompt, task_id, prompt_index, prompt, session_id, request_id
+            )
         return task_id
 
     def subscribe(self, task_id: str) -> Queue:
@@ -85,14 +90,18 @@ class TaskQueue:
             task_copy["results"] = [results_by_index[index] for index in sorted(results_by_index)]
             return task_copy
 
-    def _run_prompt(self, task_id: str, prompt_index: int, prompt: str, session_id: str) -> None:
+    def _run_prompt(
+        self, task_id: str, prompt_index: int, prompt: str, session_id: str,
+        request_id=None,
+    ) -> None:
         with self._lock:
             task = self._tasks[task_id]
             if task["status"] == "queued":
                 task["status"] = "running"
                 self._publish_locked(task_id, {"type": "status", "status": "running"})
         try:
-            response = self.worker(prompt, session_id=session_id)
+            with query_scope(request_id, "query.background", prompt):
+                response = self.worker(prompt, session_id=session_id)
         except Exception as exc:
             with self._lock:
                 task = self._tasks[task_id]

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from html import unescape
 from urllib.parse import urlsplit
@@ -11,6 +12,7 @@ import httpx
 from openai import OpenAI
 
 from .model_provider import resolve_model_provider
+from .structured_logging import call_model, record_tool_result
 
 
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}")
@@ -588,11 +590,16 @@ def _synthesize_agent_response(
         },
     ]
     try:
-        completion = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            max_tokens=700,
-            temperature=0.2,
+        completion = call_model(
+            os.getenv("MODEL_PROVIDER", "moonshot").strip().lower(),
+            model,
+            messages,
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=messages,
+                max_tokens=700,
+                temperature=0.2,
+            ),
         )
     except Exception:
         return _response_fallback(evidence)
@@ -661,13 +668,18 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
 
     for _round in range(_MAX_TOOL_ROUNDS):
         try:
-            completion = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                tools=_TOOLS,
-                tool_choice="auto",
-                max_tokens=700,
-                temperature=0.2,
+            completion = call_model(
+                os.getenv("MODEL_PROVIDER", "moonshot").strip().lower(),
+                model,
+                messages,
+                lambda: client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    tools=_TOOLS,
+                    tool_choice="auto",
+                    max_tokens=700,
+                    temperature=0.2,
+                ),
             )
         except Exception:
             return _response_fallback(evidence)
@@ -714,6 +726,7 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
         tool_messages = []
         for call_id, capability, raw_arguments in tool_calls:
             total_tool_calls += 1
+            tool_started = time.perf_counter()
             try:
                 arguments = _validate_tool_arguments(capability, raw_arguments)
             except BookviewAgentError:
@@ -762,6 +775,10 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
                             capability, arguments, request_id, delegation
                         )
                     except BookviewAgentError:
+                        record_tool_result(
+                            capability, {"error": "dependency_error"},
+                            round((time.perf_counter() - tool_started) * 1000, 2),
+                        )
                         raise
                     remaining = max(0, _MAX_BOOK_RESULTS - total_book_results)
                     result = _bound_capability_result(
@@ -785,6 +802,11 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
                         visible_categories = result
                     evidence.append(_capability_result(capability, result))
                     tool_result = result
+            record_tool_result(
+                capability,
+                tool_result,
+                round((time.perf_counter() - tool_started) * 1000, 2),
+            )
 
             assistant_calls.append(
                 {

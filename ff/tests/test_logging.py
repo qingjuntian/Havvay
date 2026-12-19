@@ -162,7 +162,11 @@ def test_authentication_logs_no_secrets(output, monkeypatch, tmp_path):
 
 
 def test_agent_events_inherit_http_request_id(output, http_server, monkeypatch):
-    monkeypatch.setattr(server, "urlopen", lambda *args, **kwargs: io.BytesIO(b'{"response":"ok"}'))
+    forwarded_ids = []
+    def fake_urlopen(request, *args, **kwargs):
+        forwarded_ids.append(request.get_header("X-request-id"))
+        return io.BytesIO(b'{"response":"ok"}')
+    monkeypatch.setattr(server, "urlopen", fake_urlopen)
     identifier = str(uuid.uuid4())
     connection = http.client.HTTPConnection(*http_server.server_address, timeout=3)
     try:
@@ -177,6 +181,7 @@ def test_agent_events_inherit_http_request_id(output, http_server, monkeypatch):
     entries = records(output)
     assert {entry["event"] for entry in entries} >= {"agent.query.started", "agent.query.completed"}
     assert all(entry["request_id"] == identifier for entry in entries)
+    assert forwarded_ids == [identifier]
     assert "private question" not in output.getvalue()
 
 

@@ -16,6 +16,10 @@ from .memory import SessionMemory, LongTermMemory
 from .safety import SafetyLayer
 from .tools import Tools
 from .model_provider import resolve_model_provider
+from .structured_logging import (
+    record_model_call,
+    run_tool,
+)
 
 load_dotenv()
 
@@ -28,6 +32,7 @@ class Agent:
         self.long_term_memory = long_term_memory or LongTermMemory()
         self.safety = safety or SafetyLayer()
         self.last_usage = self._empty_usage()
+        self.last_usage_token_source = "unavailable"
         self._response_cache = OrderedDict()
         self._cache_lock = Lock()
 
@@ -158,11 +163,21 @@ class Agent:
         return result[0].get("generated_text", "") if result else ""
 
     def _update_usage_from_response(self, usage, model_name: str):
-        prompt_tokens = self._usage_value(usage, "prompt_tokens")
-        completion_tokens = self._usage_value(usage, "completion_tokens")
-        if usage is None:
+        reported_prompt_tokens = self._usage_value(usage, "prompt_tokens")
+        reported_completion_tokens = self._usage_value(usage, "completion_tokens")
+        has_reported_tokens = (
+            usage is not None
+            and self._usage_has_value(usage, "prompt_tokens")
+            and self._usage_has_value(usage, "completion_tokens")
+        )
+        prompt_tokens = reported_prompt_tokens
+        completion_tokens = reported_completion_tokens
+        if not has_reported_tokens:
             prompt_tokens = self._estimated_tokens(self._usage_prompt)
             completion_tokens = self._estimated_tokens(self._usage_response)
+        self.last_usage_token_source = (
+            "provider_reported" if has_reported_tokens else "estimated"
+        )
         total_tokens = self._usage_value(usage, "total_tokens") or prompt_tokens + completion_tokens
         provider = self._provider()
         input_rate = float(os.getenv(f"{provider.upper()}_INPUT_COST_PER_1M_TOKENS", "0"))
@@ -179,12 +194,71 @@ class Agent:
             "cache_hit": False,
         }
 
+    @staticmethod
+    def _usage_has_value(usage, name):
+        if isinstance(usage, dict):
+            return usage.get(name) is not None
+        return getattr(usage, name, None) is not None
+
     def model_call(self, prompt: str) -> str:
+        started = time.perf_counter()
+        try:
+            response = self._model_call(prompt)
+        except Exception as exc:
+            try:
+                provider, model = self._provider(), self._model_name()
+            except Exception:
+                provider, model = None, None
+            record_model_call(
+                provider=provider,
+                model=model,
+                input_tokens=0,
+                output_tokens=0,
+                token_source="unavailable",
+                cache_status="miss",
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                estimated_cost_usd=None,
+                status="failed",
+                error_type=type(exc).__name__,
+            )
+            raise
+        cached = bool(self.last_usage.get("cache_hit"))
+        provider = self.last_usage.get("provider") or self._provider()
+        model = self.last_usage.get("model") or self._model_name()
+        if cached:
+            input_tokens = output_tokens = 0
+            token_source = "not_applicable_cache"
+            cost = 0.0
+        else:
+            input_tokens = self.last_usage.get("prompt_tokens", 0)
+            output_tokens = self.last_usage.get("completion_tokens", 0)
+            token_source = self.last_usage_token_source
+            input_rate = os.getenv(f"{provider.upper()}_INPUT_COST_PER_1M_TOKENS")
+            output_rate = os.getenv(f"{provider.upper()}_OUTPUT_COST_PER_1M_TOKENS")
+            cost = (
+                self.last_usage.get("estimated_cost_usd")
+                if input_rate is not None and output_rate is not None
+                else None
+            )
+        record_model_call(
+            provider=provider,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            token_source=token_source,
+            cache_status="hit" if cached else "miss",
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            estimated_cost_usd=cost,
+        )
+        return response
+
+    def _model_call(self, prompt: str) -> str:
         cached = self._cached_response(prompt)
         if cached is not None:
             response, usage = cached
             self.last_usage = dict(usage)
             self.last_usage["cache_hit"] = True
+            self.last_usage_token_source = "cached"
             return response
 
         if self._provider() == "local":
@@ -197,6 +271,7 @@ class Agent:
             self.last_usage["prompt_tokens"] = self._estimated_tokens(prompt)
             self.last_usage["completion_tokens"] = self._estimated_tokens(response)
             self.last_usage["total_tokens"] = self.last_usage["prompt_tokens"] + self.last_usage["completion_tokens"]
+            self.last_usage_token_source = "estimated"
             self._cache_response(prompt, response)
             return response
 
@@ -224,11 +299,61 @@ class Agent:
         return response
 
     def iter_model_stream(self, prompt: str):
+        started = time.perf_counter()
+        try:
+            yield from self._iter_model_stream(prompt)
+        except Exception as exc:
+            try:
+                provider, model = self._provider(), self._model_name()
+            except Exception:
+                provider, model = None, None
+            record_model_call(
+                provider=provider,
+                model=model,
+                input_tokens=0,
+                output_tokens=0,
+                token_source="unavailable",
+                cache_status="miss",
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                estimated_cost_usd=None,
+                status="failed",
+                error_type=type(exc).__name__,
+            )
+            raise
+        cached = bool(self.last_usage.get("cache_hit"))
+        provider = self.last_usage.get("provider") or self._provider()
+        model = self.last_usage.get("model") or self._model_name()
+        input_tokens = 0 if cached else self.last_usage.get("prompt_tokens", 0)
+        output_tokens = 0 if cached else self.last_usage.get("completion_tokens", 0)
+        if cached:
+            cost = 0.0
+            token_source = "not_applicable_cache"
+        else:
+            token_source = self.last_usage_token_source
+            cost = (
+                self.last_usage.get("estimated_cost_usd")
+                if os.getenv(f"{provider.upper()}_INPUT_COST_PER_1M_TOKENS") is not None
+                and os.getenv(f"{provider.upper()}_OUTPUT_COST_PER_1M_TOKENS") is not None
+                else None
+            )
+        record_model_call(
+            provider=provider,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            token_source=token_source,
+            cache_status="hit" if cached else "miss",
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            estimated_cost_usd=cost,
+        )
+
+    def _iter_model_stream(self, prompt: str):
         cached = self._cached_response(prompt)
         if cached is not None:
             response, usage = cached
             self.last_usage = dict(usage)
             self.last_usage["cache_hit"] = True
+            self.last_usage_token_source = "cached"
             yield response
             return
 
@@ -242,6 +367,7 @@ class Agent:
             self.last_usage["prompt_tokens"] = self._estimated_tokens(prompt)
             self.last_usage["completion_tokens"] = self._estimated_tokens(response)
             self.last_usage["total_tokens"] = self.last_usage["prompt_tokens"] + self.last_usage["completion_tokens"]
+            self.last_usage_token_source = "estimated"
             self._cache_response(prompt, response)
             yield response
             return
@@ -323,7 +449,7 @@ the documents.
             )
         # 3. decide to call tools (simple heuristic)
         if "calculate" in prompt.lower():
-            response = self.tools.calc(prompt)
+            response = run_tool("calc", lambda: self.tools.calc(prompt))
             self.last_usage = self._empty_usage()
         else:
             # 4. call model

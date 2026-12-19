@@ -1,11 +1,13 @@
 """Prototype planner-to-worker coordination with ordered result aggregation."""
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import dataclass
 from typing import List, Optional
 from uuid import uuid4
 
 from .planner import ExecutionResult, PlanStep, Planner
+from .structured_logging import run_tool
 
 
 @dataclass(frozen=True)
@@ -44,9 +46,15 @@ class StepWorker:
                 output = self.agent.run(step_input, session_id=message.session_id)
             elif message.step.action == "tool":
                 if message.step.tool == "calc":
-                    output = self.tools.calc(step_input)
+                    output = run_tool(
+                        message.step.tool,
+                        lambda: self.tools.calc(step_input),
+                    )
                 elif message.step.tool == "search_web":
-                    output = self.tools.search_web(step_input)
+                    output = run_tool(
+                        message.step.tool,
+                        lambda: self.tools.search_web(step_input),
+                    )
                 else:
                     raise ValueError(f"Unsupported tool: {message.step.tool}")
             else:
@@ -122,7 +130,15 @@ class MultiAgentCoordinator:
                     max_workers=min(self.max_workers, len(batch)),
                     thread_name_prefix="agent-worker",
                 ) as executor:
-                    batch_results = list(executor.map(self.worker.execute, batch))
+                    futures = [
+                        executor.submit(
+                            contextvars.copy_context().run,
+                            self.worker.execute,
+                            message,
+                        )
+                        for message in batch
+                    ]
+                    batch_results = [future.result() for future in futures]
 
                 for message, result in zip(batch, batch_results):
                     if result.error is not None:

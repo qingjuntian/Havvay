@@ -24,6 +24,7 @@ from typing import Annotated, Callable, Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 from langgraph.checkpoint.sqlite import SqliteSaver
+from .structured_logging import run_tool
 
 DEFAULT_CHECKPOINT_DB = "data/langgraph_checkpoints.sqlite"
 
@@ -112,9 +113,9 @@ def build_graph(
         tool = state.get("tool") or "search_web"
         try:
             if tool == "calc":
-                output = tools.calc(state["prompt"])
+                output = run_tool(tool, lambda: tools.calc(state["prompt"]))
             else:
-                output = tools.search_web(state["prompt"])
+                output = run_tool(tool, lambda: tools.search_web(state["prompt"]))
         except Exception as exc:
             return {
                 "error": f"tool '{tool}' failed: {exc}",
