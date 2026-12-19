@@ -7,6 +7,13 @@ from fastapi.testclient import TestClient
 import src.bookview_agent as bookview_agent
 
 
+def _synthesis_output(response, book_ids=()):
+    return json.dumps(
+        {"response": response, "book_ids": list(book_ids)},
+        ensure_ascii=False,
+    )
+
+
 def test_bookview_agent_uses_only_fixed_read_capabilities(monkeypatch):
     config = SimpleNamespace(
         name="openai",
@@ -35,7 +42,7 @@ def test_bookview_agent_uses_only_fixed_read_capabilities(monkeypatch):
                 )
             else:
                 message = SimpleNamespace(
-                    content="Found a science book.",
+                    content=_synthesis_output("Found a science book.", ["book-123"]),
                     tool_calls=None,
                 )
             return SimpleNamespace(
@@ -168,7 +175,7 @@ def test_final_answer_protocol_or_empty_uses_grounded_safe_fallback(
 
     assert result == {
         "response": bookview_agent._GENERIC_RESPONSE_FALLBACK,
-        "book_ids": ["book-novel"],
+        "book_ids": [],
     }
     assert len(reads) == 1
     assert "tools" not in calls[-1]
@@ -186,7 +193,10 @@ def test_reading_history_uses_shared_synthesis_with_source_provenance(monkeypatc
                     choices=[
                         SimpleNamespace(
                             message=SimpleNamespace(
-                                content="你已读完《海边的自然课》，并开始阅读《星星的孩子》。",
+                                content=_synthesis_output(
+                                    "你已读完《海边的自然课》，并开始阅读《星星的孩子》。",
+                                    ["book-1", "book-2"],
+                                ),
                                 tool_calls=None,
                             )
                         )
@@ -274,6 +284,90 @@ def test_reading_history_uses_shared_synthesis_with_source_provenance(monkeypatc
     ]
     assert payload["sources"][0]["record_ids"] == ["book-1", "book-2"]
     assert payload["sources"][0]["data"] == history
+
+
+def test_synthesis_selects_relevant_books_from_broad_search_candidates():
+    books = [
+        {"id": f"book-{index}", "title": f"哈利波特相关书籍 {index}"}
+        for index in range(8)
+    ] + [{"id": "book-unrelated", "title": "看不见的女性"}]
+    evidence = [bookview_agent._capability_result("search_catalog", books)]
+    selected_ids = [book["id"] for book in books[:8]]
+    request = {}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            request.update(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=_synthesis_output("共 8 本。", selected_ids),
+                            tool_calls=None,
+                        )
+                    )
+                ]
+            )
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+
+    result = bookview_agent._synthesize_agent_response(
+        client, "model", "我家有几本哈利波特相关的书？", evidence
+    )
+
+    assert result == {"response": "共 8 本。", "book_ids": selected_ids}
+    payload_text = request["messages"][-1]["content"]
+    assert "回答中的数量必须与 book_ids 中不同书籍的数量一致" in payload_text
+    payload = json.loads(payload_text.split("\n", 1)[1])
+    assert payload["sources"][0]["record_ids"] == [
+        *(book["id"] for book in books[:8]),
+        "book-unrelated",
+    ]
+
+
+def test_synthesis_rejects_malformed_and_foreign_source_ids():
+    evidence = [
+        bookview_agent._capability_result(
+            "search_catalog",
+            [{"id": "book-relevant", "title": "相关书籍"}],
+        )
+    ]
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **_kwargs: SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content=_synthesis_output(
+                                    "找到相关书籍。",
+                                    [
+                                        "book-relevant",
+                                        "malformed-id",
+                                        "book-not-retrieved",
+                                        {"id": "book-relevant"},
+                                        None,
+                                    ],
+                                ),
+                                tool_calls=None,
+                            )
+                        )
+                    ]
+                )
+            )
+        )
+    )
+
+    result = bookview_agent._synthesize_agent_response(
+        client, "model", "找相关书籍", evidence
+    )
+
+    assert result == {
+        "response": "找到相关书籍。",
+        "book_ids": ["book-relevant"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -433,7 +527,10 @@ def test_each_capability_uses_common_grounded_synthesis(
                 )
             else:
                 message = SimpleNamespace(
-                    content="根据授权书架数据整理的统一回答。",
+                    content=_synthesis_output(
+                        "根据授权书架数据整理的统一回答。",
+                        bookview_agent._book_ids(capability, result),
+                    ),
                     tool_calls=None,
                 )
             return SimpleNamespace(choices=[SimpleNamespace(message=message)])
@@ -513,7 +610,14 @@ def test_bookview_agent_parses_dsml_calls_instead_of_returning_protocol(monkeypa
     class FakeCompletions:
         def create(self, **kwargs):
             completions.append(kwargs)
-            content = protocol if len(completions) == 1 else "已根据书架查询结果整理。"
+            content = (
+                protocol
+                if len(completions) == 1
+                else _synthesis_output(
+                    "已根据书架查询结果整理。",
+                    ["book-科技", "book-百科"],
+                )
+            )
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
@@ -663,7 +767,10 @@ def test_popular_science_query_semantically_selects_authorized_categories(
             routing_calls = [call for call in calls if "tools" in call]
             if "tools" not in kwargs:
                 message = SimpleNamespace(
-                    content="根据书架分类查询，找到相关科普书。",
+                    content=_synthesis_output(
+                        "根据书架分类查询，找到相关科普书。",
+                        ["book-tech", "book-science", "book-encyclopedia"],
+                    ),
                     tool_calls=None,
                 )
             elif len(routing_calls) == 1:
@@ -765,7 +872,10 @@ def test_child_novel_query_returns_grounded_category_results_without_age_claim(
             routing_calls = [call for call in calls if "tools" in call]
             if "tools" not in kwargs:
                 message = SimpleNamespace(
-                    content="小说类有《星河边的孩子》；书目没有适读年龄信息。",
+                    content=_synthesis_output(
+                        "小说类有《星河边的孩子》；书目没有适读年龄信息。",
+                        ["book-novel"],
+                    ),
                     tool_calls=None,
                 )
             elif len(routing_calls) == 1:
@@ -872,7 +982,10 @@ def test_category_route_excludes_unfiltered_or_other_category_searches(
                     ["book-novel"],
                 ]
                 message = SimpleNamespace(
-                    content="小说类有《星河边的孩子》；书目没有适读年龄信息。",
+                    content=_synthesis_output(
+                        "小说类有《星河边的孩子》；书目没有适读年龄信息。",
+                        ["book-novel"],
+                    ),
                     tool_calls=None,
                 )
             elif len(routing_calls) == 1:
@@ -949,7 +1062,10 @@ def test_category_query_without_book_keyword_routes_to_real_category_books(
             route_count = sum("tools" in call for call in calls)
             if "tools" not in kwargs:
                 message = SimpleNamespace(
-                    content="历史分类中找到《家族往事》。",
+                    content=_synthesis_output(
+                        "历史分类中找到《家族往事》。",
+                        ["book-family-history"],
+                    ),
                     tool_calls=None,
                 )
             elif route_count == 1:
@@ -1055,7 +1171,10 @@ def test_activity_rankings_are_requested_only_for_activity_questions(
             calls.append(kwargs)
             route_count = sum("tools" in call for call in calls)
             if "tools" not in kwargs:
-                message = SimpleNamespace(content="根据书架统计整理。", tool_calls=None)
+                message = SimpleNamespace(
+                    content=_synthesis_output("根据书架统计整理."),
+                    tool_calls=None,
+                )
             elif route_count == 1:
                 message = SimpleNamespace(
                     content=None,
@@ -1126,7 +1245,9 @@ def test_category_query_clarifies_instead_of_searching_invalid_model_output(
             routing_calls = [call for call in calls if "tools" in call]
             if "tools" not in kwargs:
                 message = SimpleNamespace(
-                    content="无法确认这个分类，请从书架现有分类中选择。",
+                    content=_synthesis_output(
+                        "无法确认这个分类，请从书架现有分类中选择。"
+                    ),
                     tool_calls=None,
                 )
             elif len(routing_calls) == 1:
@@ -1201,7 +1322,8 @@ def test_category_query_can_ask_for_clarification(monkeypatch):
                     choices=[
                         SimpleNamespace(
                             message=SimpleNamespace(
-                                content="你想找哪类书？", tool_calls=None
+                                content=_synthesis_output("你想找哪类书？"),
+                                tool_calls=None,
                             )
                         )
                     ]
@@ -1255,7 +1377,10 @@ def test_category_query_with_no_visible_categories_uses_common_synthesis(
             routing_calls = [call for call in calls if "tools" in call]
             if "tools" not in kwargs:
                 message = SimpleNamespace(
-                    content="当前书架没有可用于筛选的分类。", tool_calls=None
+                    content=_synthesis_output(
+                        "当前书架没有可用于筛选的分类。"
+                    ),
+                    tool_calls=None,
                 )
             elif len(routing_calls) == 1:
                 message = SimpleNamespace(
