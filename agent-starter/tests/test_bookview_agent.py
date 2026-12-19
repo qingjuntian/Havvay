@@ -74,8 +74,9 @@ def test_bookview_agent_uses_only_fixed_read_capabilities(monkeypatch):
         ("search_catalog", {"query": "science", "limit": 5}, "request-123", "signed-context")
     ]
     assert calls[0]["tool_choice"] == "auto"
-    assert calls[0]["max_tokens"] == calls[1]["max_tokens"] == 700
-    assert "tools" not in calls[1]
+    assert all(call["max_tokens"] == 700 for call in calls)
+    assert "tools" in calls[0] and "tools" in calls[1]
+    assert "tools" not in calls[2]
 
 
 @pytest.mark.parametrize("final_output", ["tool_call", "dsml", "empty", "error"])
@@ -95,7 +96,7 @@ def test_final_answer_protocol_or_empty_uses_grounded_safe_fallback(
     class FakeCompletions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            if len(calls) == 1:
+            if "tools" in kwargs and len([call for call in calls if "tools" in call]) == 1:
                 message = SimpleNamespace(
                     content=None,
                     tool_calls=[
@@ -108,6 +109,8 @@ def test_final_answer_protocol_or_empty_uses_grounded_safe_fallback(
                         )
                     ],
                 )
+            elif "tools" in kwargs:
+                message = SimpleNamespace(content="Synthesis is ready.", tool_calls=None)
             elif final_output == "error":
                 raise RuntimeError("private model response")
             elif final_output == "tool_call":
@@ -168,7 +171,7 @@ def test_final_answer_protocol_or_empty_uses_grounded_safe_fallback(
         "book_ids": ["book-novel"],
     }
     assert len(reads) == 1
-    assert "tools" not in calls[1]
+    assert "tools" not in calls[-1]
     assert "｜｜DSML｜｜" not in result["response"]
 
 
@@ -263,8 +266,8 @@ def test_reading_history_uses_shared_synthesis_with_source_provenance(monkeypatc
             "signed-context",
         )
     ]
-    assert len(calls) == 2
-    payload = json.loads(calls[1]["messages"][-1]["content"].split("\n", 1)[1])
+    assert len(calls) == 3
+    payload = json.loads(calls[-1]["messages"][-1]["content"].split("\n", 1)[1])
     assert payload["sources"][0]["capability"] == "analyze_reading_history"
     assert payload["sources"][0]["endpoint"] == bookview_agent._CAPABILITY_PATHS[
         "analyze_reading_history"
@@ -452,14 +455,17 @@ def test_each_capability_uses_common_grounded_synthesis(
 
     assert answer["response"] == "根据授权书架数据整理的统一回答。"
     assert answer["book_ids"] == bookview_agent._book_ids(capability, result)
-    assert "tools" not in calls[1]
-    evidence = json.loads(calls[1]["messages"][-1]["content"].split("\n", 1)[1])
+    assert "tools" not in calls[-1]
+    evidence = json.loads(calls[-1]["messages"][-1]["content"].split("\n", 1)[1])
+    expected_data = result
+    if capability == "analyze_collections":
+        expected_data = {**result, "most_stories": [], "most_readers": []}
     assert evidence["sources"] == [
         {
             "capability": capability,
             "endpoint": bookview_agent._CAPABILITY_PATHS[capability],
             "record_ids": bookview_agent._book_ids(capability, result),
-            "data": result,
+            "data": expected_data,
         }
     ]
 
@@ -550,7 +556,7 @@ def test_bookview_agent_parses_dsml_calls_instead_of_returning_protocol(monkeypa
         {"query": "百科", "limit": 20},
     ]
     evidence = json.loads(
-        completions[1]["messages"][-1]["content"].split("\n", 1)[1]
+        completions[-1]["messages"][-1]["content"].split("\n", 1)[1]
     )
     assert [source["capability"] for source in evidence["sources"]] == [
         "search_catalog",
@@ -654,31 +660,53 @@ def test_popular_science_query_semantically_selects_authorized_categories(
     class FakeCompletions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            if len(calls) == 1:
-                prompt_data = json.loads(kwargs["messages"][1]["content"])
-                assert prompt_data["question"] == "我们家有哪些科普书？"
-                assert prompt_data["available_categories"] == [
+            routing_calls = [call for call in calls if "tools" in call]
+            if "tools" not in kwargs:
+                message = SimpleNamespace(
+                    content="根据书架分类查询，找到相关科普书。",
+                    tool_calls=None,
+                )
+            elif len(routing_calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="categories-1",
+                            function=SimpleNamespace(
+                                name="list_categories",
+                                arguments="{}",
+                            ),
+                        )
+                    ],
+                )
+            elif len(routing_calls) == 2:
+                assert json.loads(kwargs["messages"][-1]["content"]) == [
                     "科普",
                     "科技",
                     "百科",
                     "小说",
                 ]
-                content = json.dumps(
-                    {
-                        "categories": ["科技", "百科", "科普"],
-                        "clarifying_question": "",
-                    },
-                    ensure_ascii=False,
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id=f"category-{index}",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments=json.dumps(
+                                    {"query": "", "category": category, "limit": 20},
+                                    ensure_ascii=False,
+                                ),
+                            ),
+                        )
+                        for index, category in enumerate(
+                            ["科技", "百科", "科普"], start=1
+                        )
+                    ],
                 )
             else:
-                content = "根据书架分类查询，找到相关科普书。"
-            return SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content=content, tool_calls=None)
-                    )
-                ]
-            )
+                message = SimpleNamespace(content="已找到相关书目。", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     fake_client = SimpleNamespace(
         chat=SimpleNamespace(completions=FakeCompletions())
@@ -687,8 +715,8 @@ def test_popular_science_query_semantically_selects_authorized_categories(
 
     def fake_read(capability, arguments, request_id, delegation):
         reads.append((capability, arguments, request_id, delegation))
-        if capability == "analyze_collections":
-            return {"categories": categories}
+        if capability == "list_categories":
+            return [item["name"] for item in categories]
         return books_by_category[arguments["category"]]
 
     monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
@@ -698,6 +726,12 @@ def test_popular_science_query_semantically_selects_authorized_categories(
         "我们家有哪些科普书？", "request-123", "signed-context"
     )
 
+    assert [entry[0] for entry in reads] == [
+        "list_categories",
+        "search_catalog",
+        "search_catalog",
+        "search_catalog",
+    ]
     assert [entry[1]["category"] for entry in reads[1:]] == [
         "科技",
         "百科",
@@ -706,16 +740,17 @@ def test_popular_science_query_semantically_selects_authorized_categories(
     assert all(entry[2:] == ("request-123", "signed-context") for entry in reads)
     assert result["book_ids"] == ["book-tech", "book-science", "book-encyclopedia"]
     assert result["response"] == "根据书架分类查询，找到相关科普书。"
-    assert len(calls) == 2
-    evidence = json.loads(calls[1]["messages"][-1]["content"].split("\n", 1)[1])
-    assert evidence["context"]["selected_categories"] == ["科技", "百科", "科普"]
+    assert len(calls) == 4
+    evidence = json.loads(calls[-1]["messages"][-1]["content"].split("\n", 1)[1])
     source_data = [source["data"] for source in evidence["sources"]]
+    assert source_data[0] == ["科普", "科技", "百科", "小说"]
     assert sum(len(items) for items in source_data[1:]) == 3
     assert all(
         book["title"] != "落在我身上的雨"
         for records in source_data[1:]
         for book in records
     )
+    assert result["book_ids"] == ["book-tech", "book-science", "book-encyclopedia"]
     assert result["response"] != bookview_agent._GENERIC_RESPONSE_FALLBACK
 
 
@@ -727,20 +762,44 @@ def test_child_novel_query_returns_grounded_category_results_without_age_claim(
     class FakeCompletions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            if len(calls) == 1:
-                prompt_data = json.loads(kwargs["messages"][1]["content"])
-                assert prompt_data["question"] == "我家有哪些适合孩子读的小说"
-                assert prompt_data["available_categories"] == ["小说", "自传"]
-                content = '{"categories":["小说"],"clarifying_question":""}'
-            else:
-                content = "小说类有《星河边的孩子》；书目没有适读年龄信息。"
-            return SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content=content, tool_calls=None)
-                    )
+            routing_calls = [call for call in calls if "tools" in call]
+            if "tools" not in kwargs:
+                message = SimpleNamespace(
+                    content="小说类有《星河边的孩子》；书目没有适读年龄信息。",
+                    tool_calls=None,
+                )
+            elif len(routing_calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="categories-1",
+                            function=SimpleNamespace(
+                                name="list_categories", arguments="{}"
+                            ),
+                        )
+                    ],
+                )
+            elif len(routing_calls) == 2:
+                assert json.loads(kwargs["messages"][-1]["content"]) == [
+                    "小说",
+                    "自传",
                 ]
-            )
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="novels-1",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments='{"query":"","category":"小说","limit":20}',
+                            ),
+                        )
+                    ],
+                )
+            else:
+                message = SimpleNamespace(content="正在整理结果。", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     fake_client = SimpleNamespace(
         chat=SimpleNamespace(completions=FakeCompletions())
@@ -763,13 +822,8 @@ def test_child_novel_query_returns_grounded_category_results_without_age_claim(
 
     def fake_read(capability, arguments, request_id, delegation):
         reads.append((capability, arguments, request_id, delegation))
-        if capability == "analyze_collections":
-            return {
-                "categories": [
-                    {"name": "小说", "count": 1},
-                    {"name": "自传", "count": 1},
-                ]
-            }
+        if capability == "list_categories":
+            return ["小说", "自传"]
         return [book for book in books if arguments["category"] in book["categories"]]
 
     monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
@@ -781,11 +835,182 @@ def test_child_novel_query_returns_grounded_category_results_without_age_claim(
 
     assert result["book_ids"] == ["book-novel"]
     assert result["response"] == "小说类有《星河边的孩子》；书目没有适读年龄信息。"
-    assert len(calls) == 2
+    assert len(calls) == 4
+    assert [entry[0] for entry in reads] == ["list_categories", "search_catalog"]
     assert [entry[1] for entry in reads[1:]] == [
         {"query": "", "category": "小说", "limit": 20}
     ]
     assert all(entry[2:] == ("request-123", "signed-context") for entry in reads)
+
+
+def test_category_query_without_book_keyword_routes_to_real_category_books(
+    monkeypatch,
+):
+    calls = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            route_count = sum("tools" in call for call in calls)
+            if "tools" not in kwargs:
+                message = SimpleNamespace(
+                    content="历史分类中找到《家族往事》。",
+                    tool_calls=None,
+                )
+            elif route_count == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="categories-1",
+                            function=SimpleNamespace(
+                                name="list_categories",
+                                arguments="{}",
+                            ),
+                        )
+                    ],
+                )
+            elif route_count == 2:
+                assert json.loads(kwargs["messages"][-1]["content"]) == [
+                    "历史",
+                    "小说",
+                ]
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="history-books",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments='{"query":"","category":"历史","limit":20}',
+                            ),
+                        )
+                    ],
+                )
+            else:
+                message = SimpleNamespace(content="整理完成。", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    reads = []
+    relevant_book = {
+        "id": "book-family-history",
+        "title": "家族往事",
+        "authors": ["作者甲"],
+        "categories": ["历史"],
+        "description": "家族史料",
+    }
+
+    def fake_read(capability, arguments, request_id, delegation):
+        reads.append((capability, arguments, request_id, delegation))
+        if capability == "list_categories":
+            return ["历史", "小说"]
+        return [relevant_book]
+
+    monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
+    monkeypatch.setattr(bookview_agent, "_read_bookview", fake_read)
+
+    result = bookview_agent.run_bookview_query(
+        "有哪些历史类的？", "request-123", "signed-context"
+    )
+
+    assert [call[0] for call in reads] == ["list_categories", "search_catalog"]
+    assert reads[1][1] == {"query": "", "category": "历史", "limit": 20}
+    assert result == {
+        "response": "历史分类中找到《家族往事》。",
+        "book_ids": ["book-family-history"],
+    }
+    synthesis_evidence = json.loads(
+        calls[-1]["messages"][-1]["content"].split("\n", 1)[1]
+    )
+    assert synthesis_evidence["sources"][0]["capability"] == "list_categories"
+    assert synthesis_evidence["sources"][1]["data"] == [relevant_book]
+    assert all(
+        source["record_ids"] != ["book-unrelated-top-story"]
+        for source in synthesis_evidence["sources"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("prompt", "include_activity"),
+    [
+        ("每个分类各有多少本书？", False),
+        ("哪些书的阅读故事最多？", True),
+    ],
+)
+def test_activity_rankings_are_requested_only_for_activity_questions(
+    monkeypatch, prompt, include_activity
+):
+    calls = []
+    aggregate = {
+        "total_books": 2,
+        "categories": [{"name": "历史", "count": 2}],
+        "most_stories": [
+            {"id": "book-top-story", "title": "热门故事书", "count": 8}
+        ],
+        "most_readers": [
+            {"id": "book-top-reader", "title": "多人阅读书", "count": 4}
+        ],
+    }
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            route_count = sum("tools" in call for call in calls)
+            if "tools" not in kwargs:
+                message = SimpleNamespace(content="根据书架统计整理。", tool_calls=None)
+            elif route_count == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="collection-analysis",
+                            function=SimpleNamespace(
+                                name="analyze_collections",
+                                arguments=json.dumps(
+                                    {"include_activity": True}
+                                    if include_activity
+                                    else {}
+                                ),
+                            ),
+                        )
+                    ],
+                )
+            else:
+                message = SimpleNamespace(content="统计已完成。", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    reads = []
+
+    def fake_read(capability, arguments, *_args):
+        reads.append((capability, arguments))
+        return aggregate
+
+    monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
+    monkeypatch.setattr(bookview_agent, "_read_bookview", fake_read)
+
+    result = bookview_agent.run_bookview_query(
+        prompt, "request-123", "signed-context"
+    )
+
+    assert reads == [
+        ("analyze_collections", {"include_activity": include_activity})
+    ]
+    evidence = json.loads(calls[-1]["messages"][-1]["content"].split("\n", 1)[1])
+    collection_data = evidence["sources"][0]["data"]
+    if include_activity:
+        assert collection_data["most_stories"] == aggregate["most_stories"]
+        assert collection_data["most_readers"] == aggregate["most_readers"]
+    else:
+        assert collection_data["most_stories"] == []
+        assert collection_data["most_readers"] == []
+    assert evidence["sources"][0]["record_ids"] == []
+    assert result["book_ids"] == []
 
 
 @pytest.mark.parametrize(
@@ -803,18 +1028,47 @@ def test_category_query_clarifies_instead_of_searching_invalid_model_output(
     class FakeCompletions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            content = (
-                model_content
-                if len(calls) == 1
-                else "无法确认对应分类，请具体说明想找哪类书。"
-            )
-            return SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content=content, tool_calls=None)
-                    )
-                ]
-            )
+            routing_calls = [call for call in calls if "tools" in call]
+            if "tools" not in kwargs:
+                message = SimpleNamespace(
+                    content="无法确认这个分类，请从书架现有分类中选择。",
+                    tool_calls=None,
+                )
+            elif len(routing_calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="categories-1",
+                            function=SimpleNamespace(
+                                name="list_categories", arguments="{}"
+                            ),
+                        )
+                    ],
+                )
+            elif len(routing_calls) == 2:
+                arguments = (
+                    model_content
+                    if model_content == "not-json"
+                    else '{"query":"","category":"不存在的分类"}'
+                )
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="invalid-search",
+                            function=SimpleNamespace(
+                                name="search_catalog", arguments=arguments
+                            ),
+                        )
+                    ],
+                )
+            else:
+                message = SimpleNamespace(
+                    content="请明确选择一个书架分类。",
+                    tool_calls=None,
+                )
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     fake_client = SimpleNamespace(
         chat=SimpleNamespace(completions=FakeCompletions())
@@ -823,21 +1077,21 @@ def test_category_query_clarifies_instead_of_searching_invalid_model_output(
 
     def fake_read(capability, *_args):
         reads.append(capability)
-        return {"categories": [{"name": "科技", "count": 1}]}
+        if capability == "list_categories":
+            return ["历史", "小说"]
+        pytest.fail("Invalid category search must not reach Bookview.")
 
     monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
     monkeypatch.setattr(bookview_agent, "_read_bookview", fake_read)
 
-    result = bookview_agent.run_bookview_query(
-        "我们家有哪些科普书？", "request-123", "signed-context"
-    )
+    result = bookview_agent.run_bookview_query("有哪些历史类的？", "request-123", "signed-context")
 
     assert result == {
-        "response": "无法确认对应分类，请具体说明想找哪类书。",
+        "response": "无法确认这个分类，请从书架现有分类中选择。",
         "book_ids": [],
     }
-    assert reads == ["analyze_collections"]
-    assert len(calls) == 2
+    assert reads == ["list_categories"]
+    assert len(calls) == 4
 
 
 def test_category_query_can_ask_for_clarification(monkeypatch):
@@ -846,7 +1100,8 @@ def test_category_query_can_ask_for_clarification(monkeypatch):
     class FakeCompletions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            if len(calls) > 1:
+            routing_calls = [call for call in calls if "tools" in call]
+            if "tools" not in kwargs:
                 return SimpleNamespace(
                     choices=[
                         SimpleNamespace(
@@ -856,21 +1111,24 @@ def test_category_query_can_ask_for_clarification(monkeypatch):
                         )
                     ]
                 )
-            return SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(
-                            content=json.dumps(
-                                {
-                                    "categories": [],
-                                    "clarifying_question": "你想找哪类书？",
-                                },
-                                ensure_ascii=False,
-                            )
+            if len(routing_calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="categories-1",
+                            function=SimpleNamespace(
+                                name="list_categories", arguments="{}"
+                            ),
                         )
-                    )
-                ]
-            )
+                    ],
+                )
+            else:
+                message = SimpleNamespace(
+                    content="我没法确定你说的类别，想找哪类书？",
+                    tool_calls=None,
+                )
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     fake_client = SimpleNamespace(
         chat=SimpleNamespace(completions=FakeCompletions())
@@ -879,18 +1137,16 @@ def test_category_query_can_ask_for_clarification(monkeypatch):
 
     def fake_read(capability, *_args):
         reads.append(capability)
-        return {"categories": [{"name": "科技", "count": 1}]}
+        return ["历史", "小说"]
 
     monkeypatch.setattr(bookview_agent, "_model_client", lambda: (fake_client, "model"))
     monkeypatch.setattr(bookview_agent, "_read_bookview", fake_read)
 
-    result = bookview_agent.run_bookview_query(
-        "我们家有哪些书？", "request-123", "signed-context"
-    )
+    result = bookview_agent.run_bookview_query("有哪些书？", "request-123", "signed-context")
 
     assert result == {"response": "你想找哪类书？", "book_ids": []}
-    assert reads == ["analyze_collections"]
-    assert len(calls) == 2
+    assert reads == ["list_categories"]
+    assert len(calls) == 3
 
 
 def test_category_query_with_no_visible_categories_uses_common_synthesis(
@@ -901,16 +1157,28 @@ def test_category_query_with_no_visible_categories_uses_common_synthesis(
     class FakeCompletions:
         def create(self, **kwargs):
             calls.append(kwargs)
-            return SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(
-                            content="当前书架没有可用于筛选的分类。",
-                            tool_calls=None,
+            routing_calls = [call for call in calls if "tools" in call]
+            if "tools" not in kwargs:
+                message = SimpleNamespace(
+                    content="当前书架没有可用于筛选的分类。", tool_calls=None
+                )
+            elif len(routing_calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="categories-1",
+                            function=SimpleNamespace(
+                                name="list_categories", arguments="{}"
+                            ),
                         )
-                    )
-                ]
-            )
+                    ],
+                )
+            else:
+                message = SimpleNamespace(
+                    content="当前书架没有可用于筛选的分类。", tool_calls=None
+                )
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     fake_client = SimpleNamespace(
         chat=SimpleNamespace(completions=FakeCompletions())
@@ -918,8 +1186,8 @@ def test_category_query_with_no_visible_categories_uses_common_synthesis(
     monkeypatch.setattr(
         bookview_agent,
         "_read_bookview",
-        lambda capability, *_args: {"categories": []}
-        if capability == "analyze_collections"
+        lambda capability, *_args: []
+        if capability == "list_categories"
         else pytest.fail("No category search should run without visible categories."),
     )
     monkeypatch.setattr(
@@ -934,7 +1202,7 @@ def test_category_query_with_no_visible_categories_uses_common_synthesis(
         "response": "当前书架没有可用于筛选的分类。",
         "book_ids": [],
     }
-    assert len(calls) == 1
+    assert len(calls) == 3
 
 
 def test_bookview_read_forwards_service_and_delegation_credentials(monkeypatch):

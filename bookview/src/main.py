@@ -2088,13 +2088,17 @@ def search_catalog_for_agent(
 
 
 @app.get("/api/internal/agent/collections")
-def read_agent_collections(principal: dict = Depends(require_agent_principal)) -> dict:
+def read_agent_collections(
+    include_activity: bool = Query(default=False),
+    principal: dict = Depends(require_agent_principal),
+) -> dict:
     _require_agent_scope(principal, "collections:read")
     try:
         return store.category_distribution(
             _database_path(),
             is_guest=principal["is_guest"],
             member_id=principal["member_id"],
+            include_activity=include_activity,
         )
     except Exception as exc:
         log_event(
@@ -2105,6 +2109,29 @@ def read_agent_collections(principal: dict = Depends(require_agent_principal)) -
             error_type=type(exc).__name__,
         )
         raise HTTPException(status_code=502, detail="Bookview collection analysis failed.") from exc
+
+
+@app.get("/api/internal/agent/categories")
+def read_agent_categories(
+    principal: dict = Depends(require_agent_principal),
+) -> list[str]:
+    _require_agent_scope(principal, "collections:read")
+    try:
+        return store.list_categories(
+            _database_path(),
+            is_guest=principal["is_guest"],
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.read.failed",
+            capability="categories",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=502, detail="Bookview categories are unavailable."
+        ) from exc
 
 
 @app.get("/api/internal/agent/reading-history")

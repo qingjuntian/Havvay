@@ -686,7 +686,10 @@ def recommendation_candidates(
 
 
 def category_distribution(
-    database_path: Path, is_guest: bool = False, member_id: str | None = None
+    database_path: Path,
+    is_guest: bool = False,
+    member_id: str | None = None,
+    include_activity: bool = True,
 ) -> dict:
     sharing_filter = "sharing_level = 'guest'" if is_guest else "1 = 1"
     if is_guest:
@@ -704,8 +707,9 @@ def category_distribution(
         rows = connection.execute(
             f"SELECT categories FROM books WHERE {sharing_filter}"
         ).fetchall()
-        most_stories = connection.execute(
-            f"""
+        if include_activity:
+            most_stories = connection.execute(
+                f"""
             WITH visible_stories AS (
                 SELECT rf.id, rf.book_id
                 FROM reading_footprints AS rf
@@ -719,10 +723,10 @@ def category_distribution(
             ORDER BY count DESC, b.title COLLATE NOCASE, b.id
             LIMIT 5
             """,
-            story_visibility_parameters,
-        ).fetchall()
-        most_readers = connection.execute(
-            f"""
+                story_visibility_parameters,
+            ).fetchall()
+            most_readers = connection.execute(
+                f"""
             WITH visible_stories AS (
                 SELECT rf.id, rf.book_id, rf.member_id, rf.event_type
                 FROM reading_footprints AS rf
@@ -737,8 +741,11 @@ def category_distribution(
             ORDER BY count DESC, b.title COLLATE NOCASE, b.id
             LIMIT 5
             """,
-            story_visibility_parameters,
-        ).fetchall()
+                story_visibility_parameters,
+            ).fetchall()
+        else:
+            most_stories = []
+            most_readers = []
 
     counts: dict[str, int] = {}
     uncategorized = 0
