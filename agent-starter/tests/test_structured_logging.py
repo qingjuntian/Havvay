@@ -156,9 +156,16 @@ def test_workflow_and_bookview_query_events_are_correlated(monkeypatch):
         item["request_id"] for item in queries
     } == {"workflow-request", "bookview-request"}
     assert len(queries) == 4
-    assert next(item for item in queries if item["operation"] == "bookview.query")["query"] == (
-        "bookview question"
+    bookview_start = next(
+        item for item in queries
+        if item["event"] == "agent.query.started"
+        and item["operation"] == "bookview.query"
     )
+    assert bookview_start["query"] == "bookview question"
+    assert bookview_start["request_id"] == "bookview-request"
+    assert "delegated-user" not in stream.getvalue()
+    assert "a" * 40 not in stream.getvalue()
+    assert "safe answer" not in stream.getvalue()
 
 
 def test_tool_events_record_order_status_and_never_result_content(monkeypatch):

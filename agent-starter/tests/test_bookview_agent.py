@@ -1,4 +1,5 @@
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,237 @@ def _synthesis_output(response, book_ids=()):
         {"response": response, "book_ids": list(book_ids)},
         ensure_ascii=False,
     )
+
+
+def test_model_call_logs_exact_development_payload_and_normalized_response(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    request_id = "model-payload-development"
+    messages = [
+        {"role": "system", "content": "system instructions"},
+        {"role": "user", "content": "private question"},
+        {"role": "tool", "tool_call_id": "call-1", "content": "private evidence"},
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "search_catalog", "parameters": {"type": "object"}},
+        }
+    ]
+    completion = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="tool_calls",
+                message=SimpleNamespace(
+                    content="model response",
+                    refusal="",
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="call-2",
+                            type="function",
+                            function=SimpleNamespace(
+                                name="search_catalog",
+                                arguments='{"query":"private query"}',
+                            ),
+                        )
+                    ],
+                ),
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=123, completion_tokens=45, total_tokens=168
+        ),
+    )
+    sent = {}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            sent.update(kwargs)
+            return completion
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    caplog.set_level(logging.INFO, logger="agent_starter")
+
+    result = bookview_agent._call_bookview_model(
+        client=client,
+        provider="deepseek",
+        model="deepseek-chat",
+        request_id=request_id,
+        model_call_index=2,
+        stage="tool_planning",
+        messages=messages,
+        tools=tools,
+        tool_choice="auto",
+        max_tokens=700,
+        temperature=0.2,
+    )
+
+    assert result is completion
+    assert sent["messages"] == messages
+    assert sent["tools"] == tools
+    request_log, response_log = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None)
+        in {
+            "agent.bookview.model.request",
+            "agent.bookview.model.response",
+        }
+    ]
+    assert request_log.event == "agent.bookview.model.request"
+    assert request_log.fields["request_id"] == request_id
+    assert request_log.fields["model_call_index"] == 2
+    assert request_log.fields["stage"] == "tool_planning"
+    assert request_log.fields["provider"] == "deepseek"
+    assert request_log.fields["model"] == "deepseek-chat"
+    assert request_log.fields["messages"] == messages
+    assert request_log.fields["tools"] == tools
+    assert request_log.fields["tool_choice"] == "auto"
+    assert request_log.fields["max_tokens"] == 700
+    assert response_log.event == "agent.bookview.model.response"
+    assert response_log.fields["request_id"] == request_id
+    assert response_log.fields["model_call_index"] == 2
+    assert response_log.fields["finish_reason"] == "tool_calls"
+    assert response_log.fields["message_type"] == "SimpleNamespace"
+    assert response_log.fields["content_type"] == "str"
+    assert response_log.fields["content_chars"] == len("model response")
+    assert response_log.fields["content"] == "model response"
+    assert response_log.fields["refusal"] == ""
+    assert response_log.fields["tool_calls"] == [
+        {
+            "id": "call-2",
+            "type": "function",
+            "name": "search_catalog",
+            "arguments": '{"query":"private query"}',
+        }
+    ]
+    assert response_log.fields["input_tokens"] == 123
+    assert response_log.fields["output_tokens"] == 45
+    assert response_log.fields["total_tokens"] == 168
+    serialized_logs = json.dumps(
+        [getattr(record, "fields", {}) for record in caplog.records],
+        ensure_ascii=False,
+    )
+    assert "private question" in serialized_logs
+    assert "private evidence" in serialized_logs
+    assert "api-key-secret" not in serialized_logs
+    assert "delegation-token-secret" not in serialized_logs
+
+
+def test_model_call_content_logging_is_suppressed_outside_development(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    completion = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(
+                    content="private response",
+                    refusal=None,
+                    tool_calls=None,
+                ),
+            )
+        ],
+        usage=None,
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: completion)
+        )
+    )
+    caplog.set_level(logging.INFO, logger="agent_starter")
+
+    bookview_agent._call_bookview_model(
+        client=client,
+        provider="deepseek",
+        model="deepseek-chat",
+        request_id="model-payload-production",
+        model_call_index=1,
+        stage="synthesis",
+        messages=[{"role": "user", "content": "private request"}],
+        max_tokens=700,
+        temperature=0.2,
+    )
+
+    request_log, response_log = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None)
+        in {
+            "agent.bookview.model.request",
+            "agent.bookview.model.response",
+        }
+    ]
+    assert request_log.fields["message_count"] == 1
+    assert "messages" not in request_log.fields
+    assert "tools" not in request_log.fields
+    assert response_log.fields["content_present"] is True
+    assert response_log.fields["content_chars"] == len("private response")
+    assert "content" not in response_log.fields
+    assert "refusal" not in response_log.fields
+    assert "tool_calls" not in response_log.fields
+    serialized_logs = json.dumps(
+        [getattr(record, "fields", {}) for record in caplog.records],
+        ensure_ascii=False,
+    )
+    assert "private request" not in serialized_logs
+    assert "private response" not in serialized_logs
+
+
+def test_no_content_fallback_logs_finish_reason_and_call_index(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    request_id = "model-no-content"
+    completion = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="length",
+                message=SimpleNamespace(content=None, refusal=None, tool_calls=None),
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=10, completion_tokens=2, total_tokens=12
+        ),
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: completion)
+        )
+    )
+    caplog.set_level(logging.INFO, logger="agent_starter")
+
+    result = bookview_agent._synthesize_agent_response(
+        client,
+        "deepseek-chat",
+        "private request",
+        [],
+        request_id=request_id,
+        model_call_index=3,
+    )
+
+    assert result == bookview_agent._response_fallback()
+    response_log = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.bookview.model.response"
+    )
+    assert response_log.fields["request_id"] == request_id
+    assert response_log.fields["model_call_index"] == 3
+    assert response_log.fields["stage"] == "synthesis"
+    assert response_log.fields["finish_reason"] == "length"
+    assert response_log.fields["content_present"] is False
+    assert response_log.fields["content_chars"] == 0
+    fallback_log = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.bookview.synthesis.completed"
+    )
+    assert fallback_log.fields["fallback_reason"] == "no_content"
 
 
 def test_bookview_agent_uses_only_fixed_read_capabilities(monkeypatch):
@@ -84,6 +316,210 @@ def test_bookview_agent_uses_only_fixed_read_capabilities(monkeypatch):
     assert all(call["max_tokens"] == 700 for call in calls)
     assert "tools" in calls[0] and "tools" in calls[1]
     assert "tools" not in calls[2]
+
+
+def test_recommendation_candidate_and_synthesis_logs_correlate_selected_ids(
+    monkeypatch, caplog
+):
+    request_id = "recommendation-observability"
+    calls = []
+    candidates = {
+        "basis": ["Science"],
+        "items": [
+            {"id": "book-1", "title": "Candidate one"},
+            {"id": "book-2", "title": "Candidate two"},
+        ],
+    }
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                message = SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="recommend-1",
+                            function=SimpleNamespace(
+                                name="recommend_books",
+                                arguments='{"limit":2}',
+                            ),
+                        )
+                    ],
+                )
+            elif len(calls) == 2:
+                message = SimpleNamespace(content="Candidates collected.", tool_calls=None)
+            else:
+                message = SimpleNamespace(
+                    content=_synthesis_output(
+                        "Try Candidate one.", ["book-1", "book-foreign", "book-1", 7]
+                    ),
+                    tool_calls=None,
+                )
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    )
+    monkeypatch.setattr(bookview_agent, "_model_client", lambda: (client, "model"))
+    monkeypatch.setattr(
+        bookview_agent, "_read_bookview", lambda *_args: candidates
+    )
+    caplog.set_level(logging.INFO, logger="agent_starter")
+
+    result = bookview_agent.run_bookview_query(
+        "recommend books", request_id, "delegation-secret-not-for-logs"
+    )
+
+    assert result == {"response": "Try Candidate one.", "book_ids": ["book-1"]}
+    request_logs = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.bookview.model.request"
+    ]
+    assert [record.fields["model_call_index"] for record in request_logs] == [1, 2, 3]
+    assert [record.fields["stage"] for record in request_logs] == [
+        "tool_planning",
+        "tool_planning",
+        "synthesis",
+    ]
+    assert all(record.fields["request_id"] == request_id for record in request_logs)
+    assert [item["role"] for item in request_logs[0].fields["messages"]] == [
+        "system",
+        "system",
+        "user",
+    ]
+    assert request_logs[1].fields["messages"][-2]["role"] == "assistant"
+    assert request_logs[1].fields["messages"][-2]["tool_calls"][0]["id"] == "recommend-1"
+    assert request_logs[1].fields["messages"][-1]["role"] == "tool"
+    assert request_logs[1].fields["messages"][-1]["tool_call_id"] == "recommend-1"
+    candidate_log = next(
+        record for record in caplog.records
+        if getattr(record, "event", None)
+        == "agent.bookview.recommendation.candidates"
+    )
+    assert candidate_log.fields["request_id"] == request_id
+    assert candidate_log.fields["candidate_count"] == 2
+    assert candidate_log.fields["candidate_book_ids"] == ["book-1", "book-2"]
+    synthesis_log = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "agent.bookview.synthesis.completed"
+    )
+    assert synthesis_log.fields["request_id"] == request_id
+    assert synthesis_log.fields["status"] == "succeeded"
+    assert synthesis_log.fields["fallback_reason"] is None
+    assert synthesis_log.fields["response_chars"] == len("Try Candidate one.")
+    assert synthesis_log.fields["model_book_id_count"] == 4
+    assert synthesis_log.fields["retained_book_id_count"] == 1
+    assert synthesis_log.fields["rejected_book_id_count"] == 3
+    assert synthesis_log.fields["selected_book_ids"] == ["book-1"]
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "delegation-secret-not-for-logs" not in logs
+    assert "Candidates collected." not in logs
+    assert "book-foreign" not in logs
+
+
+@pytest.mark.parametrize(
+    ("book_ids", "retained", "rejected"),
+    [
+        ([], 0, 0),
+        (["book-not-in-evidence"], 0, 1),
+    ],
+)
+def test_synthesis_logs_empty_or_filtered_ids(
+    monkeypatch, caplog, book_ids, retained, rejected
+):
+    request_id = "synthesis-id-counts"
+    content = _synthesis_output("No source needed.", book_ids)
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **_kwargs: SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content=content, tool_calls=None
+                            )
+                        )
+                    ]
+                )
+            )
+        )
+    )
+    evidence = [
+        bookview_agent.CapabilityResult(
+            capability="search_catalog",
+            source="/api/internal/catalog/search",
+            data=[],
+            record_ids=["book-in-evidence"],
+        )
+    ]
+    caplog.set_level(logging.INFO, logger="agent_starter")
+
+    result = bookview_agent._synthesize_agent_response(
+        client,
+        "model",
+        "a private query",
+        evidence,
+        request_id=request_id,
+    )
+
+    assert result["response"] == "No source needed."
+    assert result["book_ids"] == []
+    synthesis_log = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "agent.bookview.synthesis.completed"
+    )
+    assert synthesis_log.fields["request_id"] == request_id
+    assert synthesis_log.fields["model_book_id_count"] == len(book_ids)
+    assert synthesis_log.fields["retained_book_id_count"] == retained
+    assert synthesis_log.fields["rejected_book_id_count"] == rejected
+    assert "a private query" not in "\n".join(
+        record.getMessage() for record in caplog.records
+    )
+    assert "book-not-in-evidence" not in "\n".join(
+        record.getMessage() for record in caplog.records
+    )
+
+
+def test_synthesis_fallback_logs_safe_reason_without_exception_message(
+    caplog,
+):
+    request_id = "synthesis-fallback"
+
+    def fail_model(**_kwargs):
+        raise RuntimeError("private model response payload")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=fail_model)
+        )
+    )
+    caplog.set_level(logging.INFO, logger="agent_starter")
+
+    result = bookview_agent._synthesize_agent_response(
+        client,
+        "model",
+        "private question",
+        [],
+        request_id=request_id,
+    )
+
+    assert result == bookview_agent._response_fallback()
+    fallback_log = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "agent.bookview.synthesis.completed"
+    )
+    assert fallback_log.fields["request_id"] == request_id
+    assert fallback_log.fields["status"] == "fallback"
+    assert fallback_log.fields["fallback_reason"] == "model_call_failed"
+    assert fallback_log.fields["response_chars"] == len(
+        bookview_agent._GENERIC_RESPONSE_FALLBACK
+    )
+    assert fallback_log.fields["error_type"] == "RuntimeError"
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "private model response payload" not in logged
+    assert "private question" not in logged
 
 
 @pytest.mark.parametrize("final_output", ["tool_call", "dsml", "empty", "error"])

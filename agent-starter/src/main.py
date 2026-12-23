@@ -48,10 +48,11 @@ def query_logged(operation):
                 (value for value in args if hasattr(value, "prompt")),
                 None,
             )
+            query = getattr(req, "prompt", getattr(req, "prompts", None))
             with query_scope(
                 request_id_context.get(),
                 operation,
-                getattr(req, "prompt", getattr(req, "prompts", None)),
+                query,
             ) as outcome:
                 result = await handler(*args, **kwargs)
                 if (

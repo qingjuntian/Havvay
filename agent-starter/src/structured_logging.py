@@ -23,6 +23,7 @@ _TOOL_NAMES = frozenset({
     "get_family_members",
     "get_member_insurance_summary",
     "get_upcoming_payments",
+    "load_skill",
     "list_categories",
     "search_catalog",
     "analyze_collections",

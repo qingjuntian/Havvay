@@ -1515,6 +1515,12 @@ async def query_bookview_agent(
     response.headers["Cache-Control"] = "no-store"
     started_at = time.perf_counter()
     request_id = request.state.request_id
+    log_event(
+        logger,
+        logging.INFO,
+        "agent.query.started",
+        query=payload.prompt,
+    )
     try:
         delegation = issue_principal_capability(
             str(user.get("sub") or user.get("email") or ""),
@@ -1533,16 +1539,34 @@ async def query_bookview_agent(
             status_code=503, detail="Bookview Agent delegation is not configured."
         ) from exc
     result = await _call_agent_service(payload.prompt, request_id, delegation)
+    agent_book_id_count = len(result["book_ids"])
     sources = _authorized_agent_sources(result["book_ids"], user["guest"])
+    source_resolved_count = len(sources)
+    completion_fields = {
+        "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        "result_count": source_resolved_count,
+        "agent_book_id_count": agent_book_id_count,
+        "source_resolved_count": source_resolved_count,
+        "source_filtered_count": agent_book_id_count - source_resolved_count,
+        "response_chars": len(result["response"]),
+        "status": "success",
+    }
+    environment = os.getenv(
+        "BOOKVIEW_ENVIRONMENT", os.getenv("ENV", "development")
+    ).strip().lower()
+    if environment == "development":
+        completion_fields["response_preview"] = result["response"][:160]
     log_event(
         logger,
         logging.INFO,
         "agent.query.completed",
-        duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
-        result_count=len(sources),
-        status="success",
+        **completion_fields,
     )
-    return {"response": result["response"], "sources": sources}
+    return {
+        "response": result["response"],
+        "sources": sources,
+        "request_id": request_id,
+    }
 
 
 @app.get("/api/statistics/annual")

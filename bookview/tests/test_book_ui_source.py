@@ -8,7 +8,7 @@ INDEX_HTML = Path(__file__).parents[1] / "src" / "static" / "index.html"
 def test_bookview_agent_ui_uses_ff_style_chat_with_protected_stateless_api():
     html = INDEX_HTML.read_text(encoding="utf-8")
     query_function = re.search(
-        r"function appendBookviewAgentMessage\(role, content, bookSources = \[\]\) \{"
+        r"function appendBookviewAgentMessage\(role, content, bookSources = \[\], requestId = null\) \{"
         r"(.*?)\n\s+async function loadAllBooks",
         html,
         re.DOTALL,
@@ -19,6 +19,13 @@ def test_bookview_agent_ui_uses_ff_style_chat_with_protected_stateless_api():
     assert 'api("/api/agent/query"' in agent_ui
     assert 'body: JSON.stringify({ prompt })' in agent_ui
     assert 'appendBookviewAgentMessage(\n          "assistant",\n          result.response' in agent_ui
+    assert "result.request_id" in agent_ui
+    assert "error.requestId" in agent_ui
+    assert 'error.requestId = response.headers.get("X-Request-ID");' in html
+    assert 'requestIdFooter.textContent = `reqid=${requestId}`;' in agent_ui
+    assert 'requestIdFooter.innerHTML' not in agent_ui
+    assert 'appendBookviewAgentMessage("assistant", bookviewAgentWelcome);' in agent_ui
+    assert '(role === "assistant" || role === "error") && requestId' in agent_ui
     assert "containsAgentProtocol(content)" in agent_ui
     assert "书架助手暂时无法生成可读回答，请稍后重试。" in agent_ui
     assert "bubble.innerHTML = formatAssistantMessage(displayContent);" in agent_ui
@@ -97,7 +104,7 @@ def test_bookview_markdown_renderer_suppresses_dsml_and_keeps_user_text_inert():
         re.DOTALL,
     )
     append_message = re.search(
-        r"function appendBookviewAgentMessage\(role, content, bookSources = \[\]\) \{"
+        r"function appendBookviewAgentMessage\(role, content, bookSources = \[\], requestId = null\) \{"
         r"(.*?)\n\s+async function loadAllBooks",
         html,
         re.DOTALL,

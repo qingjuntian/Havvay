@@ -242,6 +242,17 @@ and `BOOKVIEW_BASE_URL` to the Bookview service root. The two tokens must be
 different random secrets of at least 32 bytes. Bookview signs and validates the
 delegated principal; the Agent only forwards that capability and request ID.
 
+The Bookview Agent uses a request-scoped Skill layer for multilingual,
+keyword-based matching of book discovery, collection analysis, reading
+recommendations, and reading history. Matching does not make an extra model
+call; unmatched queries keep the existing general Bookview behavior. DeepSeek
+can request a registered Skill with `load_skill`, bounded by the existing
+tool/round limits and separate loaded-Skill, file-size, token, and dynamic
+attempt limits. Skills contain instructions only; Bookview's existing
+authorization and read-only tools remain authoritative. Bookview logs retain
+request correlation and Skill metadata without recording the query or private
+book/read data.
+
 Coordinated query:
 
 ```bash

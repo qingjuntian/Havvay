@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src
 COPY scripts/ ./scripts
+COPY skills/ ./skills
 RUN mkdir -p /app/data
 COPY .env.example ./
 

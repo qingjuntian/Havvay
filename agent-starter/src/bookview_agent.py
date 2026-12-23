@@ -1,6 +1,7 @@
 """Stateless, read-only Bookview Agent capabilities."""
 
 import json
+import logging
 import os
 import re
 import time
@@ -11,8 +12,13 @@ from urllib.parse import urlsplit
 import httpx
 from openai import OpenAI
 
+from .bookagent_skills import (
+    SkillLoader,
+    match_skills,
+    skill_instruction_message,
+)
 from .model_provider import resolve_model_provider
-from .structured_logging import call_model, record_tool_result
+from .structured_logging import call_model, event, record_tool_result
 
 
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}")
@@ -31,6 +37,24 @@ _SYSTEM_PROMPT = """你是书无忧书架助手。你只能使用下列明确提
 不要伪造来源编号或书目链接。不要建议创建、编辑或修正书目/阅读记录。"""
 
 _TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": (
+                "Load task-specific BookAgent guidance from the registered Skills. "
+                "Use only a registered Skill name; this does not grant data access."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_name": {"type": "string", "maxLength": 80},
+                },
+                "required": ["skill_name"],
+                "additionalProperties": False,
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -497,6 +521,35 @@ def _response_fallback() -> dict:
     }
 
 
+def _logged_synthesis_fallback(
+    request_id: str | None,
+    reason: str,
+    *,
+    model_book_id_count: int = 0,
+    rejected_book_id_count: int = 0,
+    error_type: str | None = None,
+) -> dict:
+    fields = {
+        "status": "fallback",
+        "fallback_reason": reason,
+        "response_chars": len(_GENERIC_RESPONSE_FALLBACK),
+        "model_book_id_count": model_book_id_count,
+        "retained_book_id_count": 0,
+        "rejected_book_id_count": rejected_book_id_count,
+    }
+    if request_id is not None:
+        fields["request_id"] = request_id
+    if error_type:
+        fields["error_type"] = error_type
+    event(
+        logging.WARNING,
+        "agent.bookview.synthesis.completed",
+        "BookAgent synthesis used fallback",
+        **fields,
+    )
+    return _response_fallback()
+
+
 def _present_agent_response(response: str | None) -> str:
     if not isinstance(response, str):
         return _GENERIC_RESPONSE_FALLBACK
@@ -555,13 +608,201 @@ def _present_agent_response(response: str | None) -> str:
     return text
 
 
+def _development_model_payload_logging() -> bool:
+    return os.getenv(
+        "AGENT_ENVIRONMENT", os.getenv("ENV", "development")
+    ).strip().lower() == "development"
+
+
+def _diagnostic_json_value(value):
+    try:
+        return json.loads(
+            json.dumps(
+                value,
+                ensure_ascii=False,
+                default=lambda item: {"type": type(item).__name__},
+            )
+        )
+    except (TypeError, ValueError):
+        return {"type": type(value).__name__}
+
+
+def _completion_field(value, name, default=None):
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _completion_usage_value(usage, name):
+    value = _completion_field(usage, name)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _normalized_model_tool_calls(message):
+    tool_calls = _completion_field(message, "tool_calls") or []
+    if not isinstance(tool_calls, (list, tuple)):
+        return []
+    normalized = []
+    for call in tool_calls:
+        function = _completion_field(call, "function")
+        arguments = _completion_field(function, "arguments")
+        normalized.append(
+            {
+                "id": _diagnostic_json_value(_completion_field(call, "id")),
+                "type": _diagnostic_json_value(_completion_field(call, "type")),
+                "name": _diagnostic_json_value(_completion_field(function, "name")),
+                "arguments": _diagnostic_json_value(arguments),
+            }
+        )
+    return normalized
+
+
+def _call_bookview_model(
+    *,
+    client,
+    provider: str,
+    model: str,
+    request_id: str | None,
+    model_call_index: int,
+    stage: str,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    tool_choice=None,
+    max_tokens: int,
+    temperature: float,
+):
+    development = _development_model_payload_logging()
+    request_fields = {
+        "request_id": request_id,
+        "model_call_index": model_call_index,
+        "stage": stage,
+        "provider": provider,
+        "model": model,
+        "message_count": len(messages),
+        "tool_count": len(tools or []),
+    }
+    if development:
+        request_fields.update(
+            messages=_diagnostic_json_value(messages),
+            tools=_diagnostic_json_value(tools) if tools is not None else None,
+            tool_choice=_diagnostic_json_value(tool_choice),
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+    event(
+        logging.INFO,
+        "agent.bookview.model.request",
+        "BookAgent model request",
+        **request_fields,
+    )
+    started = time.perf_counter()
+    try:
+        completion = call_model(
+            provider,
+            model,
+            messages,
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=messages,
+                **({"tools": tools} if tools is not None else {}),
+                **({"tool_choice": tool_choice} if tool_choice is not None else {}),
+                max_tokens=max_tokens,
+                temperature=temperature,
+            ),
+        )
+    except Exception as exc:
+        event(
+            logging.ERROR,
+            "agent.bookview.model.failed",
+            "BookAgent model request failed",
+            request_id=request_id,
+            model_call_index=model_call_index,
+            stage=stage,
+            provider=provider,
+            model=model,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            error_type=type(exc).__name__,
+        )
+        raise
+
+    choices = _completion_field(completion, "choices")
+    choices = choices if isinstance(choices, (list, tuple)) else []
+    first_choice = choices[0] if choices else None
+    message = _completion_field(first_choice, "message")
+    content = _completion_field(message, "content")
+    refusal = _completion_field(message, "refusal")
+    tool_calls = _normalized_model_tool_calls(message)
+    usage = _completion_field(completion, "usage")
+    content_length = (
+        len(content)
+        if isinstance(content, str)
+        else len(json.dumps(_diagnostic_json_value(content), ensure_ascii=False))
+        if content is not None
+        else 0
+    )
+    response_fields = {
+        "request_id": request_id,
+        "model_call_index": model_call_index,
+        "stage": stage,
+        "provider": provider,
+        "model": model,
+        "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+        "choice_count": len(choices),
+        "finish_reason": _diagnostic_json_value(
+            _completion_field(first_choice, "finish_reason")
+        ),
+        "message_present": message is not None,
+        "message_type": type(message).__name__ if message is not None else "null",
+        "content_present": content is not None,
+        "content_type": type(content).__name__ if content is not None else "null",
+        "content_chars": content_length,
+        "refusal_present": refusal is not None,
+        "tool_call_count": len(tool_calls),
+        "tool_call_names": [call["name"] for call in tool_calls],
+        "input_tokens": _completion_usage_value(usage, "prompt_tokens"),
+        "output_tokens": _completion_usage_value(usage, "completion_tokens"),
+        "total_tokens": _completion_usage_value(usage, "total_tokens"),
+    }
+    if development:
+        response_fields.update(
+            content=_diagnostic_json_value(content),
+            refusal=_diagnostic_json_value(refusal),
+            tool_calls=tool_calls,
+        )
+    event(
+        logging.INFO,
+        "agent.bookview.model.response",
+        "BookAgent model response",
+        **response_fields,
+    )
+    return completion
+
+
 def _synthesize_agent_response(
     client,
     model: str,
     prompt: str,
     evidence: list[CapabilityResult],
     context: dict | None = None,
+    loaded_skills: dict[str, str] | None = None,
+    request_id: str | None = None,
+    model_call_index: int = 1,
 ) -> dict:
+    def finish_fallback(
+        reason: str,
+        *,
+        model_book_id_count: int = 0,
+        rejected_book_id_count: int = 0,
+        error_type: str | None = None,
+    ) -> dict:
+        return _logged_synthesis_fallback(
+            request_id,
+            reason,
+            model_book_id_count=model_book_id_count,
+            rejected_book_id_count=rejected_book_id_count,
+            error_type=error_type,
+        )
+
     payload = {
         "sources": [
             {
@@ -576,6 +817,11 @@ def _synthesize_agent_response(
     }
     messages = [
         {"role": "system", "content": _SYSTEM_PROMPT},
+    ]
+    skill_message = skill_instruction_message(loaded_skills or {})
+    if skill_message is not None:
+        messages.append(skill_message)
+    messages.extend([
         {"role": "user", "content": prompt},
         {
             "role": "user",
@@ -591,56 +837,92 @@ def _synthesize_agent_response(
                 + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             ),
         },
-    ]
+    ])
     try:
-        completion = call_model(
-            os.getenv("MODEL_PROVIDER", "moonshot").strip().lower(),
-            model,
-            messages,
-            lambda: client.chat.completions.create(
-                model=model,
-                messages=messages,
-                max_tokens=700,
-                temperature=0.2,
-            ),
+        completion = _call_bookview_model(
+            client=client,
+            provider=os.getenv("MODEL_PROVIDER", "moonshot").strip().lower(),
+            model=model,
+            request_id=request_id,
+            model_call_index=model_call_index,
+            stage="synthesis",
+            messages=messages,
+            max_tokens=700,
+            temperature=0.2,
         )
-    except Exception:
-        return _response_fallback()
+    except Exception as exc:
+        return finish_fallback(
+            "model_call_failed",
+            error_type=type(exc).__name__,
+        )
 
     choices = getattr(completion, "choices", None)
     if not isinstance(choices, list) or not choices:
-        return _response_fallback()
+        return finish_fallback("no_choice")
     final_message = getattr(choices[0], "message", None)
-    if final_message is None or getattr(final_message, "tool_calls", None):
-        return _response_fallback()
+    if final_message is None:
+        return finish_fallback("no_message")
+    if getattr(final_message, "tool_calls", None):
+        return finish_fallback("unexpected_tool_calls")
     content = getattr(final_message, "content", None)
+    if content is None or content == "":
+        return finish_fallback("no_content")
     if not isinstance(content, str):
-        return _response_fallback()
+        return finish_fallback("invalid_content")
     try:
         synthesis = json.loads(content)
     except ValueError:
-        return _response_fallback()
+        return finish_fallback("invalid_json")
     if (
         not isinstance(synthesis, dict)
         or not isinstance(synthesis.get("response"), str)
         or not isinstance(synthesis.get("book_ids"), list)
     ):
-        return _response_fallback()
+        supplied_ids = synthesis.get("book_ids") if isinstance(synthesis, dict) else None
+        supplied_count = len(supplied_ids) if isinstance(supplied_ids, list) else 0
+        return finish_fallback(
+            "missing_fields",
+            model_book_id_count=supplied_count,
+            rejected_book_id_count=supplied_count,
+        )
     response = _present_agent_response(synthesis["response"])
     if response == _GENERIC_RESPONSE_FALLBACK:
-        return _response_fallback()
+        supplied_count = len(synthesis["book_ids"])
+        return finish_fallback(
+            "invalid_or_empty_response",
+            model_book_id_count=supplied_count,
+            rejected_book_id_count=supplied_count,
+        )
     evidence_ids = {
         record_id
         for source in evidence
         for record_id in source.record_ids
     }
-    selected_ids = list(
-        dict.fromkeys(
-            record_id
-            for record_id in synthesis["book_ids"]
-            if isinstance(record_id, str) and record_id in evidence_ids
-        )
-    )[:20]
+    selected_ids = []
+    rejected_count = 0
+    for record_id in synthesis["book_ids"]:
+        if (
+            not isinstance(record_id, str)
+            or record_id not in evidence_ids
+            or record_id in selected_ids
+            or len(selected_ids) >= 20
+        ):
+            rejected_count += 1
+            continue
+        selected_ids.append(record_id)
+    event(
+        logging.INFO,
+        "agent.bookview.synthesis.completed",
+        "BookAgent synthesis completed",
+        request_id=request_id,
+        status="succeeded",
+        fallback_reason=None,
+        response_chars=len(response),
+        model_book_id_count=len(synthesis["book_ids"]),
+        retained_book_id_count=len(selected_ids),
+        rejected_book_id_count=rejected_count,
+        selected_book_ids=selected_ids,
+    )
     return {
         "response": response,
         "book_ids": selected_ids,
@@ -677,12 +959,42 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
 
     try:
         client, model = _model_client()
-    except BookviewAgentError:
-        return _response_fallback()
-    messages = [
-        {"role": "system", "content": _SYSTEM_PROMPT},
-        {"role": "user", "content": prompt},
-    ]
+    except BookviewAgentError as exc:
+        return _logged_synthesis_fallback(
+            request_id, "model_configuration_failed", error_type=type(exc).__name__
+        )
+    match_started = time.perf_counter()
+    skill_matches = match_skills(prompt)
+    match_methods = sorted({match.method for match in skill_matches})
+    event(
+        logging.INFO,
+        "agent.bookview.skill.match.completed",
+        "BookAgent Skill matching completed",
+        match_method=(
+            match_methods[0]
+            if len(match_methods) == 1
+            else "mixed" if match_methods else "none"
+        ),
+        match_methods=match_methods,
+        match_count=len(skill_matches),
+        matched_skills=[match.name for match in skill_matches],
+        skill_matches=[
+            {"skill_name": match.name, "match_method": match.method}
+            for match in skill_matches
+        ],
+        duration_ms=round((time.perf_counter() - match_started) * 1000, 2),
+        status="completed",
+    )
+    skill_loader = SkillLoader()
+    for skill_match in skill_matches:
+        loaded_skill = skill_loader.load_initial(skill_match)
+        if not loaded_skill["ok"]:
+            continue
+    skill_message = skill_instruction_message(skill_loader.loaded)
+    messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
+    if skill_message is not None:
+        messages.append(skill_message)
+    messages.append({"role": "user", "content": prompt})
     evidence = []
     visible_categories: list[str] | None = None
     category_route_requested = False
@@ -691,42 +1003,62 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
     total_tool_calls = 0
     total_book_results = 0
 
+    model_call_count = 0
     for _round in range(_MAX_TOOL_ROUNDS):
+        model_call_count += 1
         try:
-            completion = call_model(
-                os.getenv("MODEL_PROVIDER", "moonshot").strip().lower(),
-                model,
-                messages,
-                lambda: client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    tools=_TOOLS,
-                    tool_choice="auto",
-                    max_tokens=700,
-                    temperature=0.2,
-                ),
+            completion = _call_bookview_model(
+                client=client,
+                provider=os.getenv("MODEL_PROVIDER", "moonshot").strip().lower(),
+                model=model,
+                request_id=request_id,
+                model_call_index=model_call_count,
+                stage="tool_planning",
+                messages=messages,
+                tools=_TOOLS,
+                tool_choice="auto",
+                max_tokens=700,
+                temperature=0.2,
             )
-        except Exception:
-            return _response_fallback()
+        except Exception as exc:
+            return _logged_synthesis_fallback(
+                request_id,
+                "tool_planning_model_failed",
+                error_type=type(exc).__name__,
+            )
 
         choices = getattr(completion, "choices", None)
         if not isinstance(choices, list) or not choices:
-            return _response_fallback()
+            return _logged_synthesis_fallback(request_id, "tool_planning_no_choice")
         message = getattr(choices[0], "message", None)
         if message is None:
-            return _response_fallback()
+            return _logged_synthesis_fallback(request_id, "tool_planning_no_message")
         structured_calls = list(getattr(message, "tool_calls", None) or [])
         if structured_calls and _DSML_MARKER in (getattr(message, "content", "") or ""):
-            return _response_fallback()
+            return _logged_synthesis_fallback(request_id, "mixed_tool_protocol")
         if structured_calls:
             tool_calls = []
-            try:
-                for call in structured_calls:
-                    tool_calls.append(
-                        (call.id, call.function.name, call.function.arguments)
-                    )
-            except AttributeError:
-                return _response_fallback()
+            for call in structured_calls:
+                call_id = (
+                    call.get("id") if isinstance(call, dict)
+                    else getattr(call, "id", None)
+                )
+                function = (
+                    call.get("function") if isinstance(call, dict)
+                    else getattr(call, "function", None)
+                )
+                if isinstance(function, dict):
+                    name = function.get("name")
+                    raw_arguments = function.get("arguments")
+                else:
+                    name = getattr(function, "name", None)
+                    raw_arguments = getattr(function, "arguments", None)
+                if not all(
+                    isinstance(value, str)
+                    for value in (call_id, name, raw_arguments)
+                ):
+                    return _logged_synthesis_fallback(request_id, "invalid_tool_call")
+                tool_calls.append((call_id, name, raw_arguments))
         else:
             try:
                 tool_calls = _parse_dsml_tool_calls(
@@ -735,14 +1067,16 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
             except BookviewAgentError as exc:
                 if exc.error_code != "INVALID_TOOL_RESPONSE":
                     raise
-                return _response_fallback()
+                return _logged_synthesis_fallback(
+                    request_id, "invalid_dsml_response"
+                )
         if not tool_calls:
             break
         if (
             len(tool_calls) > _MAX_TOOL_CALLS - total_tool_calls
             or len(tool_calls) > _MAX_TOOL_CALLS
         ):
-            return _response_fallback()
+            return _logged_synthesis_fallback(request_id, "tool_call_limit")
 
         category_route_requested = category_route_requested or any(
             capability == "list_categories"
@@ -750,92 +1084,120 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
         )
         assistant_calls = []
         tool_messages = []
+        loaded_skills_before_batch = set(skill_loader.loaded)
         for call_id, capability, raw_arguments in tool_calls:
             total_tool_calls += 1
             tool_started = time.perf_counter()
-            try:
-                arguments = _validate_tool_arguments(capability, raw_arguments)
-            except BookviewAgentError:
-                tool_result = {"error": "Unsupported or invalid read request."}
-            else:
-                category = arguments.get("category") if capability == "search_catalog" else None
+            if capability == "load_skill":
+                try:
+                    skill_arguments = json.loads(raw_arguments or "{}")
+                except (TypeError, ValueError):
+                    skill_arguments = None
                 if (
-                    capability == "search_catalog"
-                    and category_route_requested
-                    and category is None
+                    not isinstance(skill_arguments, dict)
+                    or set(skill_arguments) != {"skill_name"}
+                    or not isinstance(skill_arguments.get("skill_name"), str)
+                    or len(skill_arguments["skill_name"]) > 80
                 ):
-                    tool_result = {
-                        "error": "Category searches must use an exact visible category.",
-                    }
-                elif category is not None and visible_categories is None:
-                    tool_result = {
-                        "error": "Call list_categories before searching an exact category.",
-                    }
-                elif (
-                    category is not None
-                    and category not in visible_categories
-                ):
-                    tool_result = {
-                        "error": "The category is not in the authorized category list.",
-                        "available_categories": visible_categories or [],
-                    }
-                elif (
-                    category is not None
-                    and category in searched_categories
-                ):
-                    tool_result = {"error": "This category was already searched."}
-                elif (
-                    category is not None
-                    and len(searched_categories) >= 5
-                ):
-                    tool_result = {"error": "The category search limit was reached."}
+                    tool_result = skill_loader.load_dynamic(None)
                 else:
-                    if category is not None:
-                        searched_categories.add(category)
-                    if capability == "analyze_collections":
-                        arguments.setdefault("include_activity", False)
-                    if capability in {
-                        "search_catalog",
-                        "analyze_reading_history",
-                        "recommend_books",
-                    }:
-                        remaining = max(0, _MAX_BOOK_RESULTS - total_book_results)
-                        if "limit" in arguments:
-                            arguments["limit"] = min(arguments["limit"], remaining)
-                        elif capability != "search_catalog":
-                            arguments["limit"] = min(20, remaining)
-                    try:
-                        result = _read_bookview(
-                            capability, arguments, request_id, delegation
-                        )
-                    except BookviewAgentError:
-                        record_tool_result(
-                            capability, {"error": "dependency_error"},
-                            round((time.perf_counter() - tool_started) * 1000, 2),
-                        )
-                        raise
-                    remaining = max(0, _MAX_BOOK_RESULTS - total_book_results)
-                    result = _bound_capability_result(
-                        capability,
-                        result,
-                        remaining,
-                        include_activity=arguments.get("include_activity", False),
+                    tool_result = skill_loader.load_dynamic(
+                        skill_arguments["skill_name"]
                     )
-                    if capability == "search_catalog":
-                        result = [
-                            book
-                            for book in result
-                            if not isinstance(book, dict)
-                            or not isinstance(book.get("id"), str)
-                            or book["id"] not in seen_book_ids
-                        ]
-                    result_ids = _book_ids(capability, result)
-                    seen_book_ids.update(result_ids)
-                    total_book_results += len(result_ids)
-                    if capability == "list_categories":
-                        visible_categories = result
-                    evidence.append(_capability_result(capability, result))
-                    tool_result = result
+            else:
+                try:
+                    arguments = _validate_tool_arguments(capability, raw_arguments)
+                except BookviewAgentError:
+                    tool_result = {"error": "Unsupported or invalid read request."}
+                else:
+                    category = arguments.get("category") if capability == "search_catalog" else None
+                    if (
+                        capability == "search_catalog"
+                        and category_route_requested
+                        and category is None
+                    ):
+                        tool_result = {
+                            "error": "Category searches must use an exact visible category.",
+                        }
+                    elif category is not None and visible_categories is None:
+                        tool_result = {
+                            "error": "Call list_categories before searching an exact category.",
+                        }
+                    elif (
+                        category is not None
+                        and category not in visible_categories
+                    ):
+                        tool_result = {
+                            "error": "The category is not in the authorized category list.",
+                            "available_categories": visible_categories or [],
+                        }
+                    elif (
+                        category is not None
+                        and category in searched_categories
+                    ):
+                        tool_result = {"error": "This category was already searched."}
+                    elif (
+                        category is not None
+                        and len(searched_categories) >= 5
+                    ):
+                        tool_result = {"error": "The category search limit was reached."}
+                    else:
+                        if category is not None:
+                            searched_categories.add(category)
+                        if capability == "analyze_collections":
+                            arguments.setdefault("include_activity", False)
+                        if capability in {
+                            "search_catalog",
+                            "analyze_reading_history",
+                            "recommend_books",
+                        }:
+                            remaining = max(0, _MAX_BOOK_RESULTS - total_book_results)
+                            if "limit" in arguments:
+                                arguments["limit"] = min(arguments["limit"], remaining)
+                            elif capability != "search_catalog":
+                                arguments["limit"] = min(20, remaining)
+                        try:
+                            result = _read_bookview(
+                                capability, arguments, request_id, delegation
+                            )
+                        except BookviewAgentError:
+                            record_tool_result(
+                                capability, {"error": "dependency_error"},
+                                round((time.perf_counter() - tool_started) * 1000, 2),
+                            )
+                            raise
+                        remaining = max(0, _MAX_BOOK_RESULTS - total_book_results)
+                        result = _bound_capability_result(
+                            capability,
+                            result,
+                            remaining,
+                            include_activity=arguments.get("include_activity", False),
+                        )
+                        if capability == "search_catalog":
+                            result = [
+                                book
+                                for book in result
+                                if not isinstance(book, dict)
+                                or not isinstance(book.get("id"), str)
+                                or book["id"] not in seen_book_ids
+                            ]
+                        result_ids = _book_ids(capability, result)
+                        seen_book_ids.update(result_ids)
+                        total_book_results += len(result_ids)
+                        if capability == "list_categories":
+                            visible_categories = result
+                        if capability == "recommend_books":
+                            candidate_ids = _book_ids(capability, result)
+                            event(
+                                logging.INFO,
+                                "agent.bookview.recommendation.candidates",
+                                "BookAgent recommendation candidates received",
+                                request_id=request_id,
+                                candidate_count=len(candidate_ids),
+                                candidate_book_ids=candidate_ids,
+                            )
+                        evidence.append(_capability_result(capability, result))
+                        tool_result = result
             record_tool_result(
                 capability,
                 tool_result,
@@ -870,7 +1232,19 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
             }
         )
         messages.extend(tool_messages)
+        if set(skill_loader.loaded) != loaded_skills_before_batch:
+            updated_skill_message = skill_instruction_message(skill_loader.loaded)
+            if updated_skill_message is not None:
+                messages.append(updated_skill_message)
 
     if not evidence:
-        return _response_fallback()
-    return _synthesize_agent_response(client, model, prompt, evidence)
+        return _logged_synthesis_fallback(request_id, "no_evidence")
+    return _synthesize_agent_response(
+        client,
+        model,
+        prompt,
+        evidence,
+        loaded_skills=skill_loader.loaded,
+        request_id=request_id,
+        model_call_index=model_call_count + 1,
+    )

@@ -415,6 +415,7 @@
     .bookview-agent-bubble { min-width: 0; padding: 10px 12px; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 3px 12px 12px 12px; font-size: 12px; line-height: 1.7; white-space: normal; overflow-wrap: anywhere; }
     .bookview-agent-bubble > :first-child { margin-top: 0; }
     .bookview-agent-bubble > :last-child { margin-bottom: 0; }
+    .bookview-agent-request-id { display: block; margin-top: 9px; color: var(--muted); font-size: 10px; line-height: 1.4; }
     .bookview-agent-bubble p { margin: 0 0 9px; }
     .bookview-agent-bubble h1, .bookview-agent-bubble h2, .bookview-agent-bubble h3, .bookview-agent-bubble h4, .bookview-agent-bubble h5, .bookview-agent-bubble h6 { margin: 10px 0 5px; font-size: 1.1em; }
     .bookview-agent-bubble ul, .bookview-agent-bubble ol { margin: 0 0 9px; padding-left: 21px; }
@@ -1190,6 +1191,7 @@
         } catch {}
         const error = new Error(detail);
         error.status = response.status;
+        error.requestId = response.headers.get("X-Request-ID");
         throw error;
       }
       if (response.status === 204) return null;
@@ -2748,7 +2750,7 @@
     }
     const bookviewAgentWelcome =
       "可以问我书架里有哪些书、分类主题、自己的阅读记录或下一本读什么。每次提问独立查询，不会沿用上一条问题；访客仅能查询访客可见书目。";
-    function appendBookviewAgentMessage(role, content, bookSources = []) {
+    function appendBookviewAgentMessage(role, content, bookSources = [], requestId = null) {
       const messages = byId("agent-chat-messages");
       const article = document.createElement("article");
       article.className = `bookview-agent-message ${role}`;
@@ -2793,6 +2795,12 @@
         }
         if (sourceList.childElementCount > 1) bubble.append(sourceList);
       }
+      if ((role === "assistant" || role === "error") && requestId) {
+        const requestIdFooter = document.createElement("small");
+        requestIdFooter.className = "bookview-agent-request-id";
+        requestIdFooter.textContent = `reqid=${requestId}`;
+        bubble.append(requestIdFooter);
+      }
       messages.append(article);
       messages.scrollTop = messages.scrollHeight;
     }
@@ -2835,12 +2843,15 @@
           "assistant",
           result.response,
           Array.isArray(result.sources) ? result.sources : [],
+          result.request_id,
         );
         byId("agent-chat-status").textContent = "回答已返回 · 每次提问独立处理";
       } catch (error) {
         appendBookviewAgentMessage(
           "error",
           error.message || "书架查询失败，请稍后重试。",
+          [],
+          error.requestId,
         );
         byId("agent-chat-status").textContent = "书架查询失败，请稍后重试。";
       } finally {

@@ -2327,8 +2327,10 @@ def test_bookview_query_uses_session_principal_and_revalidates_sources(
         ),
     )
     monkeypatch.setenv("BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32)
+    monkeypatch.setenv("BOOKVIEW_ENVIRONMENT", "development")
     caplog.set_level(logging.INFO, logger="bookview")
     captured = {}
+    answer = "A grounded answer. " + ("x" * 160) + "private-answer-tail"
 
     async def fake_agent(prompt, request_id, delegation):
         captured.update(
@@ -2338,7 +2340,10 @@ def test_bookview_query_uses_session_principal_and_revalidates_sources(
                 delegation, request_id, "catalog:search"
             ),
         )
-        return {"response": "A grounded answer.", "book_ids": [captured["book_id"]]}
+        return {
+            "response": answer,
+            "book_ids": [captured["book_id"], "book-missing", "invalid-id"],
+        }
 
     with client:
         book = store.create_book(
@@ -2373,8 +2378,9 @@ def test_bookview_query_uses_session_principal_and_revalidates_sources(
     assert response.headers["X-Request-ID"] == "bookview-agent-request"
     assert response.headers["Cache-Control"] == "no-store"
     assert response.json() == {
-        "response": "A grounded answer.",
+        "response": answer,
         "sources": [{"id": book["id"], "title": "Authorized source", "authors": ["Author"]}],
+        "request_id": "bookview-agent-request",
     }
     assert captured["principal"] == {
         "member_id": "authentik-user",
@@ -2382,10 +2388,124 @@ def test_bookview_query_uses_session_principal_and_revalidates_sources(
         "scope": list(AGENT_READ_SCOPES),
     }
     assert captured["prompt"] == "Analyze private reflection do-not-log-this"
-    assert "do-not-log-this" not in "\n".join(
-        record.getMessage() for record in caplog.records
+    started = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.query.started"
+        and record.fields.get("request_id") == "bookview-agent-request"
     )
+    assert started.fields["query"] == captured["prompt"]
+    logged_json = "\n".join(
+        JsonLogFormatter().format(record)
+        for record in caplog.records
+        if record.name == "bookview"
+    )
+    assert "bookview-agent-request" in logged_json
+    assert captured["prompt"] in logged_json
+    assert "authentik-user" not in logged_json
+    assert "reader@example.com" not in logged_json
+    assert "delegation-secret-" not in logged_json
+    completion = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.query.completed"
+        and record.fields.get("request_id") == "bookview-agent-request"
+    )
+    assert completion.fields["result_count"] == 1
+    assert completion.fields["agent_book_id_count"] == 3
+    assert completion.fields["source_resolved_count"] == 1
+    assert completion.fields["source_filtered_count"] == 2
+    assert completion.fields["response_chars"] == len(answer)
+    assert completion.fields["response_preview"] == answer[:160]
+    assert len(completion.fields["response_preview"]) <= 160
+    assert "private-answer-tail" not in logged_json
     assert spoofed_body.status_code == 422
+
+
+def test_agent_query_completion_omits_preview_outside_development(
+    monkeypatch, tmp_path, caplog
+):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    request_id = "bookview-agent-production-request"
+    monkeypatch.setenv("BOOKVIEW_ENVIRONMENT", "production")
+    monkeypatch.setenv(
+        "BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        main_module.require_agent_query_reader,
+        lambda: {
+            "sub": "authentik-user",
+            "email": "reader@example.com",
+            "name": "Reader",
+            "guest": False,
+        },
+    )
+    monkeypatch.setattr(
+        main_module,
+        "_call_agent_service",
+        lambda *_args: asyncio.sleep(
+            0, result={"response": "A private answer.", "book_ids": []}
+        ),
+    )
+    caplog.set_level(logging.INFO, logger="bookview")
+
+    with client:
+        response = client.post(
+            "/api/agent/query",
+            json={"prompt": "Please answer"},
+            headers={"X-Request-ID": request_id},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "response": "A private answer.",
+        "sources": [],
+        "request_id": request_id,
+    }
+    completion = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "agent.query.completed"
+        and record.fields.get("request_id") == request_id
+    )
+    assert completion.fields["agent_book_id_count"] == 0
+    assert completion.fields["source_resolved_count"] == 0
+    assert completion.fields["source_filtered_count"] == 0
+    assert completion.fields["response_chars"] == len("A private answer.")
+    assert "response_preview" not in completion.fields
+
+
+def test_agent_query_failure_preserves_request_id_header(monkeypatch, tmp_path):
+    client = _authenticated_client(monkeypatch, tmp_path)
+    request_id = "bookview-agent-failed-request"
+    monkeypatch.setenv(
+        "BOOKVIEW_AGENT_DELEGATION_SECRET", "delegation-secret-" + "x" * 32
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        main_module.require_agent_query_reader,
+        lambda: {
+            "sub": "authentik-user",
+            "email": "reader@example.com",
+            "name": "Reader",
+            "guest": False,
+        },
+    )
+
+    async def fail_agent(*_args):
+        raise main_module.HTTPException(status_code=502, detail="Agent unavailable.")
+
+    monkeypatch.setattr(main_module, "_call_agent_service", fail_agent)
+    with client:
+        response = client.post(
+            "/api/agent/query",
+            json={"prompt": "Please answer"},
+            headers={"X-Request-ID": request_id},
+        )
+
+    assert response.status_code == 502
+    assert response.headers["X-Request-ID"] == request_id
 
 
 def test_agent_query_identity_validation_does_not_register_or_write_members(
