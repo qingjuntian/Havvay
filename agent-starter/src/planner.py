@@ -198,6 +198,7 @@ class Planner:
         return steps
 
     def plan(self, task: str) -> List[PlanStep]:
+        started = time.perf_counter()
         task = self.safety.validate(task)
         fallback_reason = None
         if self.model_call is not None:
@@ -209,7 +210,11 @@ class Planner:
         else:
             fallback_reason = "llm_planner_not_configured"
             steps = self._fallback_plan(task)
-        record_plan(steps, fallback_reason=fallback_reason)
+        record_plan(
+            steps,
+            fallback_reason=fallback_reason,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
         return steps
 
 

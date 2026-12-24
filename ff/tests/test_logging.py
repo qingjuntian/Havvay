@@ -318,3 +318,67 @@ def test_agent_events_and_storage_failure(output, monkeypatch, tmp_path):
     failures = [r for r in records(output) if r["event"] == "document.upload.failed"]
     assert len(failures) == 1 and failures[0]["error_type"] == "OSError"
     assert "private filename and /private/path" not in output.getvalue()
+
+
+def test_internal_tool_logs_resolver_metadata_without_private_payload(
+    output, monkeypatch,
+):
+    request_identifier = str(uuid.uuid4())
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    monkeypatch.setattr(server.LocalAppHandler, "require_agent_token", lambda _self: True)
+    monkeypatch.setattr(server, "verify_delegation", lambda *_args: {
+        "sub": "private-subject",
+        "attributes": {
+            "role": "readonly",
+            "family_match": "matched",
+            "member_id": "private-member-id",
+        },
+    })
+    monkeypatch.setattr(server, "principal_reference", lambda _subject: "subject-ref")
+    monkeypatch.setattr(server, "list_policy_documents", lambda *_args: [])
+    monkeypatch.setattr(server, "query_member_policies", lambda *_args, **_kwargs: {
+        "memberMatch": "matched",
+        "member": {"id": "private-member-id", "name": "Private Person"},
+        "policies": [{
+            "id": "policy-" + "a" * 32,
+            "name": "Private Policy",
+        }],
+        "totalCount": 1,
+    })
+    handler = FakeHandler(
+        json.dumps({"memberName": "Private Person", "policyType": "secret type"}).encode(),
+        headers={
+            "Authorization": "Bearer shared-token",
+            "X-Baoview-Delegation": "delegated-context",
+            "X-Request-ID": request_identifier,
+        },
+    )
+    token = logs.request_id.set(request_identifier)
+    try:
+        handler.internal_tool("query_member_policies")
+    finally:
+        logs.request_id.reset(token)
+
+    entries = records(output)
+    assert handler.responses[0][0] == 200
+    assert {entry["event"] for entry in entries} >= {
+        "agent.tool.requested",
+        "agent.tool.completed",
+    }
+    assert all(entry["request_id"] == request_identifier for entry in entries)
+    completed = next(
+        entry for entry in entries if entry["event"] == "agent.tool.completed"
+    )
+    assert completed["member_match"] == "matched"
+    assert completed["resolution_source"] == "baoview_member_policy_resolver"
+    assert completed["resolution_reason"] == "normalized_member_name_match"
+    assert completed["result_count"] == 1
+    assert completed["policy_ids"] == ["policy-" + "a" * 32]
+    assert "result" not in completed
+    for private_value in (
+        "Private Person",
+        "Private Policy",
+        "private-member-id",
+        "secret type",
+    ):
+        assert private_value not in output.getvalue()

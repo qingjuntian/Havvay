@@ -4,6 +4,7 @@ from collections import OrderedDict
 from threading import Lock
 from typing import Optional, Callable, List
 import hashlib
+import logging
 import math
 import os
 import time
@@ -19,9 +20,12 @@ from .model_provider import resolve_model_provider
 from .structured_logging import (
     begin_ff_model_call,
     complete_ff_model_call,
+    content_fields,
     fail_ff_model_call,
+    log_event,
     log_ff_model_input,
     model_call_stage,
+    model_stage_context,
     record_model_call,
     run_tool,
 )
@@ -208,6 +212,26 @@ class Agent:
 
     def model_call(self, prompt: str) -> str:
         started = time.perf_counter()
+        stage = model_stage_context.get()
+        provider_hint = os.getenv("MODEL_PROVIDER", "moonshot").strip().lower()
+        model_hint = os.getenv(
+            {
+                "local": "LOCAL_MODEL",
+                "moonshot": "MOONSHOT_MODEL",
+                "deepseek": "DEEPSEEK_MODEL",
+                "openai": "OPENAI_MODEL",
+                "openai-compatible": "OPENAI_COMPATIBLE_MODEL",
+            }.get(provider_hint, "MODEL_NAME"),
+            "unavailable",
+        )
+        log_event(
+            logging.INFO,
+            "agent.model.requested",
+            stage=stage,
+            provider=provider_hint,
+            model=model_hint,
+            **content_fields("request", prompt),
+        )
         try:
             response = self._model_call(prompt)
         except Exception as exc:
@@ -227,6 +251,16 @@ class Agent:
                 status="failed",
                 error_type=type(exc).__name__,
                 model_input=self._last_model_input or prompt,
+            )
+            log_event(
+                logging.ERROR,
+                "agent.model.failed",
+                stage=stage,
+                provider=provider or provider_hint,
+                model=model or model_hint,
+                error_type=type(exc).__name__,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                **content_fields("error", str(exc)),
             )
             raise
         cached = bool(self.last_usage.get("cache_hit"))
@@ -258,6 +292,19 @@ class Agent:
             estimated_cost_usd=cost,
             model_input=self._last_model_input or prompt,
             model_output=response,
+        )
+        log_event(
+            logging.INFO,
+            "agent.model.completed",
+            stage=stage,
+            provider=provider,
+            model=model,
+            status="completed",
+            result_status="empty" if not response else "available",
+            cache_hit=cached,
+            usage=self.last_usage,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            **content_fields("result", response),
         )
         return response
 
@@ -349,6 +396,27 @@ class Agent:
 
     def iter_model_stream(self, prompt: str):
         started = time.perf_counter()
+        stage = model_stage_context.get()
+        provider_hint = os.getenv("MODEL_PROVIDER", "moonshot").strip().lower()
+        model_hint = os.getenv(
+            {
+                "local": "LOCAL_MODEL",
+                "moonshot": "MOONSHOT_MODEL",
+                "deepseek": "DEEPSEEK_MODEL",
+                "openai": "OPENAI_MODEL",
+                "openai-compatible": "OPENAI_COMPATIBLE_MODEL",
+            }.get(provider_hint, "MODEL_NAME"),
+            "unavailable",
+        )
+        log_event(
+            logging.INFO,
+            "agent.model.requested",
+            stage=stage,
+            provider=provider_hint,
+            model=model_hint,
+            stream=True,
+            **content_fields("request", prompt),
+        )
         chunks = []
         try:
             for chunk in self._iter_model_stream(prompt):
@@ -372,6 +440,17 @@ class Agent:
                 error_type=type(exc).__name__,
                 model_input=self._last_model_input or prompt,
                 model_output="".join(chunks),
+            )
+            log_event(
+                logging.ERROR,
+                "agent.model.failed",
+                stage=stage,
+                provider=provider,
+                model=model,
+                stream=True,
+                error_type=type(exc).__name__,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                **content_fields("error", str(exc)),
             )
             raise
         cached = bool(self.last_usage.get("cache_hit"))
@@ -401,6 +480,21 @@ class Agent:
             estimated_cost_usd=cost,
             model_input=self._last_model_input or prompt,
             model_output="".join(chunks),
+        )
+        response = "".join(chunks)
+        log_event(
+            logging.INFO,
+            "agent.model.completed",
+            stage=stage,
+            provider=provider,
+            model=model,
+            stream=True,
+            status="completed",
+            result_status="empty" if not response else "available",
+            cache_hit=cached,
+            usage=self.last_usage,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            **content_fields("result", response),
         )
 
     def _iter_model_stream(self, prompt: str):

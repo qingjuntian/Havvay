@@ -24,7 +24,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit, parse_qs
 from urllib.request import Request, urlopen
 
-from baoview_logging import configure_logging, event, request_id, safe_policy_id
+from baoview_logging import (
+    configure_logging,
+    content_fields,
+    event,
+    request_id,
+    safe_policy_id,
+)
 from delegation import issue_delegation, principal_reference, verify_delegation
 from cash_value_store import (
     CashValueNotFoundError,
@@ -1453,7 +1459,85 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             family_match=claims["attributes"]["family_match"],
         )
         try:
+            started = time.monotonic()
             body = self.read_json()
+            event(
+                logging.INFO,
+                "agent.tool.requested",
+                "Structured policy tool requested",
+                tool=tool_name,
+                argument_names=sorted(body) if isinstance(body, dict) else [],
+                argument_count=len(body) if isinstance(body, dict) else None,
+            )
+
+            def log_tool_result(status, result, error_type=None):
+                member_match = result.get("memberMatch") if isinstance(result, dict) else None
+                reason_by_match = {
+                    "matched": "normalized_member_name_match",
+                    "policy_name_only": "policy_name_only_match",
+                    "ambiguous": "multiple_normalized_name_matches",
+                    "not_found": "no_normalized_member_or_policy_name_match",
+                    "linked": "authenticated_member_linked",
+                    "unmatched": "authenticated_member_unmatched",
+                }
+                resolver_tool = tool_name in {
+                    "query_member_policies",
+                    "query_self_policies",
+                    "query_related_member_policies",
+                }
+                policies = result.get("policies") if isinstance(result, dict) else None
+                resolution_reason = reason_by_match.get(
+                    member_match, "resolver_outcome_unavailable"
+                )
+                if tool_name == "query_self_policies" and member_match == "matched":
+                    resolution_reason = "authenticated_identity_member_match"
+                elif tool_name == "query_self_policies":
+                    resolution_reason = {
+                        "ambiguous": "authenticated_identity_ambiguous",
+                        "linked": "authenticated_member_linked",
+                        "not_found": "authenticated_member_record_not_found",
+                        "unmatched": "authenticated_identity_unmatched",
+                    }.get(member_match, resolution_reason)
+                elif tool_name == "query_related_member_policies":
+                    resolution_reason = {
+                        "matched": "authenticated_relationship_member_match",
+                        "ambiguous": "multiple_relationship_targets",
+                        "not_found": "relationship_target_not_found",
+                        "linked": "authenticated_member_linked",
+                        "unmatched": "authenticated_identity_unmatched",
+                    }.get(member_match, resolution_reason)
+                policy_ids = [
+                    safe_policy_id(policy.get("id"))
+                    for policy in policies if isinstance(policy, dict)
+                ] if isinstance(policies, list) else []
+                event(
+                    logging.INFO if status == 200 else logging.WARNING,
+                    "agent.tool.completed" if status == 200 else "agent.tool.failed",
+                    "Structured policy tool completed" if status == 200
+                    else "Structured policy tool failed",
+                    tool=tool_name,
+                    status="completed" if status == 200 else "failed",
+                    http_status=status,
+                    error_type=error_type or "unavailable",
+                    member_match=member_match or "unavailable",
+                    resolution_source=(
+                        "baoview_member_policy_resolver" if resolver_tool
+                        else "structured_policy_store"
+                    ),
+                    resolution_reason=(
+                        resolution_reason if resolver_tool else "not_applicable"
+                    ),
+                    resolved_relationship=(
+                        result.get("resolvedRelationship", "unavailable")
+                        if isinstance(result, dict) else "unavailable"
+                    ),
+                    result_count=len(policies) if isinstance(policies, list) else None,
+                    policy_ids=[policy_id for policy_id in policy_ids if policy_id],
+                    policy_id_count=len([policy_id for policy_id in policy_ids if policy_id]),
+                    duration_ms=round((time.monotonic() - started) * 1000, 2),
+                    **content_fields("result", result),
+                )
+
             def attach_policy_documents(policy_result):
                 policy_by_id = {
                     str(policy.get("id") or ""): policy
@@ -1480,12 +1564,14 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             elif tool_name == "get_policy":
                 policy = get_policy(POLICY_DATABASE, str(body.get("policyId", "")))
                 if policy is None:
+                    log_tool_result(404, {"error": "保单不存在。"}, "PolicyNotFound")
                     self.send_json(404, {"error": "保单不存在。"})
                     return
                 result = {"policy": policy}
             elif tool_name == "get_payment_schedule":
                 policy = get_policy(POLICY_DATABASE, str(body.get("policyId", "")))
                 if policy is None:
+                    log_tool_result(404, {"error": "保单不存在。"}, "PolicyNotFound")
                     self.send_json(404, {"error": "保单不存在。"})
                     return
                 result = {"schedule": payment_schedule(policy)}
@@ -1502,6 +1588,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 summaries = member_insurance_summaries(POLICY_DATABASE)
                 member = next((item for item in summaries if item["id"] == member_id), None)
                 if member is None:
+                    log_tool_result(404, {"error": "家庭成员不存在。"}, "MemberNotFound")
                     self.send_json(404, {"error": "家庭成员不存在。"})
                     return
                 result = {"member": member}
@@ -1646,10 +1733,14 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                             result["resolvedRelationship"] = relationship
                             attach_policy_documents(result)
             else:
+                log_tool_result(404, {"error": "未知的工具。"}, "UnknownTool")
                 self.send_json(404, {"error": "未知的工具。"})
                 return
+            log_tool_result(200, result)
             self.send_json(200, {"sourceType": "structured_policy", **result})
         except (KeyError, ValueError, TypeError, PolicyValidationError) as error:
+            if "log_tool_result" in locals():
+                log_tool_result(400, {"error": str(error)}, type(error).__name__)
             self.send_json(400, {"error": str(error)})
 
     def chat(self) -> None:

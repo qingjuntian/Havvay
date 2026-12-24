@@ -172,6 +172,40 @@ def test_query_endpoint_uses_agent_without_external_services(monkeypatch):
     }
 
 
+def test_query_request_id_is_returned_and_correlates_agent_events(caplog, monkeypatch):
+    import logging
+
+    monkeypatch.setattr(main_module, "agent", FakeAgent())
+    logger = logging.getLogger("agent_starter")
+    propagate = logger.propagate
+    logger.propagate = True
+    request_id = "f31ea13d-8832-46bd-9be4-7f01ad529531"
+    try:
+        with caplog.at_level(logging.INFO, logger="agent_starter"):
+            response = TestClient(app).post(
+                "/query",
+                json={"prompt": "private prompt", "session_id": "trace-test"},
+                headers={"X-Request-ID": request_id},
+            )
+    finally:
+        logger.propagate = propagate
+
+    assert response.headers["X-Request-ID"] == request_id
+    correlated = [
+        record for record in caplog.records
+        if getattr(record, "fields", {}).get("request_id") == request_id
+    ]
+    assert {record.event for record in correlated} >= {
+        "http.request.started",
+        "agent.query.started",
+        "agent.query.completed",
+        "http.request.completed",
+    }
+    assert "private prompt" not in json.dumps([
+        record.fields for record in correlated
+    ])
+
+
 def test_query_endpoint_invokes_planner_executor(monkeypatch):
     class PlanningAgent(FakeAgent):
         def __init__(self):

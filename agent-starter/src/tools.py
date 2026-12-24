@@ -9,6 +9,8 @@ from datetime import date
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .structured_logging import request_id_context
+
 try:
     from tavily import TavilyClient
 except ImportError:  # Keep non-search tools available without optional search dependencies.
@@ -71,9 +73,10 @@ class Tools:
     def _query_ff(self, tool: str, payload: dict) -> str:
         base_url = os.getenv("FF_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
         token = os.getenv("FF_AGENT_TOKEN", "").strip()
+        request_id = self.request_id or request_id_context.get()
         if not isinstance(self.ff_delegation, str) or not self.ff_delegation.strip():
             return "Baoview policy tool is unavailable: delegated request context is required."
-        if not isinstance(self.request_id, str) or not self.request_id.strip():
+        if not isinstance(request_id, str) or not request_id.strip():
             return "Baoview policy tool is unavailable: delegated request context is required."
         if not token:
             return "Baoview policy tool is unavailable: set FF_AGENT_TOKEN."
@@ -85,7 +88,7 @@ class Tools:
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
                 "X-Baoview-Delegation": self.ff_delegation,
-                "X-Request-ID": self.request_id,
+                "X-Request-ID": request_id,
             },
             method="POST",
         )

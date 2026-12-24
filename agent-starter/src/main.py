@@ -69,6 +69,28 @@ def query_logged(operation):
     return decorate
 
 
+def _safe_request_path(path: str) -> str:
+    for pattern, replacement in (
+        (r"/internal/policies/[^/]+/document", "/internal/policies/{policy_id}/document"),
+        (r"/internal/documents/[^/]+", "/internal/documents/{document_id}"),
+        (r"/query/workflow/[^/]+/resume", "/query/workflow/{thread_id}/resume"),
+        (r"/tasks/[^/]+", "/tasks/{task_id}"),
+    ):
+        if re.fullmatch(pattern, path):
+            return replacement
+    if path in {
+        "/health",
+        "/query",
+        "/query/multi-agent",
+        "/query/stream",
+        "/query/workflow",
+        "/tasks",
+        "/internal/policies",
+    }:
+        return path
+    return "/{unmatched}"
+
+
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):
     incoming_request_id = request.headers.get("X-Request-ID", "")
@@ -79,11 +101,41 @@ async def request_id_middleware(request: Request, call_next):
     )
     request.state.request_id = request_id
     token = request_id_context.set(request_id)
+    started = time.perf_counter()
+    request_path = _safe_request_path(request.url.path)
+    log_event(
+        logging.INFO,
+        "http.request.started",
+        "HTTP request started",
+        method=request.method,
+        path=request_path,
+    )
     try:
         response = await call_next(request)
+    except Exception as exc:
+        log_event(
+            logging.ERROR,
+            "http.request.failed",
+            "HTTP request failed",
+            method=request.method,
+            path=request_path,
+            error_type=type(exc).__name__,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+        raise
+    else:
         response.headers["X-Request-ID"] = request_id
         if request.url.path == "/bookview/query":
             response.headers["Cache-Control"] = "no-store"
+        log_event(
+            logging.INFO,
+            "http.request.completed",
+            "HTTP request completed",
+            method=request.method,
+            path=request_path,
+            status=response.status_code,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
         return response
     finally:
         request_id_context.reset(token)

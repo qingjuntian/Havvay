@@ -18,6 +18,7 @@ _ff_model_diagnostics_context = contextvars.ContextVar(
     "agent_ff_model_diagnostics", default=None
 )
 _model_stage_context = contextvars.ContextVar("agent_model_stage", default="answer")
+model_stage_context = _model_stage_context
 _TOOL_NAMES = frozenset({
     "calc",
     "search_web",
@@ -74,6 +75,17 @@ _KNOWN_CREDENTIAL_FORMATS = (
 
 def development_payload_logging_enabled():
     return os.getenv("AGENT_ENVIRONMENT") == "development"
+
+
+def content_fields(name, value):
+    serialized = json.dumps(value, ensure_ascii=False, default=str)
+    fields = {
+        f"{name}_available": value is not None,
+        f"{name}_chars": len(serialized),
+    }
+    if development_payload_logging_enabled():
+        fields[name] = sanitize_log_payload(value)
+    return fields
 
 
 def _known_credential_values():
@@ -191,14 +203,36 @@ def event(level, name, message, **fields):
     logger.log(level, _redact_text(str(message)), extra={"event": name, "fields": fields})
 
 
-def record_plan(steps, fallback_reason=None):
+def log_event(level, name, message=None, **fields):
+    event(level, name, message or name, **fields)
+
+
+def record_plan(steps, fallback_reason=None, duration_ms=None):
     sources = sorted({getattr(step, "source", "unavailable") for step in steps})
+    step_summaries = []
+    for step in steps:
+        reason = getattr(step, "reason", None)
+        rule_match = re.fullmatch(r"matched_rule:([a-z_]+)", str(reason or ""))
+        step_summaries.append({
+            "step_id": getattr(step, "id", None),
+            "action": getattr(step, "action", None),
+            "tool": _safe_tool_name(getattr(step, "tool", None)),
+            "source": getattr(step, "source", "unavailable"),
+            "rule_id": rule_match.group(1).replace("_", "-") if rule_match else "unavailable",
+            "reason_available": bool(reason),
+            "reason": _step_reason(step),
+            "input_chars": len(str(getattr(step, "input", ""))),
+            "argument_names": sorted(getattr(step, "arguments", {})),
+        })
     event(
         logging.INFO,
         "agent.plan.completed",
         "Agent plan selected",
         status="planned",
+        source=sources[0] if len(sources) == 1 else "mixed",
         step_count=len(steps),
+        steps=step_summaries,
+        duration_ms=duration_ms,
         planning_sources=sources,
         fallback_reason=fallback_reason,
     )

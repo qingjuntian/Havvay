@@ -12,9 +12,12 @@ from src.planner import Executor, Planner
 from src.structured_logging import (
     JsonLogFormatter,
     call_model,
+    content_fields,
+    log_event,
     logger as structured_logger,
     query_scope,
     record_model_call,
+    request_id_context,
     run_tool,
 )
 
@@ -556,3 +559,33 @@ def test_plan_trace_records_source_reason_and_step_lifecycle(monkeypatch):
     fallback_step = Planner().plan("calculate 2 + 3")[0]
     assert fallback_step.source == "fallback_rule"
     assert fallback_step.reason == "matched_rule:calculate_keyword"
+
+
+def test_content_fields_are_development_only_and_redacted(monkeypatch):
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    development = content_fields("result", {
+        "answer": "private answer",
+        "api_key": "private-key",
+    })
+    assert development["result"]["answer"] == "private answer"
+    assert development["result"]["api_key"] == "[REDACTED]"
+
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    production = content_fields("result", "private answer")
+    assert production["result_available"] is True
+    assert production["result_chars"] > 0
+    assert "result" not in production
+    assert "private answer" not in json.dumps(production)
+
+
+def test_log_event_uses_request_context(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    token = request_id_context.set("structured-request")
+    try:
+        log_event(logging.INFO, "agent.trace.test", detail="safe")
+    finally:
+        request_id_context.reset(token)
+
+    record = json.loads(stream.getvalue().splitlines()[0])
+    assert record["event"] == "agent.trace.test"
+    assert record["request_id"] == "structured-request"
