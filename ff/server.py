@@ -24,7 +24,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit, parse_qs
 from urllib.request import Request, urlopen
 
-from baoview_logging import configure_logging, event, request_id, safe_policy_id
+from baoview_logging import (
+    configure_logging,
+    content_fields,
+    event,
+    request_id,
+    safe_policy_id,
+)
 from cash_value_store import (
     CashValueNotFoundError,
     CashValueValidationError,
@@ -1411,19 +1417,46 @@ class LocalAppHandler(BaseHTTPRequestHandler):
     def internal_tool(self, tool_name: str) -> None:
         if not self.require_agent_token():
             return
+        started = time.monotonic()
         try:
             body = self.read_json()
+            event(
+                logging.INFO,
+                "agent.tool.requested",
+                "Structured policy tool requested",
+                tool=tool_name,
+                argument_names=sorted(body),
+                argument_count=len(body),
+            )
             if tool_name == "query_policies":
                 result = {"policies": list_policies(POLICY_DATABASE, query=str(body.get("query", "")), limit=int(body.get("limit", 50)))}
             elif tool_name == "get_policy":
                 policy = get_policy(POLICY_DATABASE, str(body.get("policyId", "")))
                 if policy is None:
+                    event(
+                        logging.WARNING,
+                        "agent.tool.failed",
+                        "Structured policy tool returned no policy",
+                        tool=tool_name,
+                        status=404,
+                        duration_ms=round((time.monotonic() - started) * 1000, 2),
+                        **content_fields("result", {"error": "保单不存在。"}),
+                    )
                     self.send_json(404, {"error": "保单不存在。"})
                     return
                 result = {"policy": policy}
             elif tool_name == "get_payment_schedule":
                 policy = get_policy(POLICY_DATABASE, str(body.get("policyId", "")))
                 if policy is None:
+                    event(
+                        logging.WARNING,
+                        "agent.tool.failed",
+                        "Structured policy tool returned no policy",
+                        tool=tool_name,
+                        status=404,
+                        duration_ms=round((time.monotonic() - started) * 1000, 2),
+                        **content_fields("result", {"error": "保单不存在。"}),
+                    )
                     self.send_json(404, {"error": "保单不存在。"})
                     return
                 result = {"schedule": payment_schedule(policy)}
@@ -1440,6 +1473,15 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 summaries = member_insurance_summaries(POLICY_DATABASE)
                 member = next((item for item in summaries if item["id"] == member_id), None)
                 if member is None:
+                    event(
+                        logging.WARNING,
+                        "agent.tool.failed",
+                        "Structured policy tool returned no member",
+                        tool=tool_name,
+                        status=404,
+                        duration_ms=round((time.monotonic() - started) * 1000, 2),
+                        **content_fields("result", {"error": "家庭成员不存在。"}),
+                    )
                     self.send_json(404, {"error": "家庭成员不存在。"})
                     return
                 result = {"member": member}
@@ -1452,11 +1494,90 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                     limit=body.get("limit", 50),
                 )
             else:
+                event(
+                    logging.WARNING,
+                    "agent.tool.failed",
+                    "Unknown structured policy tool",
+                    tool=tool_name,
+                    status=404,
+                    duration_ms=round((time.monotonic() - started) * 1000, 2),
+                    **content_fields("result", {"error": "未知的工具。"}),
+                )
                 self.send_json(404, {"error": "未知的工具。"})
                 return
-            self.send_json(200, {"sourceType": "structured_policy", **result})
+            response = {"sourceType": "structured_policy", **result}
+            match_reasons = {
+                "matched": "normalized_member_name_match",
+                "policy_name_only": "insured_name_match_without_member_record",
+                "ambiguous": "multiple_member_records_match_normalized_name",
+                "not_found": "no_member_or_insured_name_match",
+            }
+            result_count = response.get("totalCount")
+            if not isinstance(result_count, int):
+                result_count = sum(
+                    len(response[key])
+                    for key in ("policies", "payments", "members", "candidates")
+                    if isinstance(response.get(key), list)
+                )
+                if result_count == 0 and any(
+                    isinstance(response.get(key), dict)
+                    for key in ("policy", "member", "schedule", "summary")
+                ):
+                    result_count = 1
+            summary = {
+                "source_type": response["sourceType"],
+                "member_match": response.get("memberMatch", "unavailable"),
+                "resolution_source": (
+                    "baoview_member_policy_resolver"
+                    if tool_name == "query_member_policies"
+                    else "structured_policy_store"
+                ),
+                "resolution_reason": match_reasons.get(
+                    response.get("memberMatch"), "unavailable"
+                ),
+                "result_count": result_count,
+                "policy_ids": [
+                    safe_policy_id(policy.get("id"))
+                    for policy in response.get("policies", [])
+                    if isinstance(policy, dict) and safe_policy_id(policy.get("id"))
+                ],
+            }
+            event(
+                logging.INFO,
+                "agent.tool.completed",
+                "Structured policy tool completed",
+                tool=tool_name,
+                status=200,
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                **summary,
+                **content_fields("result", response),
+            )
+            self.send_json(200, response)
         except (KeyError, ValueError, TypeError, PolicyValidationError) as error:
+            event(
+                logging.WARNING,
+                "agent.tool.failed",
+                "Structured policy tool rejected invalid input",
+                tool=tool_name,
+                status=400,
+                error_type=type(error).__name__,
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                **content_fields("result", {"error": str(error)}),
+            )
             self.send_json(400, {"error": str(error)})
+        except Exception as error:
+            event(
+                logging.ERROR,
+                "agent.tool.failed",
+                "Structured policy tool failed unexpectedly",
+                exc_info=True,
+                tool=tool_name,
+                status=500,
+                error_type=type(error).__name__,
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                **content_fields("error", str(error)),
+            )
+            raise
 
     def chat(self) -> None:
         started = time.monotonic()
@@ -1472,13 +1593,21 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             request = Request(
                 f"{AGENT_BASE_URL}/query",
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    **(
+                        {"X-Request-ID": request_id.get()}
+                        if request_id.get()
+                        else {}
+                    ),
+                },
                 method="POST",
             )
             with urlopen(request, timeout=90) as response:
                 result = json.load(response)
             event(logging.INFO, "agent.query.completed", "Agent query completed", operation="query",
-                  status="completed", duration_ms=round((time.monotonic() - started) * 1000, 2))
+                  status="completed", response_chars=len(result.get("response", "")),
+                  duration_ms=round((time.monotonic() - started) * 1000, 2))
             self.send_json(200, {"message": result.get("response", ""), "sessionId": result.get("session_id", session_id), "usage": result.get("usage", {})})
         except PolicyValidationError as error:
             self.send_json(400, {"error": str(error)})

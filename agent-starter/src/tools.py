@@ -9,6 +9,8 @@ from datetime import date
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .structured_logging import request_id_context
+
 try:
     from tavily import TavilyClient
 except ImportError:  # Keep non-search tools available without optional search dependencies.
@@ -76,6 +78,11 @@ class Tools:
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
+                **(
+                    {"X-Request-ID": request_id_context.get()}
+                    if request_id_context.get()
+                    else {}
+                ),
             },
             method="POST",
         )

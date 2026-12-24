@@ -4,6 +4,7 @@ from collections import OrderedDict
 from threading import Lock
 from typing import Optional, Callable
 import hashlib
+import logging
 import math
 import os
 import time
@@ -16,6 +17,11 @@ from .memory import SessionMemory, LongTermMemory
 from .safety import SafetyLayer
 from .tools import Tools
 from .model_provider import resolve_model_provider
+from .structured_logging import (
+    content_fields,
+    log_event,
+    model_stage_context,
+)
 
 load_dotenv()
 
@@ -180,79 +186,171 @@ class Agent:
         }
 
     def model_call(self, prompt: str) -> str:
-        cached = self._cached_response(prompt)
-        if cached is not None:
-            response, usage = cached
-            self.last_usage = dict(usage)
-            self.last_usage["cache_hit"] = True
-            return response
-
-        if self._provider() == "local":
-            self.last_usage = self._empty_usage()
-            self.last_usage["provider"] = "local"
-            self.last_usage["model"] = self._model_name()
-            response = self._local_model_call(prompt)
-            self._usage_prompt = prompt
-            self._usage_response = response
-            self.last_usage["prompt_tokens"] = self._estimated_tokens(prompt)
-            self.last_usage["completion_tokens"] = self._estimated_tokens(response)
-            self.last_usage["total_tokens"] = self.last_usage["prompt_tokens"] + self.last_usage["completion_tokens"]
-            self._cache_response(prompt, response)
-            return response
-
-        client = self._build_client()
-        model_name = self._model_name()
-        config = resolve_model_provider()
-
+        started = time.perf_counter()
+        stage = model_stage_context.get()
+        provider_hint = os.getenv("MODEL_PROVIDER", "moonshot").strip().lower()
+        model_hint = os.getenv(
+            {
+                "local": "LOCAL_MODEL",
+                "moonshot": "MOONSHOT_MODEL",
+                "deepseek": "DEEPSEEK_MODEL",
+                "openai": "OPENAI_MODEL",
+                "openai-compatible": "OPENAI_COMPATIBLE_MODEL",
+            }.get(provider_hint, "MODEL_NAME"),
+            "unavailable",
+        )
+        log_event(
+            logging.INFO,
+            "agent.model.requested",
+            stage=stage,
+            provider=provider_hint,
+            model=model_hint,
+            **content_fields("request", prompt),
+        )
         try:
-            completion = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": config.system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-            )
-        except Exception as exc:
-            raise RuntimeError(f"{config.name} API call failed: {exc}") from exc
+            cached = self._cached_response(prompt)
+            if cached is not None:
+                response, usage = cached
+                self.last_usage = dict(usage)
+                self.last_usage["cache_hit"] = True
+            elif self._provider() == "local":
+                self.last_usage = self._empty_usage()
+                self.last_usage["provider"] = "local"
+                self.last_usage["model"] = self._model_name()
+                response = self._local_model_call(prompt)
+                self._usage_prompt = prompt
+                self._usage_response = response
+                self.last_usage["prompt_tokens"] = self._estimated_tokens(prompt)
+                self.last_usage["completion_tokens"] = self._estimated_tokens(response)
+                self.last_usage["total_tokens"] = (
+                    self.last_usage["prompt_tokens"] + self.last_usage["completion_tokens"]
+                )
+                self._cache_response(prompt, response)
+            else:
+                client = self._build_client()
+                model_name = self._model_name()
+                config = resolve_model_provider()
+                try:
+                    completion = client.chat.completions.create(
+                        model=model_name,
+                        messages=[
+                            {"role": "system", "content": config.system_prompt},
+                            {"role": "user", "content": prompt},
+                        ],
+                    )
+                except Exception as exc:
+                    raise RuntimeError(f"{config.name} API call failed: {exc}") from exc
 
-        content: Optional[str] = completion.choices[0].message.content
-        self._usage_prompt = prompt
-        self._usage_response = content or ""
-        self._update_usage_from_response(getattr(completion, "usage", None), model_name)
-        response = content or ""
-        self._cache_response(prompt, response)
+                content: Optional[str] = completion.choices[0].message.content
+                self._usage_prompt = prompt
+                self._usage_response = content or ""
+                self._update_usage_from_response(
+                    getattr(completion, "usage", None), model_name
+                )
+                response = content or ""
+                self._cache_response(prompt, response)
+        except Exception as exc:
+            log_event(
+                logging.ERROR,
+                "agent.model.failed",
+                stage=stage,
+                provider=provider_hint,
+                model=model_hint,
+                error_type=type(exc).__name__,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                **content_fields("error", str(exc)),
+            )
+            raise
+        log_event(
+            logging.INFO,
+            "agent.model.completed",
+            stage=stage,
+            provider=self.last_usage.get("provider") or provider_hint,
+            model=self.last_usage.get("model") or model_hint,
+            status="completed",
+            result_status="empty" if not response else "available",
+            cache_hit=self.last_usage.get("cache_hit", False),
+            usage=self.last_usage,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            **content_fields("result", response),
+        )
         return response
 
     def iter_model_stream(self, prompt: str):
-        cached = self._cached_response(prompt)
-        if cached is not None:
-            response, usage = cached
-            self.last_usage = dict(usage)
-            self.last_usage["cache_hit"] = True
-            yield response
-            return
-
-        if self._provider() == "local":
-            self.last_usage = self._empty_usage()
-            self.last_usage["provider"] = "local"
-            self.last_usage["model"] = self._model_name()
-            response = self._local_model_call(prompt)
-            self._usage_prompt = prompt
-            self._usage_response = response
-            self.last_usage["prompt_tokens"] = self._estimated_tokens(prompt)
-            self.last_usage["completion_tokens"] = self._estimated_tokens(response)
-            self.last_usage["total_tokens"] = self.last_usage["prompt_tokens"] + self.last_usage["completion_tokens"]
-            self._cache_response(prompt, response)
-            yield response
-            return
-
-        client = self._build_client()
-        model_name = self._model_name()
-        config = resolve_model_provider()
+        started = time.perf_counter()
+        stage = model_stage_context.get()
+        provider_hint = os.getenv("MODEL_PROVIDER", "moonshot").strip().lower()
+        model_hint = os.getenv(
+            {
+                "local": "LOCAL_MODEL",
+                "moonshot": "MOONSHOT_MODEL",
+                "deepseek": "DEEPSEEK_MODEL",
+                "openai": "OPENAI_MODEL",
+                "openai-compatible": "OPENAI_COMPATIBLE_MODEL",
+            }.get(provider_hint, "MODEL_NAME"),
+            "unavailable",
+        )
+        log_event(
+            logging.INFO,
+            "agent.model.requested",
+            stage=stage,
+            provider=provider_hint,
+            model=model_hint,
+            stream=True,
+            **content_fields("request", prompt),
+        )
         final_usage = None
         response_chunks = []
-
         try:
+            cached = self._cached_response(prompt)
+            if cached is not None:
+                response, usage = cached
+                self.last_usage = dict(usage)
+                self.last_usage["cache_hit"] = True
+                response_chunks.append(response)
+                yield response
+                log_event(
+                    logging.INFO,
+                    "agent.model.completed",
+                    stage=stage,
+                    status="completed",
+                    result_status="empty" if not response else "available",
+                    cache_hit=True,
+                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                    **content_fields("result", response),
+                )
+                return
+            if self._provider() == "local":
+                self.last_usage = self._empty_usage()
+                self.last_usage["provider"] = "local"
+                self.last_usage["model"] = self._model_name()
+                response = self._local_model_call(prompt)
+                self._usage_prompt = prompt
+                self._usage_response = response
+                self.last_usage["prompt_tokens"] = self._estimated_tokens(prompt)
+                self.last_usage["completion_tokens"] = self._estimated_tokens(response)
+                self.last_usage["total_tokens"] = (
+                    self.last_usage["prompt_tokens"] + self.last_usage["completion_tokens"]
+                )
+                self._cache_response(prompt, response)
+                response_chunks.append(response)
+                yield response
+                log_event(
+                    logging.INFO,
+                    "agent.model.completed",
+                    stage=stage,
+                    status="completed",
+                    result_status="empty" if not response else "available",
+                    cache_hit=False,
+                    usage=self.last_usage,
+                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                    **content_fields("result", response),
+                )
+                return
+
+            client = self._build_client()
+            model_name = self._model_name()
+            config = resolve_model_provider()
             stream = client.chat.completions.create(
                 model=model_name,
                 messages=[
@@ -272,13 +370,36 @@ class Agent:
                     yield content
                 if getattr(chunk, "usage", None) is not None:
                     final_usage = chunk.usage
+            self._usage_prompt = prompt
+            response = "".join(response_chunks)
+            self._usage_response = response
+            self._update_usage_from_response(final_usage, model_name)
+            self._cache_response(prompt, response)
         except Exception as exc:  # pragma: no cover - network / service errors should surface clearly
-            raise RuntimeError(f"{config.name} streaming API call failed: {exc}") from exc
-        self._usage_prompt = prompt
-        response = "".join(response_chunks)
-        self._usage_response = response
-        self._update_usage_from_response(final_usage, model_name)
-        self._cache_response(prompt, response)
+            log_event(
+                logging.ERROR,
+                "agent.model.failed",
+                stage=stage,
+                provider=provider_hint,
+                model=model_hint,
+                error_type=type(exc).__name__,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                **content_fields("error", str(exc)),
+            )
+            raise
+        log_event(
+            logging.INFO,
+            "agent.model.completed",
+            stage=stage,
+            provider=self.last_usage.get("provider") or provider_hint,
+            model=self.last_usage.get("model") or "unavailable",
+            status="completed",
+            result_status="empty" if not response else "available",
+            cache_hit=False,
+            usage=self.last_usage,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            **content_fields("result", response),
+        )
 
     def stream_model_call(self, prompt: str, on_chunk: Optional[Callable[[str], None]] = None) -> str:
         chunks = []

@@ -15,6 +15,55 @@ request_id = contextvars.ContextVar("request_id", default=None)
 logger = logging.getLogger("baoview")
 _configured = False
 _configuration_lock = threading.Lock()
+_secret_key = re.compile(
+    r"(?:^|[_-])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|"
+    r"password|authorization|credential|cookie|private[_-]?key)(?:$|[_-])",
+    re.IGNORECASE,
+)
+_secret_assignment = re.compile(
+    r"""(?i)["']?\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|"""
+    r"""password|authorization|credential|cookie)\b["']?\s*[:=]\s*"""
+    r"""["']?(?:bearer\s+)?[^\s,;\"']+"""
+)
+_bearer = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_jwt = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+)
+_provider_key = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,})\b"
+)
+_private_key = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+
+def redact(value, key=""):
+    normalized_key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
+    if _secret_key.search(normalized_key):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {str(name): redact(item, str(name)) for name, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(item) for item in value]
+    if isinstance(value, str):
+        value = _private_key.sub("[REDACTED]", value)
+        value = _secret_assignment.sub(lambda match: f"{match.group(1)}=[REDACTED]", value)
+        value = _bearer.sub("Bearer [REDACTED]", value)
+        value = _jwt.sub("[REDACTED]", value)
+        return _provider_key.sub("[REDACTED]", value)
+    return value
+
+
+def content_fields(name, value):
+    serialized = json.dumps(value, ensure_ascii=False, default=str)
+    fields = {
+        f"{name}_available": value is not None,
+        f"{name}_chars": len(serialized),
+    }
+    if os.getenv("AGENT_ENVIRONMENT", "").strip().lower() == "development":
+        fields[name] = redact(value)
+    return fields
 
 
 class JsonFormatter(logging.Formatter):
@@ -29,7 +78,7 @@ class JsonFormatter(logging.Formatter):
         correlation = request_id.get()
         if correlation:
             data["request_id"] = correlation
-        data.update(getattr(record, "fields", {}))
+        data.update(redact(getattr(record, "fields", {})))
         return json.dumps(data, ensure_ascii=False)
 
 
@@ -50,6 +99,7 @@ def configure_logging():
 
 
 def event(level, name, message, *, exc_info=False, **fields):
+    fields = redact(fields)
     if exc_info:
         error_type, error, tb = sys.exc_info()
         if error_type is not None:

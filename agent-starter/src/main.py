@@ -4,6 +4,7 @@ import json
 import uuid
 import hmac
 import os
+import re
 from queue import Empty
 from typing import Any, List, Optional
 
@@ -18,15 +19,84 @@ from .safety import UnsafePromptError
 from .task_queue import TaskQueue, is_long_running_prompt
 from .embeddings import embedding_dimension
 from .vector_store import VectorStore
+from .structured_logging import (
+    configure_logging,
+    log_event,
+    request_id_context,
+)
 from scripts.index_pdfs import (
     delete_policy_document,
     index_contract_pages,
     index_policy_pages,
 )
 
+configure_logging()
 app = FastAPI(title="Agent Starter")
 agent = Agent()
 logger = logging.getLogger("agent_starter")
+
+
+def _safe_request_path(path: str) -> str:
+    for pattern, replacement in (
+        (r"/internal/policies/[^/]+/document", "/internal/policies/{policy_id}/document"),
+        (r"/internal/documents/[^/]+", "/internal/documents/{document_id}"),
+        (r"/query/workflow/[^/]+/resume", "/query/workflow/{thread_id}/resume"),
+        (r"/tasks/[^/]+", "/tasks/{task_id}"),
+    ):
+        if re.fullmatch(pattern, path):
+            return replacement
+    if path in {
+        "/health",
+        "/query",
+        "/query/multi-agent",
+        "/query/stream",
+        "/query/workflow",
+        "/tasks",
+        "/internal/policies",
+    }:
+        return path
+    return "/{unmatched}"
+
+
+@app.middleware("http")
+async def request_trace(request: Request, call_next):
+    supplied = request.headers.get("X-Request-ID", "")
+    try:
+        correlation_id = str(uuid.UUID(supplied))
+    except (ValueError, AttributeError):
+        correlation_id = str(uuid.uuid4())
+    token = request_id_context.set(correlation_id)
+    started = time.perf_counter()
+    log_event(
+        logging.INFO,
+        "http.request.started",
+        method=request.method,
+        path=_safe_request_path(request.url.path),
+    )
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        log_event(
+            logging.ERROR,
+            "http.request.failed",
+            method=request.method,
+            path=_safe_request_path(request.url.path),
+            error_type=type(exc).__name__,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+        request_id_context.reset(token)
+        raise
+    response.headers["X-Request-ID"] = correlation_id
+    log_event(
+        logging.INFO,
+        "http.request.completed",
+        method=request.method,
+        path=_safe_request_path(request.url.path),
+        status=response.status_code,
+        duration_ms=round((time.perf_counter() - started) * 1000, 2),
+    )
+    request_id_context.reset(token)
+    return response
 
 
 def sse_event(payload):
@@ -231,6 +301,14 @@ async def query(req: QueryRequest):
 
     started = time.perf_counter()
     request_agent = new_request_agent()
+    status = "failed"
+    log_event(
+        logging.INFO,
+        "agent.query.started",
+        session_id=req.session_id,
+        prompt_available=bool(req.prompt),
+        prompt_chars=len(req.prompt),
+    )
     try:
         prompt = request_agent.safety.validate(req.prompt)
         if is_long_running_prompt(prompt):
@@ -251,21 +329,40 @@ async def query(req: QueryRequest):
             resp = planned.response
         else:
             resp = await run_in_threadpool(request_agent.run, req.prompt, req.session_id)
+        status = "completed"
     except UnsafePromptError as exc:
-        logger.warning("query_rejected session_id=%s reason=%s", req.session_id, str(exc))
+        log_event(
+            logging.WARNING,
+            "agent.query.rejected",
+            session_id=req.session_id,
+            error_type=type(exc).__name__,
+        )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        logger.error("query_failed session_id=%s error=%s", req.session_id, str(exc))
+        log_event(
+            logging.ERROR,
+            "agent.query.failed",
+            session_id=req.session_id,
+            error_type=type(exc).__name__,
+        )
         raise HTTPException(status_code=502, detail="Upstream agent service failed.") from exc
     except Exception as exc:
-        logger.exception("query_unexpected_failure session_id=%s", req.session_id)
+        log_event(
+            logging.ERROR,
+            "agent.query.failed",
+            session_id=req.session_id,
+            error_type=type(exc).__name__,
+            exc_info=True,
+        )
         raise HTTPException(status_code=500, detail="Internal agent error.") from exc
     finally:
-        logger.info(
-            "query_complete session_id=%s duration_ms=%.2f usage=%s",
-            req.session_id,
-            (time.perf_counter() - started) * 1000,
-            getattr(request_agent, "last_usage", {}),
+        log_event(
+            logging.INFO if status == "completed" else logging.ERROR,
+            "agent.query.completed" if status == "completed" else "agent.query.failed",
+            status=status,
+            session_id=req.session_id,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            usage=getattr(request_agent, "last_usage", {}),
         )
     return {
         "response": resp,

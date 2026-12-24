@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 
 import src.retriever as retriever_module
@@ -103,3 +105,76 @@ def test_retriever_can_be_disabled_before_embedding_is_configured(monkeypatch):
 
     assert retriever.vector_stores == []
     assert retriever.retrieve("等待期") == []
+
+
+def test_retriever_logs_candidates_scores_and_selected_sources(caplog, monkeypatch):
+    class ScoredVectorStore:
+        collection_name = "insurance_contracts"
+
+        def search_by_vector(self, _embedding, top_k):
+            return [{
+                "id": "point-17",
+                "score": 0.91,
+                "payload": {
+                    "document_id": "doc-17",
+                    "source": "contract.pdf",
+                    "text": "private contract text",
+                },
+            }][:top_k]
+
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    monkeypatch.setattr(retriever_module, "get_embedding", lambda _query: [0.1])
+    retriever = retriever_module.Retriever.__new__(retriever_module.Retriever)
+    retriever.enabled = True
+    retriever.vector_stores = [ScoredVectorStore()]
+    retriever.unavailable_collections = []
+    retriever.unavailable_collection_errors = {}
+    logger = logging.getLogger("agent_starter")
+    propagate = logger.propagate
+    logger.propagate = True
+    try:
+        with caplog.at_level(logging.INFO, logger="agent_starter"):
+            results = retriever.retrieve("private query", top_k=2)
+    finally:
+        logger.propagate = propagate
+
+    events = {
+        record.event: record.fields
+        for record in caplog.records
+        if getattr(record, "event", "").startswith("agent.retriever.")
+    }
+    assert results == ["Source: contract.pdf\nprivate contract text"]
+    candidate = events["agent.retriever.collection.completed"]["candidate_documents"][0]
+    assert candidate["collection_rank"] == 1
+    assert candidate["document_id"] == "doc-17"
+    assert candidate["document_id_available"] is True
+    assert candidate["source"] == "contract.pdf"
+    assert candidate["source_available"] is True
+    assert candidate["score"] == 0.91
+    assert candidate["point_id_available"] is True
+    assert "point_id" not in candidate
+    selected = events["agent.retriever.completed"]["selected_documents"][0]
+    assert selected["rank"] == 1
+    assert selected["document_id"] == "doc-17"
+    assert selected["source"] == "contract.pdf"
+    assert selected["source_available"] is True
+    assert "query" not in events["agent.retriever.started"]
+    assert "document" not in selected
+
+
+def test_retriever_raises_when_every_collection_search_fails(monkeypatch):
+    class BrokenVectorStore:
+        collection_name = "insurance_contracts"
+
+        def search_by_vector(self, _embedding, top_k):
+            raise RuntimeError("secret-bearing upstream error")
+
+    monkeypatch.setattr(retriever_module, "get_embedding", lambda _query: [0.1])
+    retriever = retriever_module.Retriever.__new__(retriever_module.Retriever)
+    retriever.enabled = True
+    retriever.vector_stores = [BrokenVectorStore()]
+    retriever.unavailable_collections = []
+    retriever.unavailable_collection_errors = {}
+
+    with pytest.raises(RuntimeError, match="All configured vector collection searches failed"):
+        retriever.retrieve("query")

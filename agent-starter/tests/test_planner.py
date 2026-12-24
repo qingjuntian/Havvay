@@ -126,11 +126,89 @@ def test_fallback_planner_routes_member_policy_questions():
 
     assert step.action == "tool"
     assert step.tool == "query_member_policies"
+    assert step.source == "generic_fallback"
+    assert step.rule_id == "member-policy-list"
+    assert step.reason_available is True
+    assert "member name" in step.reason
     assert step.arguments == {
         "memberName": "林先生",
         "policyType": "重疾险",
         "limit": 50,
     }
+
+
+def test_llm_plan_without_rationale_marks_reason_unavailable():
+    planner = Planner(model_call=lambda _prompt: '''{
+      "steps": [{
+        "action": "tool",
+        "tool": "query_member_policies",
+        "input": "林先生有哪些保单",
+        "arguments": {"memberName": "林先生"}
+      }]
+    }''')
+
+    step = planner.plan("林先生有哪些保单")[0]
+
+    assert step.source == "llm"
+    assert step.reason is None
+    assert step.reason_available is False
+
+
+def test_plan_trace_records_deterministic_source_and_rule(caplog):
+    import logging
+
+    logger = logging.getLogger("agent_starter")
+    propagate = logger.propagate
+    handlers = logger.handlers
+    logger.handlers = []
+    logger.propagate = True
+    try:
+        with caplog.at_level(logging.INFO, logger="agent_starter"):
+            Planner().plan("请问林先生有哪些重疾险？")
+    finally:
+        logger.propagate = propagate
+        logger.handlers = handlers
+
+    event = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "agent.plan.completed"
+    )
+    assert event.fields["source"] == "generic_fallback"
+    assert event.fields["steps"][0]["tool"] == "query_member_policies"
+    assert event.fields["steps"][0]["rule_id"] == "member-policy-list"
+    assert event.fields["steps"][0]["reason_available"] is True
+
+
+def test_executor_logs_tool_lifecycle_and_marks_error_results(caplog, monkeypatch):
+    import logging
+
+    class ErrorTools(FakeTools):
+        def search_web(self, _query):
+            return "Web search failed: provider unavailable"
+
+    agent = FakeAgent()
+    agent.tools = ErrorTools()
+    logger = logging.getLogger("agent_starter")
+    propagate = logger.propagate
+    logger.propagate = True
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    try:
+        with caplog.at_level(logging.INFO, logger="agent_starter"):
+            result = Executor(agent).execute([
+                PlanStep("step-1", "tool", "search web", "search_web", {"query": "test"})
+            ])
+    finally:
+        logger.propagate = propagate
+
+    events = {
+        record.event: record.fields
+        for record in caplog.records
+        if getattr(record, "event", "").startswith("agent.tool.")
+    }
+    assert result.response == "Web search failed: provider unavailable"
+    assert events["agent.tool.started"]["arguments"] == {"query": "test"}
+    assert events["agent.tool.failed"]["status"] == "failed"
+    assert events["agent.tool.failed"]["result"] == "Web search failed: provider unavailable"
 
 
 def test_member_policy_tool_calls_ff_internal_endpoint(monkeypatch):

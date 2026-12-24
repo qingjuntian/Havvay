@@ -3,10 +3,13 @@
 from dataclasses import dataclass, field
 from datetime import date
 import json
+import logging
 import re
+import time
 from typing import Callable, List, Optional
 
 from .safety import SafetyLayer
+from .structured_logging import content_fields, log_event, model_stage_context
 
 
 TOOL_SCHEMAS = {
@@ -67,6 +70,10 @@ class PlanStep:
     input: str
     tool: Optional[str] = None
     arguments: dict = field(default_factory=dict)
+    source: str = "unavailable"
+    reason: Optional[str] = None
+    rule_id: Optional[str] = None
+    reason_available: bool = False
 
 
 @dataclass
@@ -111,7 +118,11 @@ class Planner:
     def _llm_plan(self, task: str) -> List[PlanStep]:
         if self.model_call is None:
             raise RuntimeError("LLM planner is not configured.")
-        payload = self._extract_json(self.model_call(self._planner_prompt(task)))
+        token = model_stage_context.set("planner")
+        try:
+            payload = self._extract_json(self.model_call(self._planner_prompt(task)))
+        finally:
+            model_stage_context.reset(token)
         raw_steps = payload.get("steps")
         if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 4:
             raise ValueError("Planner must return between one and four steps.")
@@ -146,7 +157,14 @@ class Planner:
                 self._validate_arguments(tool, arguments)
             else:
                 raise ValueError(f"Unsupported planned action: {action}")
-            steps.append(PlanStep(f"step-{index}", action, step_input, tool, arguments))
+            reason = raw.get("reason")
+            reason = reason.strip()[:500] if isinstance(reason, str) else ""
+            steps.append(PlanStep(
+                f"step-{index}", action, step_input, tool, arguments,
+                source="llm",
+                reason=reason or None,
+                reason_available=bool(reason),
+            ))
         return steps
 
     @staticmethod
@@ -221,24 +239,46 @@ class Planner:
     def _fallback_plan(self, task: str) -> List[PlanStep]:
         clauses = [clause.strip() for clause in re.split(r"\s*,?\s+(?:and then|then)\s+|\n+", task, flags=re.IGNORECASE) if clause.strip()]
         steps = []
+
+        def add_step(index, clause, action, tool=None, arguments=None, *, rule_id, reason):
+            steps.append(PlanStep(
+                f"step-{index}",
+                action,
+                clause,
+                tool,
+                arguments or {},
+                source="generic_fallback",
+                reason=reason,
+                rule_id=rule_id,
+                reason_available=True,
+            ))
+
         for index, clause in enumerate(clauses, start=1):
             normalized = clause.lower()
             member_policy_arguments = self._fallback_member_policy_arguments(clause)
             if member_policy_arguments:
-                steps.append(PlanStep(
-                    f"step-{index}", "tool", clause,
-                    "query_member_policies", member_policy_arguments,
-                ))
+                add_step(
+                    index, clause, "tool", "query_member_policies",
+                    member_policy_arguments,
+                    rule_id="member-policy-list",
+                    reason="Matched a member name followed by a policy-list question.",
+                )
             elif self._fallback_policy_type(clause) and any(
                 marker in clause for marker in ("有哪些", "有什么", "有哪几份", "有哪几种")
             ):
-                steps.append(PlanStep(
-                    f"step-{index}", "tool", clause, "query_policies",
+                add_step(
+                    index, clause, "tool", "query_policies",
                     {"query": self._fallback_policy_type(clause), "limit": 50},
-                ))
+                    rule_id="policy-type-list",
+                    reason="Matched a known policy type and a policy-list question.",
+                )
             elif "calculate" in normalized:
                 expression = clause.lower().split("calculate", 1)[-1].strip()
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "calc", {"expression": expression}))
+                add_step(
+                    index, clause, "tool", "calc", {"expression": expression},
+                    rule_id="calculation-keyword",
+                    reason="Matched the deterministic calculation keyword.",
+                )
             elif any(term in normalized for term in ("下个月", "待缴", "缴费提醒", "upcoming payment", "next month")):
                 start = date.today().replace(day=1)
                 if start.month == 12:
@@ -249,27 +289,86 @@ class Planner:
                     end = date(start.year + 1, 1, 1)
                 else:
                     end = date(start.year, start.month + 1, 1)
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "get_upcoming_payments", {
-                    "from": start.isoformat(), "to": date.fromordinal(end.toordinal() - 1).isoformat()
-                }))
+                add_step(
+                    index, clause, "tool", "get_upcoming_payments",
+                    {
+                        "from": start.isoformat(),
+                        "to": date.fromordinal(end.toordinal() - 1).isoformat(),
+                    },
+                    rule_id="upcoming-payments",
+                    reason="Matched an upcoming-payment phrase and derived the next calendar month.",
+                )
             elif any(term in normalized for term in ("家庭保单", "保险概览", "保障概览", "family policy", "insurance summary")):
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "get_family_summary", {}))
+                add_step(
+                    index, clause, "tool", "get_family_summary", {},
+                    rule_id="family-summary",
+                    reason="Matched a family insurance overview phrase.",
+                )
             elif any(term in normalized for term in ("保单", "被保险人", "受益人", "policy", "insured", "beneficiary")):
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "query_policies", {"query": clause, "limit": 50}))
+                add_step(
+                    index, clause, "tool", "query_policies",
+                    {"query": clause, "limit": 50},
+                    rule_id="general-policy-query",
+                    reason="Matched a policy-related term and routed to structured policy search.",
+                )
             elif any(term in normalized for term in ("search", "look up", "find online", "web")):
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "search_web", {"query": clause}))
+                add_step(
+                    index, clause, "tool", "search_web", {"query": clause},
+                    rule_id="web-search-keyword",
+                    reason="Matched a deterministic web-search phrase.",
+                )
             else:
-                steps.append(PlanStep(f"step-{index}", "respond", clause))
+                add_step(
+                    index, clause, "respond",
+                    rule_id="no-deterministic-tool-rule",
+                    reason="No deterministic tool rule matched; route to answer generation.",
+                )
         return steps
 
     def plan(self, task: str) -> List[PlanStep]:
         task = self.safety.validate(task)
+        started = time.perf_counter()
+        source = "generic_fallback"
+        fallback_reason = "llm_not_configured" if self.model_call is None else None
         if self.model_call is not None:
             try:
-                return self._llm_plan(task)
-            except (ValueError, TypeError, json.JSONDecodeError, RuntimeError):
-                pass
-        return self._fallback_plan(task)
+                steps = self._llm_plan(task)
+                source = "llm"
+            except (ValueError, TypeError, json.JSONDecodeError, RuntimeError) as exc:
+                fallback_reason = type(exc).__name__
+                log_event(
+                    logging.WARNING,
+                    "agent.plan.fallback",
+                    source="generic_fallback",
+                    fallback_reason=fallback_reason,
+                )
+                steps = self._fallback_plan(task)
+        else:
+            steps = self._fallback_plan(task)
+        step_summaries = [
+            {
+                "step_id": step.id,
+                "action": step.action,
+                "tool": step.tool,
+                "source": step.source,
+                "rule_id": step.rule_id or "unavailable",
+                "reason_available": step.reason_available,
+                "reason": step.reason or "unavailable",
+                "input_chars": len(step.input),
+                "argument_names": sorted(step.arguments),
+            }
+            for step in steps
+        ]
+        log_event(
+            logging.INFO,
+            "agent.plan.completed",
+            source=source,
+            fallback_reason=fallback_reason or "unavailable",
+            step_count=len(steps),
+            steps=step_summaries,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+        return steps
 
 
 class Executor:
@@ -300,24 +399,7 @@ class Executor:
                     f"Previous step output:\n{previous_outputs}"
                 )
             if step.action == "tool":
-                if step.tool == "calc":
-                    output = self.tools.calc(step.arguments.get("expression", validated_input))
-                elif step.tool == "search_web":
-                    output = self.tools.search_web(step.arguments.get("query", validated_input))
-                elif step.tool == "query_policies":
-                    output = self.tools.query_policies(step.arguments)
-                elif step.tool == "query_member_policies":
-                    output = self.tools.query_member_policies(step.arguments)
-                elif step.tool == "get_family_summary":
-                    output = self.tools.get_family_summary(step.arguments)
-                elif step.tool == "get_family_members":
-                    output = self.tools.get_family_members(step.arguments)
-                elif step.tool == "get_member_insurance_summary":
-                    output = self.tools.get_member_insurance_summary(step.arguments)
-                elif step.tool == "get_upcoming_payments":
-                    output = self.tools.get_upcoming_payments(step.arguments)
-                else:
-                    raise ValueError(f"Unsupported tool: {step.tool}")
+                output = self._execute_tool(step, validated_input)
             elif step.action == "respond":
                 output = self.agent.run(validated_input, session_id=session_id)
             else:
@@ -363,6 +445,89 @@ class Executor:
             response = self.agent.run(summary_prompt, session_id=session_id)
             outputs.append(response)
         return ExecutionResult(response=response, steps=list(steps), outputs=outputs)
+
+    def _execute_tool(self, step: PlanStep, validated_input: str) -> str:
+        methods = {
+            "calc": lambda: self.tools.calc(
+                step.arguments.get("expression", validated_input)
+            ),
+            "search_web": lambda: self.tools.search_web(
+                step.arguments.get("query", validated_input)
+            ),
+            "query_policies": lambda: self.tools.query_policies(step.arguments),
+            "query_member_policies": lambda: self.tools.query_member_policies(step.arguments),
+            "get_family_summary": lambda: self.tools.get_family_summary(step.arguments),
+            "get_family_members": lambda: self.tools.get_family_members(step.arguments),
+            "get_member_insurance_summary": lambda: self.tools.get_member_insurance_summary(step.arguments),
+            "get_upcoming_payments": lambda: self.tools.get_upcoming_payments(step.arguments),
+        }
+        method = methods.get(step.tool)
+        if method is None:
+            log_event(
+                logging.ERROR,
+                "agent.tool.failed",
+                step_id=step.id,
+                tool=step.tool or "unavailable",
+                status="failed",
+                error_type="UnsupportedTool",
+                **content_fields("arguments", step.arguments),
+            )
+            raise ValueError(f"Unsupported tool: {step.tool}")
+        started = time.perf_counter()
+        log_event(
+            logging.INFO,
+            "agent.tool.started",
+            step_id=step.id,
+            tool=step.tool,
+            source=step.source,
+            **content_fields("arguments", step.arguments),
+        )
+        try:
+            output = method()
+        except Exception as exc:
+            log_event(
+                logging.ERROR,
+                "agent.tool.failed",
+                step_id=step.id,
+                tool=step.tool,
+                error_type=type(exc).__name__,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                **content_fields("error", str(exc)),
+            )
+            raise
+        failed_result = isinstance(output, str) and bool(re.match(
+            r"^\s*(?:.*\b(?:failed|unavailable|error)\b.*)$",
+            output,
+            re.IGNORECASE,
+        ))
+        structured_policy_tool = step.tool in {
+            "query_policies",
+            "query_member_policies",
+            "get_family_summary",
+            "get_family_members",
+            "get_member_insurance_summary",
+            "get_upcoming_payments",
+        }
+        result_fields = (
+            {
+                "result_available": True,
+                "result_chars": len(output),
+                "result_logged_by": "baoview.agent.tool.completed",
+            }
+            if structured_policy_tool and not failed_result
+            else content_fields("result", output)
+        )
+        log_event(
+            logging.ERROR if failed_result else logging.INFO,
+            "agent.tool.failed" if failed_result else "agent.tool.completed",
+            step_id=step.id,
+            tool=step.tool,
+            status="failed" if failed_result else "completed",
+            error_type="ToolResultError" if failed_result else "unavailable",
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            **result_fields,
+        )
+        return output
 
 
 class PlannerExecutor:

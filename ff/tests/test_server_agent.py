@@ -61,6 +61,7 @@ def test_admin_can_change_member_role_through_member_record(monkeypatch, tmp_pat
 
 def test_chat_forwards_message_and_session_to_agent(monkeypatch):
     calls = []
+    request_id = "f31ea13d-8832-46bd-9be4-7f01ad529531"
 
     def fake_urlopen(request, timeout):
         calls.append((request, timeout))
@@ -73,12 +74,16 @@ def test_chat_forwards_message_and_session_to_agent(monkeypatch):
     monkeypatch.setattr(server, "AGENT_BASE_URL", "http://agent.test")
     monkeypatch.setattr(server, "urlopen", fake_urlopen)
     handler = FakeHandler({"message": "等待期多久？", "sessionId": "ff-session"})
-
-    handler.chat()
+    token = server.request_id.set(request_id)
+    try:
+        handler.chat()
+    finally:
+        server.request_id.reset(token)
 
     request, timeout = calls[0]
     assert request.full_url == "http://agent.test/query"
     assert request.get_method() == "POST"
+    assert request.get_header("X-request-id") == request_id
     assert json.loads(request.data) == {
         "prompt": "等待期多久？",
         "session_id": "ff-session",

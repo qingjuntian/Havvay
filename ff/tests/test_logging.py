@@ -104,6 +104,22 @@ def test_json_format_and_logging_configuration(output, monkeypatch):
         logs.configure_logging()
 
 
+def test_agent_development_payload_logs_content_with_credential_redaction(monkeypatch):
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+
+    fields = logs.content_fields("result", {
+        "answer": "private answer",
+        "api_key": "private-api-key",
+        "headers": {"Authorization": "Bearer private-token"},
+    })
+
+    assert fields["result"]["answer"] == "private answer"
+    assert fields["result"]["api_key"] == "[REDACTED]"
+    assert fields["result"]["headers"]["Authorization"] == "[REDACTED]"
+    assert "private-api-key" not in json.dumps(fields)
+    assert "private-token" not in json.dumps(fields)
+
+
 def test_request_correlation_privacy_health_and_exception(output, http_server, monkeypatch):
     identifier = str(uuid.uuid4())
     status, returned = request(http_server, "/auth/status?token=secret-query", {
@@ -178,6 +194,58 @@ def test_agent_events_inherit_http_request_id(output, http_server, monkeypatch):
     assert {entry["event"] for entry in entries} >= {"agent.query.started", "agent.query.completed"}
     assert all(entry["request_id"] == identifier for entry in entries)
     assert "private question" not in output.getvalue()
+
+
+def test_internal_policy_tool_logs_result_metadata_without_private_payload(
+    output, monkeypatch,
+):
+    request_identifier = str(uuid.uuid4())
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    monkeypatch.setattr(server, "FF_AGENT_TOKEN", "shared-token")
+    monkeypatch.setattr(
+        server,
+        "query_member_policies",
+        lambda *_args, **_kwargs: {
+            "memberMatch": "matched",
+            "member": {"id": "private-member", "name": "Private Person"},
+            "policies": [{
+                "id": "policy-" + "a" * 32,
+                "name": "Private Policy",
+            }],
+            "totalCount": 1,
+        },
+    )
+    handler = FakeHandler(
+        json.dumps({
+            "memberName": "Private Person",
+            "policyType": "secret type",
+        }).encode(),
+        headers={"Authorization": "Bearer shared-token"},
+    )
+    token = logs.request_id.set(request_identifier)
+    try:
+        handler.internal_tool("query_member_policies")
+    finally:
+        logs.request_id.reset(token)
+
+    entries = records(output)
+    assert handler.responses[0][0] == 200
+    assert {entry["event"] for entry in entries} >= {
+        "agent.tool.requested",
+        "agent.tool.completed",
+    }
+    assert all(entry["request_id"] == request_identifier for entry in entries)
+    completed = next(
+        entry for entry in entries if entry["event"] == "agent.tool.completed"
+    )
+    assert completed["member_match"] == "matched"
+    assert completed["resolution_source"] == "baoview_member_policy_resolver"
+    assert completed["resolution_reason"] == "normalized_member_name_match"
+    assert completed["result_count"] == 1
+    assert completed["policy_ids"] == ["policy-" + "a" * 32]
+    assert "result" not in completed
+    for private_value in ("Private Person", "Private Policy", "private-member"):
+        assert private_value not in output.getvalue()
 
 
 def test_policy_and_document_events(output, monkeypatch, tmp_path, http_server):

@@ -31,6 +31,47 @@ def test_agent_run():
     assert retriever.queries == ["Hello world"]
 
 
+def test_model_lifecycle_uses_stage_and_request_id(caplog, monkeypatch):
+    import logging
+
+    from src.structured_logging import model_stage_context, request_id_context
+
+    monkeypatch.setenv("AGENT_CACHE_TTL_SECONDS", "0")
+    monkeypatch.setenv("MODEL_PROVIDER", "local")
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    agent = Agent(retriever=StubRetriever())
+    agent._provider = lambda: "local"
+    agent._model_name = lambda: "test-model"
+    agent._local_model_call = lambda _prompt: "answer"
+    logger = logging.getLogger("agent_starter")
+    propagate = logger.propagate
+    handlers = logger.handlers
+    logger.handlers = []
+    logger.propagate = True
+    request_token = request_id_context.set("trace-123")
+    stage_token = model_stage_context.set("planner")
+    try:
+        with caplog.at_level(logging.INFO, logger="agent_starter"):
+            assert agent.model_call("planner input") == "answer"
+    finally:
+        model_stage_context.reset(stage_token)
+        request_id_context.reset(request_token)
+        logger.propagate = propagate
+        logger.handlers = handlers
+
+    events = [
+        record for record in caplog.records
+        if getattr(record, "event", "").startswith("agent.model.")
+    ]
+    assert [record.event for record in events] == [
+        "agent.model.requested",
+        "agent.model.completed",
+    ]
+    assert all(record.fields["request_id"] == "trace-123" for record in events)
+    assert all(record.fields["stage"] == "planner" for record in events)
+    assert events[-1].fields["result"] == "answer"
+
+
 def test_follow_up_uses_session_history_instead_of_fresh_document_search():
     retriever = StubRetriever()
     agent = Agent(retriever=retriever)
@@ -65,6 +106,7 @@ def test_agent_records_model_usage_and_cost(monkeypatch):
 
     monkeypatch.setenv("MOONSHOT_INPUT_COST_PER_1M_TOKENS", "1")
     monkeypatch.setenv("MOONSHOT_OUTPUT_COST_PER_1M_TOKENS", "2")
+    monkeypatch.setenv("MOONSHOT_API_KEY", "test-key")
     monkeypatch.setattr("src.agent.OpenAI", lambda **kwargs: FakeClient())
 
     agent = Agent(retriever=StubRetriever())
