@@ -9,14 +9,14 @@
 启动服务后，才能使用保单、家庭成员、条款归档和 Agent 问答功能。在 macOS 终端进入项目文件夹并运行：
 
 ```sh
-python3 server.py
+python3 src/server.py
 ```
 
 首次启动会使用系统 Swift 编译一个 PDFKit/Vision 小工具；随后在浏览器访问 `http://127.0.0.1:8765`。默认仅监听本机地址，认证默认关闭。可以从“产品条款库”上传通用条款，也可以在保单详情上传或关联条款；同一份条款可关联多份保单。原始 PDF 和提取文本保存在 baoview 的 NAS 数据目录/SQLite 中，baoview 把按页提取的文本交给 Agent 建立向量索引。上传条款不会尝试填入个人保单表单。Agent 索引失败时，原件和提取文本仍保留，可在条款库中重试。
 
 ## 日志
 
-应用将 JSON 日志写入标准输出，供现有 Alloy 收集；不创建应用日志文件。`LOG_LEVEL` 默认 `INFO`，可设为 `DEBUG`、`INFO`、`WARNING`、`ERROR` 或 `CRITICAL`。健康检查仅在 DEBUG 级别记录。响应的 `X-Request-ID` 可用于关联请求日志；传入的 UUID 会被沿用，其他值会被替换。动态 URL 段不会写入日志，仅记录路由模板；仅应用生成的保单 ID 会记录，以免泄露导入的个人数据。异常堆栈只包含文件名、行号和函数名，不包含异常消息或源码。
+应用将 JSON 日志写入标准输出，供现有 Alloy 收集；不创建应用日志文件。`LOG_LEVEL` 默认 `INFO`，可设为 `DEBUG`、`INFO`、`WARNING`、`ERROR` 或 `CRITICAL`。健康检查仅在 DEBUG 级别记录。响应的 `X-Request-ID` 可用于关联请求日志；传入的 UUID 会被沿用，其他值会被替换。`FF_ENVIRONMENT`（未设置时回退到 `ENV`，默认 `development`）为 `development` 时，聊天问题会显示对应的 request ID；其他环境隐藏该信息。动态 URL 段不会写入日志，仅记录路由模板；仅应用生成的保单 ID 会记录，以免泄露导入的个人数据。异常堆栈只包含文件名、行号和函数名，不包含异常消息或源码。
 
 ## 产品条款上传与旧版本地索引
 
@@ -81,7 +81,7 @@ export AGENT_BASE_URL=http://127.0.0.1:8000
 export FF_AGENT_TOKEN='<与 agent-starter 相同的只读工具令牌>'
 export FF_AGENT_SERVICE_TOKEN='<与 agent-starter 相同的 FF 服务令牌>'
 export FF_AGENT_DELEGATION_SECRET='<与 agent-starter 相同的委托签名密钥>'
-python3 server.py
+python3 src/server.py
 ```
 
 三项凭证都必须是不同的随机值，服务端令牌和签名密钥至少 32 字节；只由服务端读取，不要写入浏览器代码或提交到版本库。Baoview 查询需要启用 OIDC 并从有效的登录会话取得主体；浏览器请求体中的身份字段不会被采用。Agent 默认登记 `baoview` 和 `bookview`；未来集成在 Agent `AGENT_TRUSTED_SERVICES` JSON 配置中登记唯一 client ID、独立凭证环境变量、固定 audience、只读 `.read` scopes、delegation header/mode 和工具上下文后，可使用 `/integrations/{service_id}/query`，无需为服务身份另写路由。未登记 client、scope 或凭证混用都会失败关闭。若 `agent-starter` 在 Docker 容器内运行，容器中的 `127.0.0.1` 指向容器自身；需要配置容器网络和 Baoview 可访问地址。服务目前只绑定本机回环地址，不要为了容器互通直接暴露到公网。

@@ -161,21 +161,49 @@ class VectorStore:
         except Exception as exc:
             raise RuntimeError(f"Qdrant delete failed: {exc}") from exc
 
-    def search_by_vector(self, embedding: List[float], top_k: int = 3) -> List[Dict]:
+    def search_by_vector(
+        self,
+        embedding: List[float],
+        top_k: int = 3,
+        *,
+        document_ids: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        query_filter = None
+        if document_ids is not None:
+            normalized_ids = list(dict.fromkeys(
+                str(document_id).strip()
+                for document_id in document_ids
+                if str(document_id).strip()
+            ))
+            if not normalized_ids:
+                return []
+            query_filter = rest.Filter(should=[
+                rest.FieldCondition(
+                    key="document_id",
+                    match=rest.MatchValue(value=document_id),
+                )
+                for document_id in normalized_ids
+            ])
         try:
             if hasattr(self.client, "search"):
-                hits = self.client.search(
-                    collection_name=self.collection_name,
-                    query_vector=embedding,
-                    limit=top_k,
-                )
+                search_args = {
+                    "collection_name": self.collection_name,
+                    "query_vector": embedding,
+                    "limit": top_k,
+                }
+                if query_filter is not None:
+                    search_args["query_filter"] = query_filter
+                hits = self.client.search(**search_args)
             else:
-                response = self.client.query_points(
-                    collection_name=self.collection_name,
-                    query=embedding,
-                    limit=top_k,
-                    with_payload=True,
-                )
+                query_args = {
+                    "collection_name": self.collection_name,
+                    "query": embedding,
+                    "limit": top_k,
+                    "with_payload": True,
+                }
+                if query_filter is not None:
+                    query_args["query_filter"] = query_filter
+                response = self.client.query_points(**query_args)
                 hits = response.points
         except Exception as exc:
             # qdrant-client 1.19 uses /points/query, which older servers do not expose.
@@ -187,9 +215,20 @@ class VectorStore:
                     host = os.getenv("QDRANT_HOST", "127.0.0.1")
                     port = int(os.getenv("QDRANT_PORT", 6333))
                     qdrant_url = f"http://{host}:{port}"
+                payload = {"vector": embedding, "limit": top_k, "with_payload": True}
+                if document_ids is not None:
+                    payload["filter"] = {
+                        "should": [
+                            {
+                                "key": "document_id",
+                                "match": {"value": document_id},
+                            }
+                            for document_id in normalized_ids
+                        ]
+                    }
                 response = httpx.post(
                     f"{qdrant_url.rstrip('/')}/collections/{self.collection_name}/points/search",
-                    json={"vector": embedding, "limit": top_k, "with_payload": True},
+                    json=payload,
                     timeout=10.0,
                     trust_env=False,
                 )

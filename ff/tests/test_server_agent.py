@@ -15,7 +15,12 @@ from urllib.error import HTTPError
 import uuid
 
 import server
-from document_store import create_document, document_path, get_document
+from document_store import (
+    create_document,
+    document_path,
+    get_document,
+    set_index_status,
+)
 
 
 class FakeHandler(server.LocalAppHandler):
@@ -34,7 +39,9 @@ class FakeHandler(server.LocalAppHandler):
         self.redirects.append((location, cookies or []))
 
 
-def _delegated_tool_headers(monkeypatch, request_id):
+def _delegated_tool_headers(
+    monkeypatch, request_id, *, family_match="unmatched", member_id=None,
+):
     service_token = "service-" + "s" * 40
     tool_token = "tool-" + "t" * 40
     delegation_secret = "delegation-" + "d" * 40
@@ -48,8 +55,8 @@ def _delegated_tool_headers(monkeypatch, request_id):
         {
             "sub": "test-subject",
             "role": "readonly",
-            "familyMatch": "unmatched",
-            "familyMember": None,
+            "familyMatch": family_match,
+            "familyMember": {"id": member_id, "name": "林先生"} if member_id else None,
         },
         request_id,
     )
@@ -372,8 +379,29 @@ def test_internal_member_policy_tool_returns_structured_policy_details(monkeypat
         "coverage": "重大疾病保障",
         "startDate": "2021-01-01",
     })
+    document = create_document(
+        database,
+        tmp_path / "documents",
+        "重大疾病险条款.pdf",
+        b"%PDF-1.7 critical illness terms",
+        page_count=1,
+        extracted_text="重大疾病险条款",
+        pages=["重大疾病险条款"],
+        metadata={},
+        policy_id="policy-critical",
+    )
+    set_index_status(
+        database,
+        document["id"],
+        "indexed",
+        collection_name="insurance_contracts",
+    )
     handler = FakeHandler(
-        {"memberName": "林先生", "policyType": "重疾险"},
+        {
+            "memberName": "林先生",
+            "memberId": "member-other",
+            "policyType": "重疾险",
+        },
         headers=_delegated_tool_headers(monkeypatch, str(uuid.uuid4())),
     )
 
@@ -396,9 +424,429 @@ def test_internal_member_policy_tool_returns_structured_policy_details(monkeypat
             "coverage": "重大疾病保障",
             "startDate": "2021-01-01",
         }],
+        "policyDocuments": [{
+            "documentId": document["id"],
+            "policyId": "policy-critical",
+            "policyName": "安心重大疾病保险",
+            "company": "甲保险",
+        }],
         "totalCount": 1,
         "truncated": False,
     })]
+
+
+def test_internal_related_member_tool_resolves_unique_spouse_and_linked_terms(
+    monkeypatch, tmp_path,
+):
+    database = tmp_path / "ff.sqlite3"
+    documents = tmp_path / "policy-documents"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "principal",
+        "name": "林先生",
+        "relationship": "本人",
+        "birthDate": "1988-01-01",
+        "isPrimary": True,
+    })
+    create_member(database, {
+        "id": "spouse",
+        "name": "王女士",
+        "relationship": "配偶",
+        "birthDate": "1990-01-01",
+    })
+    create_policy(database, {
+        "id": "spouse-policy",
+        "name": "配偶护理险",
+        "insured": "王女士",
+        "insuredMemberId": "spouse",
+        "type": "护理险",
+        "startDate": "2022-01-01",
+    })
+    document = create_document(
+        database,
+        documents,
+        "配偶护理险条款.pdf",
+        b"%PDF-1.7 spouse terms",
+        page_count=1,
+        extracted_text="配偶护理险条款",
+        pages=["配偶护理险条款"],
+        metadata={},
+        policy_id="spouse-policy",
+    )
+    set_index_status(
+        database,
+        document["id"],
+        "indexed",
+        collection_name="insurance_contracts",
+    )
+    handler = FakeHandler(
+        {"relationship": "配偶", "memberId": "member-other"},
+        headers=_delegated_tool_headers(
+            monkeypatch,
+            str(uuid.uuid4()),
+            family_match="matched",
+            member_id="principal",
+        ),
+    )
+
+    handler.internal_tool("query_related_member_policies")
+
+    result = handler.responses[0][1]
+    assert handler.responses[0][0] == 200
+    assert result["member"]["id"] == "spouse"
+    assert result["resolvedRelationship"] == "配偶"
+    assert [policy["id"] for policy in result["policies"]] == ["spouse-policy"]
+    assert result["policyDocuments"] == [{
+        "documentId": document["id"],
+        "policyId": "spouse-policy",
+        "policyName": "配偶护理险",
+        "company": "",
+    }]
+
+
+def test_internal_related_member_tool_fails_closed_for_multiple_spouses(
+    monkeypatch, tmp_path,
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "principal",
+        "name": "林先生",
+        "relationship": "本人",
+        "birthDate": "1988-01-01",
+        "isPrimary": True,
+    })
+    for member_id, name in (("spouse-a", "王女士"), ("spouse-b", "刘女士")):
+        create_member(database, {
+            "id": member_id,
+            "name": name,
+            "relationship": "配偶",
+            "birthDate": "1990-01-01",
+        })
+        create_policy(database, {
+            "id": f"policy-{member_id}",
+            "name": f"{name}护理险",
+            "insured": name,
+            "insuredMemberId": member_id,
+            "type": "护理险",
+            "startDate": "2022-01-01",
+        })
+    handler = FakeHandler(
+        {"relationship": "配偶"},
+        headers=_delegated_tool_headers(
+            monkeypatch,
+            str(uuid.uuid4()),
+            family_match="matched",
+            member_id="principal",
+        ),
+    )
+
+    handler.internal_tool("query_related_member_policies")
+
+    result = handler.responses[0][1]
+    assert result["memberMatch"] == "ambiguous"
+    assert {candidate["name"] for candidate in result["candidates"]} == {
+        "王女士", "刘女士",
+    }
+    assert result["policies"] == []
+    assert result["policyDocuments"] == []
+
+
+def test_internal_related_member_tool_resolves_unique_children_and_parents(
+    monkeypatch, tmp_path,
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "principal",
+        "name": "林先生",
+        "relationship": "本人",
+        "birthDate": "1988-01-01",
+        "isPrimary": True,
+    })
+    for member_id, name, relationship in (
+        ("child", "林小明", "子女"),
+        ("parent", "林父", "父母"),
+    ):
+        create_member(database, {
+            "id": member_id,
+            "name": name,
+            "relationship": relationship,
+            "birthDate": "2010-01-01" if relationship == "子女" else "1960-01-01",
+        })
+        create_policy(database, {
+            "id": f"policy-{member_id}",
+            "name": f"{name}医疗险",
+            "insured": name,
+            "insuredMemberId": member_id,
+            "type": "医疗险",
+            "startDate": "2022-01-01",
+        })
+
+    for relationship, expected_member_id in (
+        ("子女", "child"),
+        ("父母", "parent"),
+    ):
+        handler = FakeHandler(
+            {"relationship": relationship},
+            headers=_delegated_tool_headers(
+                monkeypatch,
+                str(uuid.uuid4()),
+                family_match="matched",
+                member_id="principal",
+            ),
+        )
+
+        handler.internal_tool("query_related_member_policies")
+
+        assert handler.responses[0][0] == 200
+        assert handler.responses[0][1]["member"]["id"] == expected_member_id
+
+
+def test_related_spouse_query_from_spouse_principal_resolves_primary_member(
+    monkeypatch, tmp_path,
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "primary",
+        "name": "林先生",
+        "relationship": "本人",
+        "birthDate": "1988-01-01",
+        "isPrimary": True,
+    })
+    create_member(database, {
+        "id": "principal-spouse",
+        "name": "王女士",
+        "relationship": "配偶",
+        "birthDate": "1990-01-01",
+    })
+    create_policy(database, {
+        "id": "primary-policy",
+        "name": "本人护理险",
+        "insured": "林先生",
+        "insuredMemberId": "primary",
+        "type": "护理险",
+        "startDate": "2022-01-01",
+    })
+    handler = FakeHandler(
+        {"relationship": "配偶"},
+        headers=_delegated_tool_headers(
+            monkeypatch,
+            str(uuid.uuid4()),
+            family_match="matched",
+            member_id="principal-spouse",
+        ),
+    )
+
+    handler.internal_tool("query_related_member_policies")
+
+    assert handler.responses[0][1]["member"]["id"] == "primary"
+    assert [policy["id"] for policy in handler.responses[0][1]["policies"]] == [
+        "primary-policy",
+    ]
+
+
+def test_internal_related_member_tool_never_resolves_without_verified_identity(
+    monkeypatch, tmp_path,
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "principal",
+        "name": "林先生",
+        "relationship": "本人",
+        "birthDate": "1988-01-01",
+        "isPrimary": True,
+    })
+    create_member(database, {
+        "id": "spouse",
+        "name": "王女士",
+        "relationship": "配偶",
+        "birthDate": "1990-01-01",
+    })
+    create_policy(database, {
+        "id": "spouse-policy",
+        "name": "配偶护理险",
+        "insured": "王女士",
+        "insuredMemberId": "spouse",
+        "type": "护理险",
+        "startDate": "2022-01-01",
+    })
+    handler = FakeHandler(
+        {"relationship": "配偶"},
+        headers=_delegated_tool_headers(
+            monkeypatch,
+            str(uuid.uuid4()),
+            family_match="unmatched",
+        ),
+    )
+
+    handler.internal_tool("query_related_member_policies")
+
+    result = handler.responses[0][1]
+    assert result["memberMatch"] == "unmatched"
+    assert result["member"] is None
+    assert result["policies"] == []
+    assert result["policyDocuments"] == []
+
+
+def test_internal_self_policy_tool_uses_verified_member_and_ignores_model_member_id(
+    monkeypatch, tmp_path,
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "member-self",
+        "name": "林先生",
+        "relationship": "本人",
+        "birthDate": "1990-05-20",
+    })
+    create_member(database, {
+        "id": "member-other",
+        "name": "王女士",
+        "relationship": "配偶",
+        "birthDate": "1991-05-20",
+    })
+    create_policy(database, {
+        "id": "policy-self",
+        "name": "本人医疗险",
+        "company": "甲保险",
+        "insured": "林先生",
+        "insuredMemberId": "member-self",
+        "type": "医疗险",
+        "startDate": "2021-01-01",
+    })
+    create_policy(database, {
+        "id": "policy-other",
+        "name": "配偶医疗险",
+        "insured": "王女士",
+        "insuredMemberId": "member-other",
+        "type": "医疗险",
+        "startDate": "2021-01-01",
+    })
+    own_document = create_document(
+        database,
+        tmp_path / "documents",
+        "本人医疗险条款.pdf",
+        b"%PDF-1.7 own policy terms",
+        page_count=1,
+        extracted_text="本人医疗险条款",
+        pages=["本人医疗险条款"],
+        metadata={},
+        policy_id="policy-self",
+    )
+    other_document = create_document(
+        database,
+        tmp_path / "documents",
+        "配偶医疗险条款.pdf",
+        b"%PDF-1.7 other policy terms",
+        page_count=1,
+        extracted_text="配偶医疗险条款",
+        pages=["配偶医疗险条款"],
+        metadata={},
+        policy_id="policy-other",
+    )
+    set_index_status(
+        database, own_document["id"], "indexed",
+        collection_name="insurance_contracts",
+    )
+    set_index_status(
+        database, other_document["id"], "indexed",
+        collection_name="insurance_contracts",
+    )
+    handler = FakeHandler(
+        {"memberId": "member-other"},
+        headers=_delegated_tool_headers(
+            monkeypatch,
+            str(uuid.uuid4()),
+            family_match="matched",
+            member_id="member-self",
+        ),
+    )
+
+    handler.internal_tool("query_self_policies")
+
+    result = handler.responses[0][1]
+    assert handler.responses[0][0] == 200
+    assert result["member"]["id"] == "member-self"
+    assert [policy["id"] for policy in result["policies"]] == ["policy-self"]
+    assert result["policyDocuments"] == [{
+        "documentId": own_document["id"],
+        "policyId": "policy-self",
+        "policyName": "本人医疗险",
+        "company": "甲保险",
+    }]
+
+
+@pytest.mark.parametrize(
+    ("family_match", "member_id", "expected_match"),
+    [
+        ("unmatched", None, "unmatched"),
+        ("ambiguous", None, "ambiguous"),
+        ("linked", None, "linked"),
+        ("matched", None, "unmatched"),
+    ],
+)
+def test_internal_self_policy_tool_fails_closed_without_matched_identity(
+    monkeypatch, tmp_path, family_match, member_id, expected_match,
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "member-other",
+        "name": "王女士",
+        "relationship": "配偶",
+        "birthDate": "1991-05-20",
+    })
+    create_policy(database, {
+        "id": "policy-other",
+        "name": "配偶医疗险",
+        "insured": "王女士",
+        "insuredMemberId": "member-other",
+        "type": "医疗险",
+        "startDate": "2021-01-01",
+    })
+    handler = FakeHandler(
+        {"memberId": "member-other"},
+        headers=_delegated_tool_headers(
+            monkeypatch,
+            str(uuid.uuid4()),
+            family_match=family_match,
+            member_id=member_id,
+        ),
+    )
+
+    handler.internal_tool("query_self_policies")
+
+    assert handler.responses == [(200, {
+        "sourceType": "structured_policy",
+        "memberMatch": expected_match,
+        "member": None,
+        "candidates": [],
+        "policies": [],
+        "policyDocuments": [],
+        "totalCount": 0,
+        "truncated": False,
+    })]
+
+
+def test_internal_self_policy_tool_requires_request_bound_delegation(monkeypatch):
+    request_id = str(uuid.uuid4())
+    headers = _delegated_tool_headers(
+        monkeypatch,
+        request_id,
+        family_match="matched",
+        member_id="member-self",
+    )
+    headers["X-Request-ID"] = str(uuid.uuid4())
+    handler = FakeHandler({"memberId": "member-other"}, headers=headers)
+
+    handler.internal_tool("query_self_policies")
+
+    assert handler.responses == [
+        (401, {"error": "Agent delegated request is invalid."})
+    ]
 
 
 def test_send_document_to_agent_posts_page_text_and_metadata(monkeypatch):
@@ -888,7 +1336,7 @@ def test_linux_pdf_extractor_uses_python_script(monkeypatch):
 
     command = server.build_pdf_extractor("/tmp/unused")
 
-    assert command == [sys.executable, str(server.ROOT / "pdf_extract_linux.py")]
+    assert command == [sys.executable, str(server.ROOT / "src" / "pdf_extract_linux.py")]
 
 
 def test_pdf_extractor_command_runs_with_temporary_pdf(monkeypatch):
@@ -905,11 +1353,11 @@ def test_pdf_extractor_command_runs_with_temporary_pdf(monkeypatch):
     handler.path = "/extract-pdf"
     handler.headers = {"Content-Length": str(len(pdf_data))}
     handler.rfile = io.BytesIO(pdf_data)
-    handler.extractor = [sys.executable, "/app/pdf_extract_linux.py"]
+    handler.extractor = [sys.executable, "/app/src/pdf_extract_linux.py"]
 
     handler.do_POST()
 
-    assert calls[0][:2] == [sys.executable, "/app/pdf_extract_linux.py"]
+    assert calls[0][:2] == [sys.executable, "/app/src/pdf_extract_linux.py"]
     assert calls[0][-1].endswith(".pdf")
     assert handler.responses == [(200, extracted)]
 

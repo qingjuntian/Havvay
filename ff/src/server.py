@@ -79,7 +79,10 @@ from document_store import (
 from rag_index import list_documents, search_index, upsert_document
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
+ENVIRONMENT = os.environ.get(
+    "FF_ENVIRONMENT", os.environ.get("ENV", "development")
+).strip().lower()
 HOST = os.environ.get("FF_HOST", "127.0.0.1")
 PORT = 8765
 MAX_PDF_BYTES = 20 * 1024 * 1024
@@ -306,7 +309,7 @@ def _fetch_userinfo(access_token: str, metadata: dict) -> dict | None:
 
 def build_pdf_extractor(directory: str) -> list[str]:
     if sys.platform != "darwin":
-        return [sys.executable, str(ROOT / "pdf_extract_linux.py")]
+        return [sys.executable, str(ROOT / "src" / "pdf_extract_linux.py")]
 
     executable = Path(directory) / "pdf_extract"
     subprocess.run(
@@ -436,6 +439,11 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         super().send_response(code, message)
         if request_id.get():
             self.send_header("X-Request-ID", request_id.get())
+        if urlsplit(self.path).path == "/api/chat":
+            self.send_header(
+                "X-FF-Development",
+                str(ENVIRONMENT == "development").lower(),
+            )
 
     def send_redirect(self, location: str, cookies: list[str] | None = None) -> None:
         self.send_response(302)
@@ -446,6 +454,15 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def send_json(self, status: int, data: dict, headers: list[tuple[str, str]] | None = None) -> None:
+        if (
+            urlsplit(self.path).path == "/api/chat"
+            and ENVIRONMENT == "development"
+        ):
+            data = {
+                **data,
+                "request_id": request_id.get(),
+                "development": True,
+            }
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1437,6 +1454,27 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         )
         try:
             body = self.read_json()
+            def attach_policy_documents(policy_result):
+                policy_by_id = {
+                    str(policy.get("id") or ""): policy
+                    for policy in policy_result.get("policies", [])
+                    if policy.get("id")
+                }
+                policy_result["policyDocuments"] = [
+                    {
+                        "documentId": document["id"],
+                        "policyId": policy_id,
+                        "policyName": policy_by_id[policy_id].get("name", ""),
+                        "company": policy_by_id[policy_id].get("company", ""),
+                    }
+                    for document in list_policy_documents(POLICY_DATABASE)
+                    if document.get("indexStatus") == "indexed"
+                    and document.get("indexCollection")
+                    for policy_id in document.get("policyIds", [])
+                    if policy_id in policy_by_id
+                ]
+                return policy_result
+
             if tool_name == "query_policies":
                 result = {"policies": list_policies(POLICY_DATABASE, query=str(body.get("query", "")), limit=int(body.get("limit", 50)))}
             elif tool_name == "get_policy":
@@ -1471,10 +1509,142 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                 result = query_member_policies(
                     POLICY_DATABASE,
                     body.get("memberName"),
-                    member_id=body.get("memberId", ""),
                     policy_type=body.get("policyType", ""),
                     limit=body.get("limit", 50),
                 )
+                attach_policy_documents(result)
+            elif tool_name == "query_self_policies":
+                attributes = claims.get("attributes", {})
+                family_match = attributes.get("family_match", "unmatched")
+                member_id = attributes.get("member_id")
+                if family_match not in {"matched", "linked"} or not member_id:
+                    member_match = family_match if family_match in {
+                        "unmatched", "ambiguous", "linked",
+                    } else "unmatched"
+                    result = {
+                        "memberMatch": member_match,
+                        "member": None,
+                        "candidates": [],
+                        "policies": [],
+                        "policyDocuments": [],
+                        "totalCount": 0,
+                        "truncated": False,
+                    }
+                else:
+                    member = get_member(POLICY_DATABASE, member_id)
+                    if member is None:
+                        result = {
+                            "memberMatch": "not_found",
+                            "member": None,
+                            "candidates": [],
+                            "policies": [],
+                            "policyDocuments": [],
+                            "totalCount": 0,
+                            "truncated": False,
+                        }
+                    else:
+                        result = query_member_policies(
+                            POLICY_DATABASE,
+                            member["name"],
+                            member_id=member_id,
+                            limit=50,
+                        )
+                        attach_policy_documents(result)
+            elif tool_name == "query_related_member_policies":
+                relationship = body.get("relationship")
+                if relationship not in {"配偶", "子女", "父母"}:
+                    raise ValueError("家庭关系筛选无效。")
+                attributes = claims.get("attributes", {})
+                family_match = attributes.get("family_match", "unmatched")
+                member_id = attributes.get("member_id")
+                if family_match not in {"matched", "linked"} or not member_id:
+                    member_match = family_match if family_match in {
+                        "unmatched", "ambiguous", "linked",
+                    } else "unmatched"
+                    result = {
+                        "memberMatch": member_match,
+                        "member": None,
+                        "candidates": [],
+                        "policies": [],
+                        "policyDocuments": [],
+                        "totalCount": 0,
+                        "truncated": False,
+                    }
+                else:
+                    principal = get_member(POLICY_DATABASE, member_id)
+                    if principal is None:
+                        result = {
+                            "memberMatch": "not_found",
+                            "member": None,
+                            "candidates": [],
+                            "policies": [],
+                            "policyDocuments": [],
+                            "totalCount": 0,
+                            "truncated": False,
+                        }
+                    else:
+                        household_members = list_members(
+                            POLICY_DATABASE,
+                            limit=200,
+                        )
+                        if principal.get("relationship") == "本人":
+                            candidates = [
+                                candidate for candidate in household_members
+                                if candidate.get("id") != principal["id"]
+                                and candidate.get("relationship") == relationship
+                            ]
+                        elif (
+                            principal.get("relationship") == "配偶"
+                            and relationship == "配偶"
+                        ):
+                            candidates = [
+                                candidate for candidate in household_members
+                                if candidate.get("id") != principal["id"]
+                                and (
+                                    candidate.get("relationship") == "本人"
+                                    or candidate.get("isPrimary")
+                                )
+                            ]
+                        else:
+                            candidates = []
+
+                        if len(candidates) > 1:
+                            result = {
+                                "memberMatch": "ambiguous",
+                                "member": None,
+                                "candidates": [
+                                    {
+                                        "id": candidate["id"],
+                                        "name": candidate["name"],
+                                        "relationship": candidate["relationship"],
+                                    }
+                                    for candidate in candidates
+                                ],
+                                "policies": [],
+                                "policyDocuments": [],
+                                "totalCount": 0,
+                                "truncated": False,
+                            }
+                        elif not candidates:
+                            result = {
+                                "memberMatch": "not_found",
+                                "member": None,
+                                "candidates": [],
+                                "policies": [],
+                                "policyDocuments": [],
+                                "totalCount": 0,
+                                "truncated": False,
+                            }
+                        else:
+                            target = candidates[0]
+                            result = query_member_policies(
+                                POLICY_DATABASE,
+                                target["name"],
+                                member_id=target["id"],
+                                limit=50,
+                            )
+                            result["resolvedRelationship"] = relationship
+                            attach_policy_documents(result)
             else:
                 self.send_json(404, {"error": "未知的工具。"})
                 return

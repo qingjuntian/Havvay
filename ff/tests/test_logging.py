@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 import uuid
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -163,6 +163,8 @@ def test_authentication_logs_no_secrets(output, monkeypatch, tmp_path):
 
 def test_agent_events_inherit_http_request_id(output, http_server, monkeypatch):
     forwarded_ids = []
+    monkeypatch.setattr(server, "ENVIRONMENT", "development")
+
     def fake_urlopen(request, *args, **kwargs):
         forwarded_ids.append(request.get_header("X-request-id"))
         return io.BytesIO(b'{"response":"ok"}')
@@ -173,8 +175,11 @@ def test_agent_events_inherit_http_request_id(output, http_server, monkeypatch):
         connection.request("POST", "/api/chat", body='{"message":"private question"}',
                            headers={"X-Request-ID": identifier})
         response = connection.getresponse()
-        response.read()
+        result = json.loads(response.read())
         assert response.status == 200 and response.getheader("X-Request-ID") == identifier
+        assert response.getheader("X-FF-Development") == "true"
+        assert result["request_id"] == identifier
+        assert result["development"] is True
     finally:
         connection.close()
     wait_for(output, "http.request.completed")
@@ -183,6 +188,64 @@ def test_agent_events_inherit_http_request_id(output, http_server, monkeypatch):
     assert all(entry["request_id"] == identifier for entry in entries)
     assert forwarded_ids == [identifier]
     assert "private question" not in output.getvalue()
+
+
+@pytest.mark.parametrize("environment", ["development", "production"])
+@pytest.mark.parametrize("upstream_error", [False, True])
+def test_chat_json_metadata_is_development_only(
+    http_server, monkeypatch, environment, upstream_error,
+):
+    identifier = str(uuid.uuid4())
+    monkeypatch.setattr(server, "AUTH_ENABLED", False)
+    monkeypatch.setattr(server, "ENVIRONMENT", environment)
+    monkeypatch.setattr(server, "AGENT_BASE_URL", "http://agent.test")
+
+    def fake_urlopen(*_args, **_kwargs):
+        if upstream_error:
+            raise HTTPError(
+                "http://agent.test/query", 503, "unavailable", {}, io.BytesIO()
+            )
+        return io.BytesIO(b'{"response":"ok"}')
+
+    monkeypatch.setattr(server, "urlopen", fake_urlopen)
+    connection = http.client.HTTPConnection(*http_server.server_address, timeout=3)
+    try:
+        connection.request(
+            "POST",
+            "/api/chat",
+            body='{"message":"question"}',
+            headers={"X-Request-ID": identifier},
+        )
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        assert response.status == (502 if upstream_error else 200)
+        if environment == "development":
+            assert result["request_id"] == identifier
+            assert result["development"] is True
+        else:
+            assert "request_id" not in result
+            assert "development" not in result
+    finally:
+        connection.close()
+
+
+def test_environment_header_is_chat_only_and_marks_non_development(
+    http_server, monkeypatch,
+):
+    monkeypatch.setattr(server, "ENVIRONMENT", "production")
+    connection = http.client.HTTPConnection(*http_server.server_address, timeout=3)
+    try:
+        connection.request("GET", "/api/chat")
+        chat_response = connection.getresponse()
+        chat_response.read()
+        assert chat_response.getheader("X-FF-Development") == "false"
+
+        connection.request("GET", "/health")
+        health_response = connection.getresponse()
+        health_response.read()
+        assert health_response.getheader("X-FF-Development") is None
+    finally:
+        connection.close()
 
 
 def test_policy_and_document_events(output, monkeypatch, tmp_path, http_server):

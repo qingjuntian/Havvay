@@ -56,16 +56,40 @@
 
   function apiJson(path, options) {
     return fetch(path, options).then(function (response) {
+      function attachChatMetadata(target, result) {
+        if (path !== '/api/chat') return;
+        var bodyRequestId = result && typeof result.request_id === 'string'
+          ? result.request_id
+          : null;
+        var bodyDevelopment = result && typeof result.development === 'boolean'
+          ? result.development
+          : null;
+        target.requestId = bodyRequestId || response.headers.get('X-Request-ID');
+        target.development = bodyDevelopment === null
+          ? response.headers.get('X-FF-Development') === 'true'
+          : bodyDevelopment;
+      }
       if (response.status === 401) {
-        window.location.assign('/auth/login');
-        throw new Error('登录状态已失效，正在跳转登录。');
+        return response.json().then(function (result) {
+          var authError = new Error('登录状态已失效，正在跳转登录。');
+          attachChatMetadata(authError, result);
+          window.location.assign('/auth/login');
+          throw authError;
+        }, function () {
+          var authError = new Error('登录状态已失效，正在跳转登录。');
+          attachChatMetadata(authError, null);
+          window.location.assign('/auth/login');
+          throw authError;
+        });
       }
       return response.json().then(function (result) {
         if (!response.ok) {
           var error = new Error(result.error || '服务请求失败。');
           error.document = result.document;
+          attachChatMetadata(error, result);
           throw error;
         }
+        if (result && typeof result === 'object') attachChatMetadata(result, result);
         return result;
       });
     });
@@ -1446,6 +1470,15 @@
     article.appendChild(bubble);
     messages.appendChild(article);
     messages.scrollTop = messages.scrollHeight;
+    return article;
+  }
+
+  function appendChatRequestId(article, requestId) {
+    if (!article || !requestId) return;
+    var footer = document.createElement('small');
+    footer.className = 'chat-request-id';
+    footer.textContent = 'reqid=' + requestId;
+    article.querySelector('.chat-bubble').appendChild(footer);
   }
 
   var chatSessionId = 'ff-' + Date.now().toString(36);
@@ -1456,7 +1489,7 @@
     var button = document.getElementById('chat-send-button');
     var message = input.value.trim();
     if (!message) return;
-    appendChatMessage('user', message);
+    var userMessage = appendChatMessage('user', message);
     input.value = '';
     button.disabled = true;
     button.textContent = '思考中…';
@@ -1467,10 +1500,16 @@
       body: JSON.stringify({ message: message, sessionId: chatSessionId })
     }).then(function (result) {
       chatSessionId = result.sessionId || chatSessionId;
-      appendChatMessage('assistant', result.message || 'Agent 没有返回内容。');
+      var assistantMessage = appendChatMessage('assistant', result.message || 'Agent 没有返回内容。');
+      if (result.development) appendChatRequestId(assistantMessage, result.requestId);
       document.getElementById('chat-status').textContent = '回答已返回 · 请以正式合同和保险公司记录为准';
     }).catch(function (error) {
-      appendChatMessage('assistant', error.message || '暂时无法连接解语无忧。', 'error');
+      var errorMessage = appendChatMessage(
+        'assistant',
+        error.message || '暂时无法连接解语无忧。',
+        'error'
+      );
+      if (error.development) appendChatRequestId(errorMessage, error.requestId);
       document.getElementById('chat-status').textContent = 'Agent 请求失败，请稍后重试。';
     }).then(function () {
       button.disabled = false;

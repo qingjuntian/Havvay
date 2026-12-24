@@ -11,9 +11,11 @@ from scripts.cost_analysis import RequestProfile, analyze_cost
 class StubRetriever:
     def __init__(self):
         self.queries = []
+        self.document_scopes = []
 
-    def retrieve(self, query, top_k=3):
+    def retrieve(self, query, top_k=3, document_ids=None):
         self.queries.append(query)
+        self.document_scopes.append(document_ids)
         return ["retrieved context"]
 
 
@@ -44,6 +46,37 @@ def test_follow_up_uses_session_history_instead_of_fresh_document_search():
     assert "How do I solve this puzzle?" in prompts[-1]
     assert "puzzle answer" in prompts[-1]
     assert "Is there any better approach?" in prompts[-1]
+
+
+def test_scoped_policy_answer_fails_closed_without_retrieved_contract_context():
+    class EmptyRetriever(StubRetriever):
+        def retrieve(self, query, top_k=3, document_ids=None):
+            self.queries.append(query)
+            self.document_scopes.append(document_ids)
+            return []
+
+    class UnusedLongTermMemory:
+        def search(self, *_args, **_kwargs):
+            raise AssertionError("Self-policy queries must not search global memory")
+
+        def add(self, *_args, **_kwargs):
+            raise AssertionError("Self-policy answers must not enter global memory")
+
+    retriever = EmptyRetriever()
+    agent = Agent(retriever=retriever, long_term_memory=UnusedLongTermMemory())
+    agent.model_call = lambda _prompt: (_ for _ in ()).throw(
+        AssertionError("The model must not answer without scoped clause evidence")
+    )
+
+    response = agent.run(
+        "护理保障是否承担费用？",
+        retrieval_document_ids=["a" * 32],
+        use_long_term_memory=False,
+        require_retrieval_context=True,
+    )
+
+    assert "无法确认护理费用" in response
+    assert retriever.document_scopes == [["a" * 32]]
 
 
 def test_agent_records_model_usage_and_cost(monkeypatch):

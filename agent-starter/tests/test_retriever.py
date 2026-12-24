@@ -27,7 +27,7 @@ def test_retriever_searches_configured_collections_and_keeps_page_source(monkeyp
             created.append((collection_name, vector_size))
             self.collection_name = collection_name
 
-        def search_by_vector(self, _embedding, top_k):
+        def search_by_vector(self, _embedding, top_k, document_ids=None):
             return collections[self.collection_name][:top_k]
 
     monkeypatch.setattr(retriever_module, "VectorStore", FakeVectorStore)
@@ -74,6 +74,74 @@ def test_retriever_returns_no_fabricated_context_for_empty_collections(monkeypat
     monkeypatch.setenv("QDRANT_COLLECTIONS", "insurance_contracts")
 
     assert retriever_module.Retriever().retrieve("等待期") == []
+
+
+def test_self_policy_retrieval_only_searches_linked_contract_documents(monkeypatch):
+    calls = []
+    document_id = "a" * 32
+
+    class FakeVectorStore:
+        def __init__(self, collection_name, vector_size):
+            self.collection_name = collection_name
+
+        def search_by_vector(self, _embedding, top_k, document_ids=None):
+            calls.append((self.collection_name, document_ids))
+            return [
+                {
+                    "id": "other",
+                    "score": 1.0,
+                    "payload": {
+                        "document_id": "b" * 32,
+                        "source": "other.pdf",
+                        "text": "unrelated clause",
+                    },
+                },
+                {
+                    "id": "self",
+                    "score": 0.5,
+                    "payload": {
+                        "document_id": document_id,
+                        "source": "own-policy.pdf",
+                        "page_number": 4,
+                        "text": "本人保单条款",
+                    },
+                },
+            ]
+
+    monkeypatch.setattr(retriever_module, "VectorStore", FakeVectorStore)
+    monkeypatch.setattr(retriever_module, "get_embedding", lambda _query: [0.2])
+    monkeypatch.setenv("QDRANT_COLLECTIONS", "agent_docs,insurance_contracts")
+    monkeypatch.setenv("INSURANCE_CONTRACTS_COLLECTION", "insurance_contracts")
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "1")
+
+    results = retriever_module.Retriever().retrieve(
+        "护理保障", document_ids=[document_id]
+    )
+
+    assert calls == [("insurance_contracts", [document_id])]
+    assert results == [
+        f"Source: own-policy.pdf [document_id: {document_id}], 第 4 页\n本人保单条款"
+    ]
+
+
+def test_empty_self_policy_scope_never_searches_global_collections(monkeypatch):
+    def unexpected_embedding(_query):
+        raise AssertionError("An empty self-policy scope must not search")
+
+    monkeypatch.setenv("RAG_ENABLED", "false")
+    monkeypatch.setattr(retriever_module, "get_embedding", unexpected_embedding)
+
+    assert retriever_module.Retriever().retrieve(
+        "护理保障", document_ids=[]
+    ) == []
+
+
+def test_disabled_retriever_returns_no_self_policy_context(monkeypatch):
+    monkeypatch.setenv("RAG_ENABLED", "false")
+
+    assert retriever_module.Retriever().retrieve(
+        "护理保障", document_ids=["a" * 32]
+    ) == []
 
 
 def test_retriever_surfaces_missing_embedding_configuration(monkeypatch):

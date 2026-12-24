@@ -89,6 +89,13 @@ its existing opaque capability: Bookview validates that capability when the
 Agent calls its fixed read-only API. Unregistered clients and undeclared scopes
 fail closed.
 
+The Baoview tool context explicitly selects `BaoviewPlanner`, which owns
+Baoview-only policy schemas and deterministic target resolution for named
+members, self-reference, and family relationships. The common `Planner` remains
+service-neutral; Bookview continues through its dedicated agent path. Natural
+language determines the requested target, while FF verifies the signed
+delegation and remains authoritative for the principal and family relationship.
+
 For example, onboarding another generic read-only caller is configuration-only:
 
 ```json
@@ -318,7 +325,7 @@ curl -X POST http://localhost:8000/query/multi-agent \
 
 | | `/query` | `/query/multi-agent` |
 | --- | --- | --- |
-| Planner | Same deterministic `Planner` | Same deterministic `Planner` |
+| Planner | Common `Planner` (LLM planning with deterministic fallback) | Same common `Planner` |
 | Execution | `PlannerExecutor` runs plan steps sequentially | `MultiAgentCoordinator` runs consecutive tool steps concurrently, then aggregates results in plan order |
 | Agent roles | One agent and its tools | Same agent and tools; workers are not distinct specialist agents |
 | Best fit | Default path for regular requests and dependent step sequences | Opt-in experiment when a plan has independent tool steps that can run in parallel |
@@ -550,7 +557,8 @@ provider's current prices and adjust the profiles in
 - `src/main.py` - FastAPI health, query, SSE, and background-task endpoints
 - `src/agent.py` - RAG context, memory, provider calls, usage, and response cache
 - `src/bookview_agent.py` - stateless Bookview-only read capabilities
-- `src/planner.py` - deterministic planner and tool/agent executor
+- `src/planner.py` - service-neutral planning core and shared executor facade
+- `src/baoview_planner.py` - Baoview policy target resolver and planner adapter
 - `src/multi_agent.py` - experimental worker-message coordinator and ordered result aggregator
 - `src/task_queue.py` - in-process task queue and event subscriptions
 - `src/retriever.py`, `src/memory.py`, `src/vector_store.py` - retrieval and memory backends
@@ -561,8 +569,8 @@ provider's current prices and adjust the profiles in
 
 ## Current implementation limits
 
-The planner uses keyword heuristics, web search is a stub, and session/task
-state and the response cache are process-local. Long-term memory uses Qdrant
+The generic planner uses LLM planning with deterministic fallback, and web
+search is a stub; session/task state and the response cache are process-local. Long-term memory uses Qdrant
 when available and falls back to process memory. The safety layer validates
 inputs against a small denylist; it is not a comprehensive safety system.
 Run one Uvicorn worker with the current in-process task and memory services.

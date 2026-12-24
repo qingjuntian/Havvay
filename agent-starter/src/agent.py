@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from threading import Lock
-from typing import Optional, Callable
+from typing import Optional, Callable, List
 import hashlib
 import math
 import os
@@ -457,14 +457,40 @@ class Agent:
                 on_chunk(chunk)
         return "".join(chunks)
 
-    def run(self, prompt: str, session_id: str = "default") -> str:
+    def run(
+        self,
+        prompt: str,
+        session_id: str = "default",
+        retrieval_document_ids: Optional[List[str]] = None,
+        use_long_term_memory: bool = True,
+        require_retrieval_context: bool = False,
+    ) -> str:
         prompt = self.safety.validate(prompt)
         self.last_usage = self._empty_usage()
         history = self.memory.get(session_id)
         is_follow_up = self._is_follow_up(prompt, history)
-        long_term_ctx = self.long_term_memory.search(prompt, top_k=2)
+        long_term_ctx = (
+            self.long_term_memory.search(prompt, top_k=2)
+            if use_long_term_memory else []
+        )
         # 1. retrieve context
-        ctx = [] if is_follow_up else self.retriever.retrieve(prompt, top_k=3)
+        if is_follow_up and retrieval_document_ids is None:
+            ctx = []
+        elif retrieval_document_ids is None:
+            ctx = self.retriever.retrieve(prompt, top_k=3)
+        else:
+            ctx = self.retriever.retrieve(
+                prompt,
+                top_k=3,
+                document_ids=retrieval_document_ids,
+            )
+        if require_retrieval_context and not ctx:
+            response = (
+                "没有检索到与当前本人保单明确关联的条款文档，"
+                "因此无法确认护理费用的保障责任或理赔条件。"
+            )
+            self.memory.add(session_id, prompt, response)
+            return response
         # 2. assemble prompt
         memory_block = "\n---\n".join(long_term_ctx) if long_term_ctx else "No relevant long-term memory found."
         full = """
@@ -499,7 +525,8 @@ the documents.
             with model_call_stage("answer"):
                 response = self.model_call(full)
         self.memory.add(session_id, prompt, response)
-        self.long_term_memory.add(session_id, prompt, response)
+        if use_long_term_memory:
+            self.long_term_memory.add(session_id, prompt, response)
         return response
 
     def plan_and_execute(self, task: str, session_id: str = "default"):

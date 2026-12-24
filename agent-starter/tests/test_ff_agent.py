@@ -14,6 +14,7 @@ import src.main as main_module
 import src.tools as tools_module
 from src.agent import Agent
 from src.main import app
+from src.safety import SafetyLayer
 from src.structured_logging import ff_model_diagnostics_scope, model_call_stage
 
 
@@ -68,7 +69,11 @@ def test_ff_query_authenticates_delegation_and_forwards_it_to_read_tools(
 
     def fake_urlopen(request, timeout):
         outbound.append((request, timeout))
-        return __import__("io").BytesIO(b'{"sourceType":"structured_policy","policies":[]}')
+        return __import__("io").BytesIO(
+            b'{"sourceType":"structured_policy","memberMatch":"matched",'
+            b'"member":{"id":"member-7","name":"Lin"},'
+            b'"policies":[],"policyDocuments":[]}'
+        )
 
     monkeypatch.setattr(tools_module, "urlopen", fake_urlopen)
 
@@ -76,12 +81,13 @@ def test_ff_query_authenticates_delegation_and_forwards_it_to_read_tools(
         def __init__(self):
             self.tools = None
             self.last_usage = {"total_tokens": 9}
+            self.safety = SafetyLayer()
+            self.model_call = None
 
-        def plan_and_execute(self, prompt, session_id):
-            assert prompt == "Summarize my policy"
+        def run(self, prompt, session_id="default", **kwargs):
+            assert "Summarize my policy" in prompt
             assert session_id.startswith("baoview-")
-            self.tools._query_ff("query_policies", {"query": "policy"})
-            return SimpleNamespace(response="Policy summary.")
+            return "Policy summary."
 
     fake_agent = FakeRequestAgent()
     monkeypatch.setattr(main_module, "new_request_agent", lambda: fake_agent)
@@ -101,9 +107,11 @@ def test_ff_query_authenticates_delegation_and_forwards_it_to_read_tools(
     assert response.json()["response"] == "Policy summary."
     assert response.json()["usage"] == {"total_tokens": 9}
     request, timeout = outbound[0]
+    assert request.full_url.endswith("/api/internal/tools/query_self_policies")
     assert request.get_header("Authorization") == f"Bearer {TOOL_TOKEN}"
     assert request.get_header("X-baoview-delegation") == delegation
     assert request.get_header("X-request-id") == request_id
+    assert json.loads(request.data) == {}
     assert timeout == 15
 
 
@@ -248,6 +256,63 @@ def test_registered_future_service_uses_configured_identity_and_scope(monkeypatc
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] == request_id
     assert response.json()["response"] == "Registered service response."
+
+
+def test_baoview_integrated_query_uses_baoview_planner_adapter(monkeypatch):
+    request_id = str(uuid.uuid4())
+    tools_created = []
+    tool_calls = []
+    agent_calls = []
+
+    class PolicyTools:
+        def __init__(self, **kwargs):
+            tools_created.append(kwargs)
+
+        def query_member_policies(self, arguments):
+            tool_calls.append(arguments)
+            return json.dumps({
+                "sourceType": "structured_policy",
+                "memberMatch": "matched",
+                "member": {"id": "member-hou", "name": "侯甦丽"},
+                "policies": [{"id": "policy-hou", "name": "护理保障"}],
+                "policyDocuments": [{
+                    "documentId": "b" * 32,
+                    "policyId": "policy-hou",
+                    "policyName": "护理保障",
+                }],
+            })
+
+    class RequestAgent:
+        safety = SafetyLayer()
+        model_call = None
+        last_usage = {}
+        tools = None
+
+        def run(self, prompt, session_id="default", **kwargs):
+            agent_calls.append((prompt, session_id, kwargs))
+            return "Baoview policy answer."
+
+    agent = RequestAgent()
+    monkeypatch.setattr(main_module, "new_request_agent", lambda: agent)
+    monkeypatch.setattr(main_module, "Tools", PolicyTools)
+
+    result = main_module._run_integrated_agent_query(
+        "侯甦丽需要护理时，用哪个保单覆盖费用？",
+        "baoview-session",
+        "signed-delegation",
+        request_id,
+        "baoview",
+        "baoview",
+    )
+
+    assert tools_created == [{
+        "ff_delegation": "signed-delegation",
+        "request_id": request_id,
+    }]
+    assert tool_calls == [{"memberName": "侯甦丽", "policyType": "", "limit": 50}]
+    assert result["response"] == "Baoview policy answer."
+    assert agent_calls[0][2]["retrieval_document_ids"] == ["b" * 32]
+    assert agent_calls[0][2]["require_retrieval_context"] is True
 
 
 @pytest.mark.parametrize(

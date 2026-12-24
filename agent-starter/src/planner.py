@@ -21,41 +21,6 @@ TOOL_SCHEMAS = {
         "properties": {"query": "string"},
         "required": ["query"],
     },
-    "query_policies": {
-        "description": "查询 FF 中的结构化保单；可按被保险人、产品、公司或保单号片段筛选。",
-        "properties": {"query": "string", "limit": "integer 1-50"},
-        "required": ["query"],
-    },
-    "query_member_policies": {
-        "description": "查询某位家庭成员的具体保单清单。询问某成员有哪些保单或某险种时优先使用；memberName 只填成员姓名，不要填整句，可选提供 policyType 筛选险种。",
-        "properties": {
-            "memberName": "string",
-            "memberId": "string",
-            "policyType": "string",
-            "limit": "integer 1-50",
-        },
-        "required": ["memberName"],
-    },
-    "get_family_summary": {
-        "description": "查询家庭保单总览、缴费中保单数和年度保费。",
-        "properties": {},
-        "required": [],
-    },
-    "get_family_members": {
-        "description": "查询家庭成员的姓名、关系、当前年龄与职业类别；不返回出生日期。",
-        "properties": {},
-        "required": [],
-    },
-    "get_member_insurance_summary": {
-        "description": "按家庭成员 ID 查询该成员的保单数、年度保费和险种。",
-        "properties": {"memberId": "string"},
-        "required": ["memberId"],
-    },
-    "get_upcoming_payments": {
-        "description": "查询指定起止日期内即将到期的保费；日期必须是 YYYY-MM-DD。",
-        "properties": {"from": "string date", "to": "string date"},
-        "required": ["from", "to"],
-    },
 }
 
 
@@ -82,20 +47,35 @@ class ExecutionResult:
 class Planner:
     """Use an LLM for semantic planning with a safe deterministic fallback."""
 
-    def __init__(self, safety=None, model_call: Optional[Callable[[str], str]] = None):
+    def __init__(
+        self,
+        safety=None,
+        model_call: Optional[Callable[[str], str]] = None,
+        *,
+        tool_schemas=None,
+        planning_guidance: str = "",
+        include_current_date: bool = False,
+    ):
         self.safety = safety or SafetyLayer()
         self.model_call = model_call
+        self.tool_schemas = tool_schemas or TOOL_SCHEMAS
+        self.planning_guidance = planning_guidance
+        self.include_current_date = include_current_date
 
     def _planner_prompt(self, task: str) -> str:
-        schemas = json.dumps(TOOL_SCHEMAS, ensure_ascii=False, indent=2)
+        schemas = json.dumps(self.tool_schemas, ensure_ascii=False, indent=2)
+        current_date = (
+            f"当前日期：{date.today().isoformat()}。\n"
+            if self.include_current_date else ""
+        )
         return (
             "你是工具规划器。根据用户问题选择需要的工具和结构化参数。\n"
             "不要回答问题，不要编造数据；只输出一个有效 JSON 对象。\n"
             "格式：{\"steps\":[{\"action\":\"tool\",\"tool\":\"工具名\",\"arguments\":{},\"input\":\"原始子任务\"}]}\n"
             "若不需要工具，输出 action=respond、tool=null、arguments={}。\n"
-            "合同等待期、除外责任、理赔条件等条款问题不应交给 FF 结构化保单工具；选择 respond。\n"
+            f"{self.planning_guidance}\n"
             "只可使用下面列出的工具，并严格提供所需字段。steps 最多 4 个。\n"
-            f"当前日期：{date.today().isoformat()}。\n"
+            f"{current_date}"
             f"可用工具：\n{schemas}\n"
             f"用户问题：\n{task}"
         )
@@ -136,9 +116,9 @@ class Planner:
                 arguments = {}
                 tool = None
             elif action == "tool":
-                if tool not in TOOL_SCHEMAS:
+                if tool not in self.tool_schemas:
                     raise ValueError(f"Unsupported planned tool: {tool}")
-                schema = TOOL_SCHEMAS[tool]
+                schema = self.tool_schemas[tool]
                 missing = [name for name in schema["required"] if name not in arguments]
                 if missing:
                     raise ValueError(f"Missing arguments for {tool}: {missing}")
@@ -154,9 +134,7 @@ class Planner:
 
     @staticmethod
     def _validate_arguments(tool: str, arguments: dict) -> None:
-        string_fields = (
-            "expression", "query", "from", "to", "memberName", "memberId", "policyType"
-        )
+        string_fields = ("expression", "query")
         for name in string_fields:
             if name in arguments and (not isinstance(arguments[name], str) or len(arguments[name]) > 500):
                 raise ValueError(f"Invalid {name} argument for {tool}.")
@@ -164,103 +142,31 @@ class Planner:
             limit = arguments["limit"]
             if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
                 raise ValueError("Invalid limit argument.")
-        if tool == "get_upcoming_payments":
-            start = date.fromisoformat(arguments["from"])
-            end = date.fromisoformat(arguments["to"])
-            if end < start or (end - start).days > 366:
-                raise ValueError("Payment date range is invalid.")
-
-    @staticmethod
-    def _fallback_policy_type(clause: str) -> str:
-        policy_types = (
-            "重大疾病保险", "重大疾病险", "重疾保险", "重疾险",
-            "住院医疗险", "医疗保险", "医疗险", "定期寿险",
-            "终身寿险", "寿险", "意外险", "年金险", "护理险", "防癌险",
-        )
-        return next((value for value in policy_types if value in clause), "")
-
-    @classmethod
-    def _fallback_member_policy_arguments(cls, clause: str) -> Optional[dict]:
-        text = re.sub(
-            r"^(?:(?:请问|麻烦|请|帮我|查询|查一下|查|列出|告诉我|看看)\s*)+",
-            "",
-            clause.strip(),
-        ).rstrip("？?。！!")
-        policy_type = cls._fallback_policy_type(text)
-        question_markers = (
-            "名下有哪些", "名下有什么", "买了哪些", "买了什么", "有哪些",
-            "有哪几份", "有哪几种", "有什么", "有几份", "是否有", "有无",
-        )
-        markers = [
-            (text.find(marker), marker)
-            for marker in question_markers
-            if text.find(marker) >= 0
-        ]
-        policy_list_position = text.find("的保单")
-        first_question_marker = min(markers, key=lambda match: match[0]) if markers else None
-        if policy_list_position > 0 and (
-            first_question_marker is None or policy_list_position < first_question_marker[0]
-        ):
-            member_name = text[:policy_list_position].strip(" ，,：:")
-            if policy_type and member_name.endswith(policy_type):
-                return None
-        elif not first_question_marker:
-            return None
-        else:
-            marker_position, _marker = first_question_marker
-            type_position = text.find(policy_type) if policy_type else -1
-            if type_position >= 0 and type_position < marker_position:
-                member_name = text[:type_position].strip(" ，,：:")
-                if member_name.endswith("的"):
-                    member_name = member_name[:-1].strip()
-            else:
-                member_name = text[:marker_position].strip(" ，,：:")
-                if member_name.endswith("名下"):
-                    member_name = member_name[:-2].strip()
-        if not member_name or len(member_name) > 60:
-            return None
-        return {"memberName": member_name, "policyType": policy_type, "limit": 50}
 
     def _fallback_plan(self, task: str) -> List[PlanStep]:
-        clauses = [clause.strip() for clause in re.split(r"\s*,?\s+(?:and then|then)\s+|\n+", task, flags=re.IGNORECASE) if clause.strip()]
+        clauses = [
+            clause.strip()
+            for clause in re.split(
+                r"\s*,?\s+(?:and then|then)\s+|\n+",
+                task,
+                flags=re.IGNORECASE,
+            )
+            if clause.strip()
+        ]
         steps = []
         for index, clause in enumerate(clauses, start=1):
             normalized = clause.lower()
-            member_policy_arguments = self._fallback_member_policy_arguments(clause)
-            if member_policy_arguments:
-                steps.append(PlanStep(
-                    f"step-{index}", "tool", clause,
-                    "query_member_policies", member_policy_arguments,
-                ))
-            elif self._fallback_policy_type(clause) and any(
-                marker in clause for marker in ("有哪些", "有什么", "有哪几份", "有哪几种")
-            ):
-                steps.append(PlanStep(
-                    f"step-{index}", "tool", clause, "query_policies",
-                    {"query": self._fallback_policy_type(clause), "limit": 50},
-                ))
-            elif "calculate" in normalized:
+            if "calculate" in normalized:
                 expression = clause.lower().split("calculate", 1)[-1].strip()
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "calc", {"expression": expression}))
-            elif any(term in normalized for term in ("下个月", "待缴", "缴费提醒", "upcoming payment", "next month")):
-                start = date.today().replace(day=1)
-                if start.month == 12:
-                    start = date(start.year + 1, 1, 1)
-                else:
-                    start = date(start.year, start.month + 1, 1)
-                if start.month == 12:
-                    end = date(start.year + 1, 1, 1)
-                else:
-                    end = date(start.year, start.month + 1, 1)
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "get_upcoming_payments", {
-                    "from": start.isoformat(), "to": date.fromordinal(end.toordinal() - 1).isoformat()
-                }))
-            elif any(term in normalized for term in ("家庭保单", "保险概览", "保障概览", "family policy", "insurance summary")):
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "get_family_summary", {}))
-            elif any(term in normalized for term in ("保单", "被保险人", "受益人", "policy", "insured", "beneficiary")):
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "query_policies", {"query": clause, "limit": 50}))
+                steps.append(PlanStep(
+                    f"step-{index}", "tool", clause, "calc",
+                    {"expression": expression},
+                ))
             elif any(term in normalized for term in ("search", "look up", "find online", "web")):
-                steps.append(PlanStep(f"step-{index}", "tool", clause, "search_web", {"query": clause}))
+                steps.append(PlanStep(
+                    f"step-{index}", "tool", clause, "search_web",
+                    {"query": clause},
+                ))
             else:
                 steps.append(PlanStep(f"step-{index}", "respond", clause))
         return steps
@@ -278,14 +184,47 @@ class Planner:
 class Executor:
     """Execute planner steps through the existing agent tool/model boundary."""
 
-    def __init__(self, agent, tools=None, safety=None):
+    def __init__(
+        self,
+        agent,
+        tools=None,
+        safety=None,
+        clause_evidence_detector=None,
+    ):
         self.agent = agent
         self.tools = tools or agent.tools
         self.safety = safety or agent.safety
+        self.clause_evidence_detector = clause_evidence_detector
 
     def execute(self, steps: List[PlanStep], session_id: str = "default", user_task: str = None) -> ExecutionResult:
         if not steps:
             raise ValueError("Plan must contain at least one step.")
+        if len(steps) == 1 and steps[0].action == "clarify":
+            return ExecutionResult(response=steps[0].input, steps=list(steps))
+        has_self_policy_query = any(
+            step.action == "tool" and step.tool == "query_self_policies"
+            for step in steps
+        )
+        has_named_policy_query = any(
+            step.action == "tool" and step.tool == "query_member_policies"
+            for step in steps
+        )
+        has_related_policy_query = any(
+            step.action == "tool" and step.tool == "query_related_member_policies"
+            for step in steps
+        )
+        has_targeted_policy_query = (
+            has_self_policy_query
+            or has_named_policy_query
+            or has_related_policy_query
+        )
+        if has_targeted_policy_query and (
+            len(steps) != 1 or steps[0].action != "tool"
+        ):
+            return ExecutionResult(
+                response="无法安全确认目标成员的保单信息；请稍后重试。",
+                steps=list(steps),
+            )
 
         outputs = []
         for step in steps:
@@ -317,11 +256,17 @@ class Executor:
                 if memory is not None:
                     memory.add(session_id, validated_input, output)
                 long_term_memory = getattr(self.agent, "long_term_memory", None)
-                if long_term_memory is not None:
+                if long_term_memory is not None and step.tool not in {
+                    "query_self_policies",
+                    "query_member_policies",
+                    "query_related_member_policies",
+                }:
                     long_term_memory.add(session_id, validated_input, output)
 
         structured_policy_tools = {
-            "query_policies", "query_member_policies", "get_family_summary", "get_family_members",
+            "query_policies", "query_member_policies", "query_self_policies",
+            "query_related_member_policies",
+            "get_family_summary", "get_family_members",
             "get_member_insurance_summary", "get_upcoming_payments"
         }
         has_structured_policy_output = any(
@@ -334,6 +279,113 @@ class Executor:
             if has_final_response_step
             else outputs[0] if len(outputs) == 1 else "\n\n".join(outputs)
         )
+        targeted_policy_payload = None
+        retrieval_document_ids = None
+        requires_clause_context = bool(
+            self.clause_evidence_detector
+            and self.clause_evidence_detector(user_task or steps[0].input)
+        )
+        if has_targeted_policy_query:
+            try:
+                targeted_policy_payload = json.loads(outputs[0])
+            except (TypeError, json.JSONDecodeError):
+                targeted_policy_payload = None
+            if (
+                not isinstance(targeted_policy_payload, dict)
+                or targeted_policy_payload.get("sourceType") != "structured_policy"
+            ):
+                return ExecutionResult(
+                    response="暂时无法安全查询目标成员的保单；请稍后重试。",
+                    steps=list(steps),
+                    outputs=outputs,
+                )
+            member_match = targeted_policy_payload.get("memberMatch")
+            if has_self_policy_query:
+                valid_matches = {"matched"}
+            elif has_named_policy_query:
+                valid_matches = {"matched", "policy_name_only"}
+            else:
+                valid_matches = {"matched"}
+            if member_match not in valid_matches:
+                if has_self_policy_query and member_match == "ambiguous":
+                    message = (
+                        "当前登录身份无法唯一匹配到家庭成员，因此没有查询或展示任何成员保单。"
+                        "请先完成身份关联，或明确说明要查询哪位成员。"
+                    )
+                elif has_self_policy_query and member_match in {
+                    "linked", "not_found", "unmatched",
+                }:
+                    message = (
+                        "当前登录身份尚未可靠匹配到家庭成员，因此无法安全查询本人保单。"
+                        "请先完成身份关联。"
+                    )
+                else:
+                    message = None
+                messages = {
+                    "ambiguous": (
+                        "关系称谓或姓名匹配到多个家庭成员，未查询任何人的保单。"
+                        "请明确说明要查询成员的姓名。"
+                    ),
+                    "linked": "当前登录身份尚未唯一关联到家庭成员，因此无法安全查询本人保单。请先完成身份关联。",
+                    "not_found": (
+                        "没有找到与用户指定目标对应的家庭成员或保单，"
+                        "未改查当前登录用户或其他成员。请核对姓名或关系称谓。"
+                    ),
+                    "unmatched": "当前登录身份尚未匹配到家庭成员，因此无法安全查询本人保单。请先完成身份关联。",
+                }
+                return ExecutionResult(
+                    response=message or messages.get(
+                        str(member_match),
+                        "无法安全确认目标成员的保单；请先明确目标或完成身份关联。",
+                    ),
+                    steps=list(steps),
+                    outputs=outputs,
+                )
+            if not isinstance(targeted_policy_payload.get("policies"), list):
+                return ExecutionResult(
+                    response="暂时无法安全核实目标成员的保单；请稍后重试。",
+                    steps=list(steps),
+                    outputs=outputs,
+                )
+            if member_match == "matched" and (
+                not isinstance(targeted_policy_payload.get("member"), dict)
+                or not targeted_policy_payload["member"].get("id")
+            ):
+                return ExecutionResult(
+                    response="暂时无法安全核实目标成员的保单；请稍后重试。",
+                    steps=list(steps),
+                    outputs=outputs,
+                )
+            policy_ids = {
+                str(policy.get("id") or "")
+                for policy in targeted_policy_payload["policies"]
+                if isinstance(policy, dict) and policy.get("id")
+            }
+            policy_documents = targeted_policy_payload.get("policyDocuments")
+            if not isinstance(policy_documents, list):
+                policy_documents = []
+            retrieval_document_ids = list(dict.fromkeys(
+                str(document.get("documentId"))
+                for document in policy_documents
+                if isinstance(document, dict)
+                and document.get("policyId") in policy_ids
+                and re.fullmatch(
+                    r"[0-9a-f]{32}",
+                    str(document.get("documentId") or ""),
+                )
+            ))
+            if requires_clause_context and not retrieval_document_ids:
+                target_label = "本人" if has_self_policy_query else "目标成员"
+                response = (
+                    f"当前没有与{target_label}保单关联且已索引的条款文档，"
+                    "因此无法确认哪份保单承担护理费用或相关给付条件。"
+                )
+                outputs.append(response)
+                return ExecutionResult(
+                    response=response,
+                    steps=list(steps),
+                    outputs=outputs,
+                )
         if has_structured_policy_output and not has_final_response_step:
             structured_outputs = "\n\n".join(
                 f"Step {index + 1} ({step.tool}):\n{outputs[index]}"
@@ -342,14 +394,28 @@ class Executor:
             )
             summary_prompt = (
                 f"用户问题：{user_task or steps[0].input}\n\n"
-                f"以下是 FF 查询到的结构化家庭与保单数据（仅可据此回答）：\n{structured_outputs}\n\n"
+                f"以下是 FF 查询到的结构化家庭与保单数据：\n{structured_outputs}\n\n"
                 "请用自然、简洁的中文直接回答用户，不要输出 JSON 或工具数据。"
-                "指出匹配的保单及其已有保障信息；数据没有给出额度、责任或理赔条件时，明确说明无法从现有资料确认，不得推测或编造；"
-                "若成员查询结果为 ambiguous，先请用户选择成员；若无匹配保单，准确说明查询条件和结果，不要把成员未找到说成没有该险种；"
+                "结构化数据只用于确认本次查询目标与保单；涉及护理、疾病或医疗费用保障时，只能结合服务端检索到且明确关联到目标保单的条款证据，不能把其他文档作为目标成员的合同证据。"
+                "若没有关联文档或检索不到条款，明确说明无法确认。"
+                "没有可对应条款时明确说明无法确认，不得从险种名称推断承保或理赔；数据没有给出额度、责任或理赔条件时，不得推测或编造；"
+                "本人查询结果为 ambiguous、unmatched、linked 或 not_found 时，不得改用模型猜测的姓名/memberId 查询或透露其他成员的保单；请用户明确成员或说明当前登录身份无法唯一匹配；"
+                "若明确成员查询结果为 ambiguous，先请用户选择成员；若无匹配保单，准确说明查询条件和结果，不要把成员未找到说成没有该险种；"
                 "若 memberMatch 为 policy_name_only，保单按被保险人姓名匹配但没有成员档案，仍应依据返回的保单清单回答；"
                 "涉及具体理赔资格时提醒以正式合同和保险公司核实为准。"
             )
-            response = self.agent.run(summary_prompt, session_id=session_id)
+            if has_targeted_policy_query:
+                response = self.agent.run(
+                    summary_prompt,
+                    session_id=session_id,
+                    retrieval_document_ids=(
+                        retrieval_document_ids if requires_clause_context else []
+                    ),
+                    use_long_term_memory=False,
+                    require_retrieval_context=requires_clause_context,
+                )
+            else:
+                response = self.agent.run(summary_prompt, session_id=session_id)
             outputs.append(response)
         return ExecutionResult(response=response, steps=list(steps), outputs=outputs)
 
@@ -362,6 +428,10 @@ class Executor:
             return self.tools.query_policies(step.arguments)
         if step.tool == "query_member_policies":
             return self.tools.query_member_policies(step.arguments)
+        if step.tool == "query_self_policies":
+            return self.tools.query_self_policies(step.arguments)
+        if step.tool == "query_related_member_policies":
+            return self.tools.query_related_member_policies(step.arguments)
         if step.tool == "get_family_summary":
             return self.tools.get_family_summary(step.arguments)
         if step.tool == "get_family_members":

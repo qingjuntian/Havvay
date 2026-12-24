@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, validator
 from starlette.concurrency import run_in_threadpool
 from .agent import Agent
+from .baoview_planner import BaoviewPlannerExecutor
 from .bookview_agent import BookviewAgentError, run_bookview_query
 from .graph_workflow import build_graph, default_checkpointer, describe_pending
 from .planner import Executor, Planner
@@ -255,7 +256,13 @@ def _run_integrated_agent_query(
         else Tools()
     )
     with ff_model_diagnostics_scope(request_id, service_id=service_id):
-        if hasattr(request_agent, "plan_and_execute"):
+        if tool_context == "baoview":
+            result = BaoviewPlannerExecutor(request_agent).run(
+                prompt,
+                session_id=session_id,
+            )
+            answer = result.response
+        elif hasattr(request_agent, "plan_and_execute"):
             result = request_agent.plan_and_execute(prompt, session_id)
             answer = result.response
         else:

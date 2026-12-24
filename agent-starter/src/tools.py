@@ -113,7 +113,28 @@ class Tools:
         return self._query_ff("get_member_insurance_summary", arguments)
 
     def query_member_policies(self, arguments) -> str:
-        return self._query_ff("query_member_policies", arguments)
+        if not isinstance(arguments, dict):
+            arguments = {}
+        payload = {
+            key: arguments[key]
+            for key in ("memberName", "policyType", "limit")
+            if key in arguments
+        }
+        return self._query_ff("query_member_policies", payload)
+
+    def query_self_policies(self, _arguments) -> str:
+        return self._query_ff("query_self_policies", {})
+
+    def query_related_member_policies(self, arguments) -> str:
+        if not isinstance(arguments, dict):
+            arguments = {}
+        relationship = arguments.get("relationship")
+        if relationship not in {"配偶", "子女", "父母"}:
+            return "Baoview policy tool is unavailable: invalid family relationship."
+        return self._query_ff(
+            "query_related_member_policies",
+            {"relationship": relationship},
+        )
 
     def get_upcoming_payments(self, arguments) -> str:
         if not isinstance(arguments, dict):

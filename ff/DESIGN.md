@@ -32,7 +32,7 @@ flowchart LR
 | agent-starter | Planner/Executor、合同检索、模型调用及回答 | 仅接受登记服务；通过带 request-bound 委托的 Baoview 内部工具 API 查询结构化数据，不连 SQLite |
 | SQLite | 保存 FF 业务数据、条款元数据/提取文本和旧本机合同索引 | 数据库及 `data/policy-documents/` 原件目录应放在群晖持久化存储中并纳入备份 |
 
-Baoview 当前是单进程 Python `ThreadingHTTPServer` 服务，业务模块包括 `policy_store.py`、`member_store.py`、`document_store.py` 和旧版 `rag_index.py`。条款 PDF 由 Baoview 提取一次并归档，随后按页文本和元数据经服务令牌保护的标准入库接口发送给 Agent；Agent 使用共享 embedding 配置，将脱敏后的文本块写入配置的保险条款 collection。保单与条款文档通过多对多关联表连接；保单详情支持上传新条款或关联条款库中的已有文档，解除关联不会删除原件。
+Baoview 当前是单进程 Python `ThreadingHTTPServer` 服务，业务模块包括 `src/policy_store.py`、`src/member_store.py`、`src/document_store.py` 和旧版 `src/rag_index.py`。条款 PDF 由 Baoview 提取一次并归档，随后按页文本和元数据经服务令牌保护的标准入库接口发送给 Agent；Agent 使用共享 embedding 配置，将脱敏后的文本块写入配置的保险条款 collection。保单与条款文档通过多对多关联表连接；保单详情支持上传新条款或关联条款库中的已有文档，解除关联不会删除原件。
 
 ## 2. 登录与退出流程
 
@@ -115,7 +115,7 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 
 ### 主业务数据库
 
-文件：`data/.ff-policies.sqlite3`。`policy_store.py` 和 `member_store.py` 共用此文件，初始化时分别创建表。生产部署应将容器内 `/app/data` 映射到持久化卷；Docker 镜像只创建目录，不会自动保证容器重建后数据仍存在。
+文件：`data/.ff-policies.sqlite3`。`src/policy_store.py` 和 `src/member_store.py` 共用此文件，初始化时分别创建表。生产部署应将容器内 `/app/data` 映射到持久化卷；Docker 镜像只创建目录，不会自动保证容器重建后数据仍存在。
 
 | 表 | 主键 | JSON 主数据 | 查询投影列 | 索引 |
 | --- | --- | --- | --- | --- |
@@ -132,7 +132,7 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 
 保单对象采用 camelCase API 字段，包括 `policyNumber`、`insuredMemberId`、保障/缴费字段及时间戳；成员对象包括可选 `email`、`role`、`birthDate`、`occupationCategory`、`isPrimary` 等字段。JSON `data` 与查询投影列在事务中同步更新。邮箱用于首次关联并必须唯一；稳定授权键是 OIDC `issuer + sub` 到成员 ID 的映射。首次唯一姓名匹配仅用于建立绑定，绑定之后不再依赖姓名。成员档案中的历史 `relationship` 字段继续存储，但当前 UI 不再显示或编辑该字段。旧 `auth_users` 角色只在一次性迁移中读取，运行时授权以成员记录为准。
 
-现金价值由 `cash_value_store.py` 管理，单一记录表按估值日期保存保底现金价值；金额由 Python `Decimal` 校验后以两位小数十进制文本存储，不参与浮点运算。首次访问旧数据库时会迁移每份保单、币种和目标日期对应的最新已确认保证值，目标日期转为估值日期，并保留来源、文档、备注和创建信息；未确认、非保证及纯退保金额不迁入。迁移事务完成后删除旧投影表，同时移除现金价值状态字段及旧记录中的退保价值列。现金价值记录可在保单现金价值页后续编辑，也可从两列 CSV（`年度,现金价值`）导入；年度按当年 12 月 31 日作为估值日期，币种使用页面当前筛选值，同保单、币种和日期的记录会覆盖金额，导入在单个数据库事务中完成。当前不存在家庭现金价值资产汇总。
+现金价值由 `src/cash_value_store.py` 管理，单一记录表按估值日期保存保底现金价值；金额由 Python `Decimal` 校验后以两位小数十进制文本存储，不参与浮点运算。首次访问旧数据库时会迁移每份保单、币种和目标日期对应的最新已确认保证值，目标日期转为估值日期，并保留来源、文档、备注和创建信息；未确认、非保证及纯退保金额不迁入。迁移事务完成后删除旧投影表，同时移除现金价值状态字段及旧记录中的退保价值列。现金价值记录可在保单现金价值页后续编辑，也可从两列 CSV（`年度,现金价值`）导入；年度按当年 12 月 31 日作为估值日期，币种使用页面当前筛选值，同保单、币种和日期的记录会覆盖金额，导入在单个数据库事务中完成。当前不存在家庭现金价值资产汇总。
 
 当前使用的现金价值 API：`GET/POST /api/policies/{id}/cash-values`、`POST /api/policies/{id}/cash-values/import`、`PATCH /api/cash-value-records/{id}`。旧版投影 API 已删除。登录家庭成员可读取；新增、修改和导入操作要求管理员权限。现有架构是家庭级共享数据授权，没有逐保单用户所有权或通用审计日志；现金价值记录保留创建人及创建/更新时间，不提供删除实际记录的 API。
 
@@ -142,7 +142,7 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 
 ### 旧版本机合同索引
 
-文件：`data/.ff-rag-index.sqlite3`，由 `rag_index.py` 管理，包含 `documents` 与 `chunks` 表，保留文件哈希、页码、文本片段和向量数据。README 已说明当前聊天使用 Agent 的知识库；这个 FF 本机索引属于旧版独立功能，不会自动同步或参与当前聊天检索。删除或迁移前应先确认没有其他使用方。
+文件：`data/.ff-rag-index.sqlite3`，由 `src/rag_index.py` 管理，包含 `documents` 与 `chunks` 表，保留文件哈希、页码、文本片段和向量数据。README 已说明当前聊天使用 Agent 的知识库；这个 FF 本机索引属于旧版独立功能，不会自动同步或参与当前聊天检索。删除或迁移前应先确认没有其他使用方。
 
 ### 迁移、备份与保护
 
