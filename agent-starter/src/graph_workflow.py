@@ -113,9 +113,17 @@ def build_graph(
         tool = state.get("tool") or "search_web"
         try:
             if tool == "calc":
-                output = run_tool(tool, lambda: tools.calc(state["prompt"]))
+                output = run_tool(
+                    tool,
+                    lambda: tools.calc(state["prompt"]),
+                    arguments={"prompt": state["prompt"]},
+                )
             else:
-                output = run_tool(tool, lambda: tools.search_web(state["prompt"]))
+                output = run_tool(
+                    tool,
+                    lambda: tools.search_web(state["prompt"]),
+                    arguments={"query": state["prompt"]},
+                )
         except Exception as exc:
             return {
                 "error": f"tool '{tool}' failed: {exc}",

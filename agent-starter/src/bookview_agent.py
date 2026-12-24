@@ -18,7 +18,15 @@ from .bookagent_skills import (
     skill_instruction_message,
 )
 from .model_provider import resolve_model_provider
-from .structured_logging import call_model, event, record_tool_result
+from .structured_logging import (
+    call_model,
+    development_payload_logging_enabled,
+    event,
+    model_call_stage,
+    record_tool_result,
+    record_tool_started,
+    sanitize_log_payload,
+)
 
 
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}")
@@ -609,14 +617,12 @@ def _present_agent_response(response: str | None) -> str:
 
 
 def _development_model_payload_logging() -> bool:
-    return os.getenv(
-        "AGENT_ENVIRONMENT", os.getenv("ENV", "development")
-    ).strip().lower() == "development"
+    return development_payload_logging_enabled()
 
 
 def _diagnostic_json_value(value):
     try:
-        return json.loads(
+        normalized = json.loads(
             json.dumps(
                 value,
                 ensure_ascii=False,
@@ -625,6 +631,7 @@ def _diagnostic_json_value(value):
         )
     except (TypeError, ValueError):
         return {"type": type(value).__name__}
+    return sanitize_log_payload(normalized)
 
 
 def _completion_field(value, name, default=None):
@@ -697,19 +704,20 @@ def _call_bookview_model(
     )
     started = time.perf_counter()
     try:
-        completion = call_model(
-            provider,
-            model,
-            messages,
-            lambda: client.chat.completions.create(
-                model=model,
-                messages=messages,
-                **({"tools": tools} if tools is not None else {}),
-                **({"tool_choice": tool_choice} if tool_choice is not None else {}),
-                max_tokens=max_tokens,
-                temperature=temperature,
-            ),
-        )
+        with model_call_stage(stage):
+            completion = call_model(
+                provider,
+                model,
+                messages,
+                lambda: client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    **({"tools": tools} if tools is not None else {}),
+                    **({"tool_choice": tool_choice} if tool_choice is not None else {}),
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                ),
+            )
     except Exception as exc:
         event(
             logging.ERROR,
@@ -1088,6 +1096,8 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
         for call_id, capability, raw_arguments in tool_calls:
             total_tool_calls += 1
             tool_started = time.perf_counter()
+            tool_arguments = {"raw_arguments": raw_arguments}
+            record_tool_started(capability, tool_arguments)
             if capability == "load_skill":
                 try:
                     skill_arguments = json.loads(raw_arguments or "{}")
@@ -1101,6 +1111,7 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
                 ):
                     tool_result = skill_loader.load_dynamic(None)
                 else:
+                    tool_arguments = skill_arguments
                     tool_result = skill_loader.load_dynamic(
                         skill_arguments["skill_name"]
                     )
@@ -1110,6 +1121,7 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
                 except BookviewAgentError:
                     tool_result = {"error": "Unsupported or invalid read request."}
                 else:
+                    tool_arguments = arguments
                     category = arguments.get("category") if capability == "search_catalog" else None
                     if (
                         capability == "search_catalog"
@@ -1164,6 +1176,7 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
                             record_tool_result(
                                 capability, {"error": "dependency_error"},
                                 round((time.perf_counter() - tool_started) * 1000, 2),
+                                arguments=tool_arguments,
                             )
                             raise
                         remaining = max(0, _MAX_BOOK_RESULTS - total_book_results)
@@ -1202,6 +1215,7 @@ def run_bookview_query(prompt: str, request_id: str, delegation: str) -> dict:
                 capability,
                 tool_result,
                 round((time.perf_counter() - tool_started) * 1000, 2),
+                arguments=tool_arguments,
             )
 
             assistant_calls.append(

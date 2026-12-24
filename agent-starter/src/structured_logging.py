@@ -21,6 +21,7 @@ _model_stage_context = contextvars.ContextVar("agent_model_stage", default="answ
 _TOOL_NAMES = frozenset({
     "calc",
     "search_web",
+    "query_self_policies",
     "query_policies",
     "query_member_policies",
     "get_family_summary",
@@ -37,6 +38,105 @@ _TOOL_NAMES = frozenset({
 logger = logging.getLogger("agent_starter")
 _configured = False
 _configuration_lock = threading.Lock()
+_PAYLOAD_FIELD_NAMES = frozenset({
+    "arguments",
+    "content",
+    "input",
+    "messages",
+    "model_input",
+    "model_output",
+    "output",
+    "prompt",
+    "query",
+    "refusal",
+    "result",
+    "tool_calls",
+    "tool_input",
+    "tool_output",
+    "tool_choice",
+    "tools",
+})
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(\b(?:api[_\s-]?key|access[_\s-]?token|refresh[_\s-]?token|token|secret|"
+    r"password|passwd|authorization|credential|delegation)\b"
+    r"(?:\s*[:=]\s*|\s+(?:is|are)\s+)[\"']?)"
+    r"([^\s,\"'&}]+)"
+)
+_BEARER_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_KNOWN_CREDENTIAL_FORMATS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"),
+    re.compile(r"\bAKIA[A-Z0-9]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+)
+
+
+def development_payload_logging_enabled():
+    return os.getenv("AGENT_ENVIRONMENT") == "development"
+
+
+def _known_credential_values():
+    return sorted(
+        {
+            value
+            for name, value in os.environ.items()
+            if any(part in name.lower().replace("-", "_") for part in (
+                "api_key", "token", "secret", "password", "credential", "authorization"
+            ))
+            and len(value) >= 4
+        },
+        key=len,
+        reverse=True,
+    )
+
+
+def _is_sensitive_key(key):
+    normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+    if normalized in {"tokens", "secrets", "passwords", "credentials"}:
+        return True
+    return any(
+        part in normalized
+        for part in (
+            "apikey",
+            "secret",
+            "password",
+            "passwd",
+            "authorization",
+            "credential",
+            "delegation",
+        )
+    ) or normalized == "token" or normalized.endswith("token")
+
+
+def _redact_text(value):
+    text = value
+    for credential in _known_credential_values():
+        text = text.replace(credential, "[REDACTED]")
+    text = _BEARER_CREDENTIAL.sub("Bearer [REDACTED]", text)
+    text = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", text)
+    for pattern in _KNOWN_CREDENTIAL_FORMATS:
+        text = pattern.sub("[REDACTED]", text)
+    return text
+
+
+def sanitize_log_payload(value):
+    """Return a JSON-safe diagnostic payload with credential values removed."""
+    if isinstance(value, dict):
+        return {
+            str(key): "[REDACTED]" if _is_sensitive_key(key)
+            else sanitize_log_payload(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize_log_payload(item) for item in value]
+    if isinstance(value, bytes):
+        return _redact_text(value.decode("utf-8", errors="replace"))
+    if isinstance(value, str):
+        return _redact_text(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _redact_text(str(value))
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -50,7 +150,7 @@ class JsonLogFormatter(logging.Formatter):
             ).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "level": record.levelname,
             "service": "agent",
-            "environment": os.getenv("AGENT_ENVIRONMENT", os.getenv("ENV", "development")),
+            "environment": os.getenv("AGENT_ENVIRONMENT", "unknown"),
             "event": getattr(record, "event", "application.log"),
             "message": record.getMessage(),
         }
@@ -78,10 +178,107 @@ def configure_logging():
 
 
 def event(level, name, message, **fields):
+    fields = sanitize_log_payload(fields)
+    if not development_payload_logging_enabled():
+        fields = {
+            key: value
+            for key, value in fields.items()
+            if key.lower().replace("-", "_") not in _PAYLOAD_FIELD_NAMES
+        }
     correlation_id = request_id_context.get()
     if correlation_id and "request_id" not in fields:
         fields["request_id"] = correlation_id
-    logger.log(level, message, extra={"event": name, "fields": fields})
+    logger.log(level, _redact_text(str(message)), extra={"event": name, "fields": fields})
+
+
+def record_plan(steps, fallback_reason=None):
+    sources = sorted({getattr(step, "source", "unavailable") for step in steps})
+    event(
+        logging.INFO,
+        "agent.plan.completed",
+        "Agent plan selected",
+        status="planned",
+        step_count=len(steps),
+        planning_sources=sources,
+        fallback_reason=fallback_reason,
+    )
+    for step in steps:
+        tool = getattr(step, "tool", None)
+        fields = {
+            "step_id": getattr(step, "id", None),
+            "action": getattr(step, "action", None),
+            "tool_name": _safe_tool_name(tool) if tool else None,
+            "source": getattr(step, "source", "unavailable"),
+            "reason": _step_reason(step),
+            "status": "planned",
+            "input_chars": len(str(getattr(step, "input", ""))),
+        }
+        fields["reason_available"] = bool(getattr(step, "reason", None))
+        arguments = getattr(step, "arguments", {})
+        fields["arguments_chars"] = len(
+            json.dumps(arguments, ensure_ascii=False, default=str)
+        )
+        if development_payload_logging_enabled():
+            fields["input"] = sanitize_log_payload(getattr(step, "input", ""))
+            fields["arguments"] = sanitize_log_payload(arguments)
+        event(logging.INFO, "agent.plan.step", "Agent plan step selected", **fields)
+
+
+def record_step_started(step):
+    fields = _step_fields(step)
+    fields["status"] = "started"
+    if development_payload_logging_enabled():
+        fields["input"] = sanitize_log_payload(getattr(step, "input", ""))
+        fields["arguments"] = sanitize_log_payload(getattr(step, "arguments", {}))
+    event(logging.INFO, "agent.step.started", "Agent step started", **fields)
+
+
+def record_step_completed(step, status, duration_ms, output=None, error_type=None):
+    fields = _step_fields(step)
+    fields.update(status=status, duration_ms=duration_ms)
+    if error_type:
+        fields["error_type"] = error_type
+    if output is not None:
+        fields["output_chars"] = _payload_chars(output)
+        if development_payload_logging_enabled():
+            fields["output"] = sanitize_log_payload(output)
+    event(
+        logging.INFO if status == "succeeded" else logging.ERROR,
+        "agent.step.completed" if status == "succeeded" else "agent.step.failed",
+        "Agent step completed" if status == "succeeded" else "Agent step failed",
+        **fields,
+    )
+
+
+def _step_fields(step):
+    tool = getattr(step, "tool", None)
+    reason = getattr(step, "reason", None)
+    return {
+        "step_id": getattr(step, "id", None),
+        "action": getattr(step, "action", None),
+        "tool_name": _safe_tool_name(tool) if tool else None,
+        "source": getattr(step, "source", "unavailable"),
+        "reason": _step_reason(step),
+        "reason_available": bool(reason),
+    }
+
+
+def _step_reason(step):
+    reason = getattr(step, "reason", None)
+    if not reason:
+        return "unavailable"
+    source = getattr(step, "source", None)
+    if source == "fallback_rule" and isinstance(reason, str) and re.fullmatch(
+        r"(?:matched_rule:[a-z_]+|no_fallback_rule_matched)", reason
+    ):
+        return reason
+    return sanitize_log_payload(reason) if development_payload_logging_enabled() else "available"
+
+
+def _payload_chars(value):
+    if isinstance(value, str):
+        return len(value)
+    return len(json.dumps(value, ensure_ascii=False, default=str))
 
 
 class _RequestMetrics:
@@ -107,7 +304,9 @@ def query_scope(correlation_id, operation, query=None):
     outcome = {"status": "completed"}
     fields = {"operation": operation}
     if query is not None:
-        fields["query"] = query
+        fields["query_chars"] = _payload_chars(query)
+        if development_payload_logging_enabled():
+            fields["query"] = sanitize_log_payload(query)
     event(logging.INFO, "agent.query.started", "Agent query started", **fields)
     try:
         yield outcome
@@ -181,9 +380,7 @@ def begin_ff_model_call(provider, model):
 def log_ff_model_input(call, normalized_input):
     if call is None:
         return
-    development = os.getenv(
-        "AGENT_ENVIRONMENT", os.getenv("ENV", "development")
-    ).strip().lower() == "development"
+    development = development_payload_logging_enabled()
     fields = {
         key: call[key]
         for key in ("request_id", "model_call_index", "stage", "provider", "model")
@@ -195,7 +392,7 @@ def log_ff_model_input(call, normalized_input):
     )
     fields["status"] = "started"
     if development:
-        fields["input"] = normalized_input
+        fields["input"] = sanitize_log_payload(normalized_input)
     service_id = call["service_id"]
     event(
         logging.INFO,
@@ -252,9 +449,7 @@ def complete_ff_model_call(
     input_rate, output_rate, estimated_cost = _ff_model_cost(
         call["provider"], prompt_tokens, completion_tokens
     )
-    development = os.getenv(
-        "AGENT_ENVIRONMENT", os.getenv("ENV", "development")
-    ).strip().lower() == "development"
+    development = development_payload_logging_enabled()
     response_text = response if isinstance(response, str) else ""
     fields = {
         key: call[key]
@@ -277,8 +472,8 @@ def complete_ff_model_call(
         cost_status="estimated" if estimated_cost is not None else "unknown",
     )
     if development:
-        fields["output"] = response
-        fields["refusal"] = refusal
+        fields["output"] = sanitize_log_payload(response)
+        fields["refusal"] = sanitize_log_payload(refusal)
     service_id = call["service_id"]
     event(
         logging.INFO,
@@ -332,7 +527,7 @@ def _safe_tool_name(name):
     return name if isinstance(name, str) and name in _TOOL_NAMES else "unknown"
 
 
-def _record_tool_result(name, result, duration_ms, metrics, index):
+def _record_tool_result(name, result, duration_ms, metrics, index, arguments=None):
     name = _safe_tool_name(name)
     succeeded = _result_succeeded(result)
     status = "succeeded" if succeeded else "failed"
@@ -342,12 +537,25 @@ def _record_tool_result(name, result, duration_ms, metrics, index):
             metrics.tools[index - 1] = record
     result_size = _result_size(result)
     result_count = _result_count(result)
+    fields = {
+        "tool_name": name,
+        "sequence_index": index,
+        "status": status,
+        "duration_ms": duration_ms,
+        "result_size": result_size,
+        "result_count": result_count,
+        "arguments_chars": _payload_chars(arguments) if arguments is not None else None,
+        "result_chars": _payload_chars(result),
+    }
+    if development_payload_logging_enabled():
+        if arguments is not None:
+            fields["arguments"] = sanitize_log_payload(arguments)
+        fields["result"] = sanitize_log_payload(result)
     event(
         logging.INFO if succeeded else logging.WARNING,
         "agent.tool.completed" if succeeded else "agent.tool.failed",
         "Agent tool execution completed" if succeeded else "Agent tool returned a failure",
-        tool_name=name, sequence_index=index, status=status,
-        duration_ms=duration_ms, result_size=result_size, result_count=result_count,
+        **fields,
     )
 
 
@@ -371,7 +579,21 @@ def _result_count(result):
     return None
 
 
-def run_tool(name, callback):
+def _record_tool_started(name, arguments=None):
+    fields = {
+        "tool_name": _safe_tool_name(name),
+        "arguments_chars": _payload_chars(arguments) if arguments is not None else None,
+    }
+    if development_payload_logging_enabled() and arguments is not None:
+        fields["arguments"] = sanitize_log_payload(arguments)
+    event(logging.INFO, "agent.tool.started", "Agent tool execution started", **fields)
+
+
+def record_tool_started(name, arguments=None):
+    _record_tool_started(name, arguments)
+
+
+def run_tool(name, callback, arguments=None):
     name = _safe_tool_name(name)
     metrics = _metrics_context.get()
     index = None
@@ -380,6 +602,7 @@ def run_tool(name, callback):
             index = len(metrics.tools) + 1
             metrics.tools.append({"index": index, "name": name, "status": "running"})
     started = time.perf_counter()
+    _record_tool_started(name, arguments)
     try:
         result = callback()
     except Exception as exc:
@@ -395,11 +618,11 @@ def run_tool(name, callback):
         )
         raise
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
-    _record_tool_result(name, result, duration_ms, metrics, index)
+    _record_tool_result(name, result, duration_ms, metrics, index, arguments)
     return result
 
 
-def record_tool_result(name, result, duration_ms):
+def record_tool_result(name, result, duration_ms, arguments=None):
     name = _safe_tool_name(name)
     metrics = _metrics_context.get()
     index = None
@@ -407,7 +630,7 @@ def record_tool_result(name, result, duration_ms):
         with metrics.lock:
             index = len(metrics.tools) + 1
             metrics.tools.append({"index": index, "name": name, "status": "running"})
-    _record_tool_result(name, result, duration_ms, metrics, index)
+    _record_tool_result(name, result, duration_ms, metrics, index, arguments)
 
 
 def call_model(provider, model, prompt, callback):
@@ -462,7 +685,7 @@ def _usage_field(usage, name):
 def record_model_call(
     *, provider, model, input_tokens, output_tokens, token_source,
     cache_status, duration_ms, estimated_cost_usd, status="succeeded",
-    error_type=None,
+    error_type=None, model_input=None, model_output=None,
 ):
     fields = {
         "provider": provider,
@@ -476,7 +699,17 @@ def record_model_call(
         "estimated_cost_usd": estimated_cost_usd,
         "cost_status": "estimated" if estimated_cost_usd is not None else "unknown",
         "status": status,
+        "stage": _model_stage_context.get(),
     }
+    if model_input is not None:
+        fields["input_chars"] = _payload_chars(model_input)
+    if model_output is not None:
+        fields["output_chars"] = _payload_chars(model_output)
+    if development_payload_logging_enabled():
+        if model_input is not None:
+            fields["input"] = sanitize_log_payload(model_input)
+        if model_output is not None:
+            fields["output"] = sanitize_log_payload(model_output)
     if error_type:
         fields["error_type"] = error_type
     event(

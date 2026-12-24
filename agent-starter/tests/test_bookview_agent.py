@@ -321,6 +321,7 @@ def test_bookview_agent_uses_only_fixed_read_capabilities(monkeypatch):
 def test_recommendation_candidate_and_synthesis_logs_correlate_selected_ids(
     monkeypatch, caplog
 ):
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
     request_id = "recommendation-observability"
     calls = []
     candidates = {
@@ -384,6 +385,17 @@ def test_recommendation_candidate_and_synthesis_logs_correlate_selected_ids(
         "synthesis",
     ]
     assert all(record.fields["request_id"] == request_id for record in request_logs)
+    tool_start = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "agent.tool.started"
+    )
+    tool_result = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "agent.tool.completed"
+    )
+    assert tool_start.fields["tool_name"] == "recommend_books"
+    assert tool_result.fields["arguments"] == {"limit": 2}
+    assert tool_result.fields["result"]["basis"] == ["Science"]
     assert [item["role"] for item in request_logs[0].fields["messages"]] == [
         "system",
         "system",
