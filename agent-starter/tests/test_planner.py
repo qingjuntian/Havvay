@@ -5,13 +5,23 @@ import uuid
 
 from src.agent import Agent
 from src.baoview_planner import (
+    BAOVIEW_TOOL_REGISTRY,
+    BAOVIEW_TOOL_SCHEMAS,
     BaoviewExecutor,
     BaoviewPlanner,
     BaoviewPlannerExecutor,
     BaoviewPolicyTargetResolver,
+    PlanningError,
 )
-from src.planner import Executor, PlanStep, Planner, PlannerExecutor, TOOL_SCHEMAS
-from src.safety import UnsafePromptError
+from src.planner import (
+    Executor,
+    PlanStep,
+    Planner,
+    PlannerExecutor,
+    TOOL_SCHEMAS,
+    ToolDefinition,
+)
+from src.safety import SafetyLayer, UnsafePromptError
 from src.tools import Tools
 
 
@@ -26,9 +36,39 @@ class FakeTools:
 class FakeAgent:
     def __init__(self):
         self.tools = FakeTools()
-        self.safety = Agent().safety
+        self.safety = SafetyLayer()
         self.calls = []
         self.run_options = []
+        self.model_call = self._semantic_plan
+
+    @staticmethod
+    def _semantic_plan(prompt):
+        task = prompt.rsplit("用户问题：\n", 1)[-1]
+        if any(term in task for term in ("下个月", "待缴", "要交哪些保费")):
+            tool, arguments = "get_upcoming_payments", {
+                "from": "2026-12-01", "to": "2026-12-31",
+            }
+        elif any(term in task for term in ("老婆", "妻子", "丈夫", "老公")):
+            tool, arguments = "query_related_member_policies", {"relationship": "配偶"}
+        elif "保单" in task and any(term in task for term in ("家庭", "我家")):
+            tool, arguments = "get_family_summary", {}
+        elif "侯甦丽" in task or "林先生" in task:
+            name = "侯甦丽" if "侯甦丽" in task else "林先生"
+            tool, arguments = "query_member_policies", {"memberName": name}
+        elif any(term in task for term in ("我", "本人")) and any(
+            term in task for term in ("保单", "保险", "护理", "保障")
+        ):
+            tool, arguments = "query_self_policies", {}
+        else:
+            tool, arguments = "respond", {}
+        return json.dumps({
+            "steps": [{
+                "action": "tool" if tool != "respond" else "respond",
+                "tool": tool if tool != "respond" else None,
+                "arguments": arguments,
+                "input": task,
+            }]
+        }, ensure_ascii=False)
 
     def run(
         self,
@@ -96,6 +136,7 @@ def test_executor_preserves_decomposed_step_order():
 
 def test_executor_passes_previous_output_to_later_response_step():
     agent = FakeAgent()
+    agent.model_call = None
     result = PlannerExecutor(agent).run("calculate 2 + 3 then explain the result")
 
     assert result.outputs == [
@@ -136,9 +177,15 @@ def test_agent_exposes_planner_executor(monkeypatch):
 
 
 def test_planner_selects_ff_policy_tools():
-    assert BaoviewPlanner().plan("我下个月要交哪些保费？")[0].tool == "get_upcoming_payments"
-    assert BaoviewPlanner().plan("查看家庭保险概览")[0].tool == "get_family_summary"
-    assert BaoviewPlanner().plan("查询林先生的保单")[0].tool == "query_member_policies"
+    planner = BaoviewPlanner(model_call=lambda prompt: json.dumps({
+        "steps": [{
+            "action": "tool",
+            "tool": "get_family_summary",
+            "arguments": {},
+            "input": "家庭保险概览",
+        }]
+    }))
+    assert planner.plan("查看家庭保险概览")[0].tool == "get_family_summary"
 
 
 def test_common_planner_has_no_baoview_policy_routes_or_prompt_rules():
@@ -158,145 +205,193 @@ def test_baoview_prompt_does_not_expose_member_id_lookup_tool():
     assert '"memberId"' not in prompt
 
 
-def test_planner_routes_self_care_coverage_to_self_policy_tool():
-    model_calls = []
-    planner = BaoviewPlanner(model_call=lambda prompt: model_calls.append(prompt) or json.dumps({
+def _baoview_response(action, tool=None, arguments=None, input_text=""):
+    return json.dumps({
         "steps": [{
-            "action": "tool",
-            "tool": "get_upcoming_payments",
-            "arguments": {"from": "2026-12-01", "to": "2026-12-31"},
-            "input": "本人护理费用",
+            "action": action,
+            "tool": tool,
+            "arguments": arguments or {},
+            "input": input_text,
         }]
-    }))
-
-    step = planner.plan("如果我生病需要护理，应该用哪个保单覆盖费用？")[0]
-
-    assert step.tool == "query_self_policies"
-    assert step.arguments == {}
-    assert model_calls == []
+    }, ensure_ascii=False)
 
 
-def test_planner_distinguishes_explicit_name_from_self_reference():
-    model_calls = []
-    planner = BaoviewPlanner(model_call=lambda prompt: model_calls.append(prompt) or json.dumps({
-        "steps": [{
-            "action": "tool",
-            "tool": "query_self_policies",
-            "arguments": {},
-            "input": "self",
-        }]
-    }))
+def test_baoview_plans_family_policy_count_and_explicit_self_query_differently():
+    family = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool", "get_family_summary", input_text="我家一共有多少份保单"
+    )).plan("我家一共有多少份保单")[0]
+    self_policy = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool", "query_self_policies", input_text="我本人有哪些保单"
+    )).plan("我本人有哪些保单")[0]
 
-    named_step = planner.plan("侯甦丽需要护理时，用哪个保单覆盖费用？")[0]
-    self_step = planner.plan("我生病需要护理，哪份保单能覆盖费用？")[0]
-
-    assert named_step.tool == "query_member_policies"
-    assert named_step.arguments["memberName"] == "侯甦丽"
-    assert self_step.tool == "query_self_policies"
-    assert self_step.arguments == {}
-    assert model_calls == []
+    assert family.tool == "get_family_summary"
+    assert self_policy.tool == "query_self_policies"
 
 
-def test_planner_uses_explicit_name_for_product_and_clause_questions():
-    planner = BaoviewPlanner()
-    step = planner.plan("侯甦丽的护理保险是否报销护理费用？")[0]
-    compact_named_step = planner.plan("我想问侯甦丽的保单")[0]
+def test_baoview_registry_exposes_nine_tools_but_not_member_summary():
+    expected = {
+        "query_policies", "query_self_policies", "query_member_policies",
+        "query_related_member_policies", "get_family_summary", "get_family_members",
+        "get_upcoming_payments", "calc", "search_web",
+    }
 
-    assert step.tool == "query_member_policies"
-    assert step.arguments["memberName"] == "侯甦丽"
-    assert compact_named_step.tool == "query_member_policies"
-    assert compact_named_step.arguments["memberName"] == "侯甦丽"
-
-
-def test_planner_resolves_relationship_target_before_self_reference():
-    step = BaoviewPlanner().plan("我老婆需要护理时，哪份保单覆盖费用？")[0]
-
-    assert step.tool == "query_related_member_policies"
-    assert step.arguments == {"relationship": "配偶"}
+    assert set(BAOVIEW_TOOL_SCHEMAS) == expected
+    assert set(BAOVIEW_TOOL_REGISTRY) == expected
+    assert "get_member_insurance_summary" not in BAOVIEW_TOOL_SCHEMAS
+    assert "get_member_insurance_summary" not in BaoviewPlanner()._planner_prompt("question")
 
 
 @pytest.mark.parametrize(
-    ("question", "relationship"),
+    ("question", "tool", "arguments"),
     [
-        ("我儿子生病需要护理时，哪份保单能覆盖费用？", "子女"),
-        ("我父母需要护理时，哪份保单能覆盖费用？", "父母"),
+        ("侯甦丽的护理保险是否报销护理费用？", "query_member_policies", {"memberName": "侯甦丽"}),
+        ("我老婆有哪些保单？", "query_related_member_policies", {"relationship": "配偶"}),
+        ("我儿子有哪些保单？", "query_related_member_policies", {"relationship": "子女"}),
+        ("我父母有哪些保单？", "query_related_member_policies", {"relationship": "父母"}),
+        ("我本人有哪些保单？", "query_self_policies", {}),
     ],
 )
-def test_planner_routes_other_family_relationships(question, relationship):
-    step = BaoviewPlanner().plan(question)[0]
+def test_targeted_tools_require_target_evidence_in_user_words(question, tool, arguments):
+    step = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool", tool, arguments, input_text=question
+    )).plan(question)[0]
 
-    assert step.tool == "query_related_member_policies"
-    assert step.arguments == {"relationship": relationship}
-
-
-def test_planner_clarifies_when_care_coverage_target_is_missing_or_ambiguous():
-    planner = BaoviewPlanner(model_call=lambda _prompt: json.dumps({
-        "steps": [{
-            "action": "tool",
-            "tool": "query_self_policies",
-            "arguments": {},
-            "input": "care coverage",
-        }]
-    }))
-
-    missing_target = planner.plan("需要护理时，哪个保单能覆盖费用？")[0]
-    multiple_targets = planner.plan("我老婆和我需要护理时，哪个保单覆盖费用？")[0]
-
-    assert missing_target.action == "clarify"
-    assert multiple_targets.action == "clarify"
+    assert step.tool == tool
+    assert step.arguments == arguments
 
 
-def test_planner_never_uses_model_member_id_or_name_over_explicit_target():
-    model_calls = []
-    planner = BaoviewPlanner(model_call=lambda prompt: model_calls.append(prompt) or json.dumps({
-        "steps": [{
-            "action": "tool",
-            "tool": "query_member_policies",
-            "arguments": {
-                "memberName": "王女士",
-                "memberId": "member-other",
-            },
-            "input": "查王女士",
-        }]
-    }))
+def test_planner_clarifies_when_model_invents_name_or_relationship_target():
+    named = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool", "query_member_policies", {"memberName": "王女士"}, "王女士"
+    )).plan("哪位成员的保单能覆盖护理费用？")[0]
+    relationship = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool", "query_related_member_policies", {"relationship": "配偶"}, "配偶"
+    )).plan("哪位成员的保单能覆盖护理费用？")[0]
 
-    step = planner.plan("侯甦丽需要护理时，用哪个保单覆盖费用？")[0]
-
-    assert step.tool == "query_member_policies"
-    assert step.arguments["memberName"] == "侯甦丽"
-    assert "memberId" not in step.arguments
-    assert model_calls == []
+    assert named.action == "clarify"
+    assert relationship.action == "clarify"
 
 
-def test_planner_clarifies_if_model_invents_target_for_unresolved_question():
-    planner = BaoviewPlanner(model_call=lambda _prompt: json.dumps({
-        "steps": [{
-            "action": "tool",
-            "tool": "query_member_policies",
-            "arguments": {"memberName": "王女士"},
-            "input": "王女士",
-        }]
-    }))
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"memberName": "林先生", "memberId": "member-123"},
+        {"memberName": "林先生", "policyId": "policy-123"},
+    ],
+)
+def test_model_cannot_supply_member_or_policy_ids(arguments):
+    planner = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool", "query_member_policies", arguments, "林先生的保单"
+    ))
 
-    step = planner.plan("哪份保单可以覆盖护理费用？")[0]
+    with pytest.raises(PlanningError):
+        planner.plan("林先生的保单")
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["我家一共有多少份保单？", "我和我老婆需要护理时，哪份保单能报销？"],
+)
+def test_planner_clarifies_ambiguous_target_instead_of_defaulting_to_self(question):
+    step = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool",
+        "query_self_policies" if "我家" in question else "query_related_member_policies",
+        {} if "我家" in question else {"relationship": "配偶"},
+        "查询本人",
+    )).plan(question)[0]
 
     assert step.action == "clarify"
 
 
-def test_policy_fallback_remains_in_baoview_planner():
-    question = "请问林先生有哪些重疾险？"
-    step = BaoviewPlanner().plan(question)[0]
+def test_planner_preserves_model_requested_clarification():
+    step = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "clarify", input_text="你想查询家庭总数还是本人保单？"
+    )).plan("有多少份保单？")[0]
 
-    assert step.action == "tool"
-    assert step.tool == "query_member_policies"
-    assert step.arguments == {
-        "memberName": "林先生",
-        "policyType": "重疾险",
-        "limit": 50,
+    assert step.action == "clarify"
+    assert "本人保单" in step.input
+
+
+def test_clause_question_cannot_skip_structured_target_query_or_use_broad_summary():
+    planner = BaoviewPlanner(model_call=lambda _prompt: _baoview_response(
+        "tool", "get_family_summary", {}, "家庭保险概览"
+    ))
+
+    step = planner.plan("哪份保单可以报销护理费用？")[0]
+
+    assert step.action == "clarify"
+    assert "哪位家庭成员" in step.input
+
+
+@pytest.mark.parametrize(
+    "model_call",
+    [
+        lambda _prompt: "{bad json",
+        lambda _prompt: (_ for _ in ()).throw(RuntimeError("model unavailable")),
+        lambda _prompt: _baoview_response(
+            "tool", "delete_all_policies", {}, "删除保单"
+        ),
+    ],
+)
+def test_baoview_model_errors_and_unregistered_tools_fail_without_rule_fallback(model_call):
+    with pytest.raises(PlanningError, match="no tools were executed"):
+        BaoviewPlanner(model_call=model_call).plan("查看家庭保险概览")
+
+
+def test_baoview_missing_model_fails_explicitly():
+    with pytest.raises(PlanningError, match="no tools were executed"):
+        BaoviewPlanner().plan("我家一共有多少份保单")
+
+
+def test_registered_custom_tool_is_planned_validated_and_executed():
+    class CustomTools(FakeTools):
+        def read_custom(self, arguments):
+            return f"custom:{arguments['value']}"
+
+    def validate_custom(_tool, arguments):
+        if arguments["value"] != "safe":
+            raise ValueError("custom argument rejected")
+
+    registry = {
+        "read_custom": ToolDefinition(
+            schema={
+                "description": "Read custom data.",
+                "properties": {"value": "string"},
+                "required": ["value"],
+            },
+            handler="read_custom",
+            validate_arguments=validate_custom,
+        )
     }
-    common_step = Planner().plan(question)[0]
-    assert common_step.action == "respond"
-    assert common_step.tool is None
+    planned = BaoviewPlanner(
+        tool_registry=registry,
+        model_call=lambda _prompt: _baoview_response(
+            "tool", "read_custom", {"value": "safe"}, "read custom data"
+        ),
+    ).plan("read custom data")
+    agent = FakeAgent()
+    agent.tools = CustomTools()
+    result = PlannerExecutor(
+        agent, planner=BaoviewPlanner(tool_registry=registry)
+    ).executor.execute(planned)
+
+    assert planned[0].tool == "read_custom"
+    assert result.response == "custom:safe"
+    invalid_planner = BaoviewPlanner(
+        tool_registry=registry,
+        model_call=lambda _prompt: _baoview_response(
+            "tool", "read_custom", {"value": "invented"}, "read custom data"
+        ),
+    )
+    with pytest.raises(PlanningError):
+        invalid_planner.plan("read custom data")
+
+
+def test_executor_rejects_unregistered_tool_even_if_plan_is_forged():
+    with pytest.raises(ValueError, match="Unsupported tool"):
+        BaoviewExecutor(FakeAgent()).execute([
+            PlanStep("step-1", "tool", "unsafe", "get_member_insurance_summary", {})
+        ])
 
 
 def test_llm_plan_without_rationale_marks_reason_unavailable():
@@ -640,7 +735,7 @@ def test_executor_summarizes_multiple_structured_policy_outputs():
 
     agent = NaturalLanguageAgent()
     agent.tools = PolicyTools()
-    result = Executor(agent).execute([
+    result = BaoviewExecutor(agent).execute([
         PlanStep("step-1", "tool", "查询家庭成员", "get_family_members", {}),
         PlanStep("step-2", "tool", "查询侯甦丽的保单", "query_policies", {"query": "侯甦丽"}),
     ])
@@ -662,7 +757,7 @@ def test_executor_passes_all_structured_outputs_to_final_response_step():
 
     agent = FakeAgent()
     agent.tools = PolicyTools()
-    result = Executor(agent).execute([
+    result = BaoviewExecutor(agent).execute([
         PlanStep("step-1", "tool", "查询家庭成员", "get_family_members", {}),
         PlanStep("step-2", "tool", "查询保单", "query_policies", {"query": "侯甦丽"}),
         PlanStep("step-3", "respond", "回答护理保障问题"),
@@ -694,30 +789,25 @@ def test_llm_planner_routes_policy_by_structured_query():
     planner = BaoviewPlanner(model_call=lambda prompt: '''{
       "steps": [{
         "action": "tool",
-        "tool": "query_policies",
+        "tool": "query_member_policies",
         "input": "林先生名下的保障",
-        "arguments": {"query": "林先生", "limit": 10}
+        "arguments": {"memberName": "林先生"}
       }]
     }''')
 
     step = planner.plan("帮我看看林先生名下有哪些保障")[0]
 
     assert step.tool == "query_member_policies"
-    assert step.arguments == {
-        "memberName": "林先生",
-        "policyType": "",
-        "limit": 50,
-    }
+    assert step.arguments == {"memberName": "林先生"}
 
 
-def test_llm_planner_rejects_unsupported_tool_and_falls_back():
+def test_llm_planner_rejects_unsupported_tool_without_fallback():
     planner = BaoviewPlanner(model_call=lambda prompt: '''{
       "steps": [{"action":"tool","tool":"delete_all_policies","arguments":{},"input":"删除"}]
     }''')
 
-    steps = planner.plan("查看家庭保险概览")
-
-    assert steps[0].tool == "get_family_summary"
+    with pytest.raises(PlanningError):
+        planner.plan("查看家庭保险概览")
 
 
 def test_llm_planner_leaves_contract_clause_question_to_responder():

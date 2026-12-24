@@ -92,12 +92,21 @@ its existing opaque capability: Bookview validates that capability when the
 Agent calls its fixed read-only API. Unregistered clients and undeclared scopes
 fail closed.
 
-The Baoview tool context explicitly selects `BaoviewPlanner`, which owns
-Baoview-only policy schemas and deterministic target resolution for named
-members, self-reference, and family relationships. The common `Planner` remains
-service-neutral; Bookview continues through its dedicated agent path. Natural
-language determines the requested target, while FF verifies the signed
-delegation and remains authoritative for the principal and family relationship.
+The Baoview tool context explicitly selects `BaoviewPlanner`; its LLM is the
+semantic router for the registered tools, and ambiguous requests must be
+clarified. Planner/model errors fail the request rather than falling back to
+keyword routing. The shared `BAOVIEW_TOOL_REGISTRY` binds each tool's schema to
+an existing `Tools` handler and can be extended with a new `ToolDefinition`
+(schema, handler, optional argument name, and optional validator). Add the
+handler to `Tools` and register its definition in `agent-starter/src/baoview_planner.py`;
+the planner prompt and executor then pick it up without changing routing
+algorithm code. Keep target evidence validation in place: named members must
+appear verbatim in the user request, identity comes only from request-bound
+delegation, and FF remains authoritative for principal and relationship
+resolution. The model is limited to the nine registered tools; the internal
+`get_member_insurance_summary` method is not exposed. The common `Planner`
+remains service-neutral, and Bookview continues through its dedicated agent
+path.
 
 For example, onboarding another generic read-only caller is configuration-only:
 

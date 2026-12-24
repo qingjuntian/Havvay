@@ -82,7 +82,16 @@ def test_ff_query_authenticates_delegation_and_forwards_it_to_read_tools(
             self.tools = None
             self.last_usage = {"total_tokens": 9}
             self.safety = SafetyLayer()
-            self.model_call = None
+
+        def model_call(self, _prompt):
+            return json.dumps({
+                "steps": [{
+                    "action": "tool",
+                    "tool": "query_self_policies",
+                    "arguments": {},
+                    "input": "Summarize my policy",
+                }]
+            })
 
         def run(self, prompt, session_id="default", **kwargs):
             assert "Summarize my policy" in prompt
@@ -284,9 +293,18 @@ def test_baoview_integrated_query_uses_baoview_planner_adapter(monkeypatch):
 
     class RequestAgent:
         safety = SafetyLayer()
-        model_call = None
         last_usage = {}
         tools = None
+
+        def model_call(self, _prompt):
+            return json.dumps({
+                "steps": [{
+                    "action": "tool",
+                    "tool": "query_member_policies",
+                    "arguments": {"memberName": "侯甦丽"},
+                    "input": "侯甦丽需要护理",
+                }]
+            }, ensure_ascii=False)
 
         def run(self, prompt, session_id="default", **kwargs):
             agent_calls.append((prompt, session_id, kwargs))
@@ -309,7 +327,7 @@ def test_baoview_integrated_query_uses_baoview_planner_adapter(monkeypatch):
         "ff_delegation": "signed-delegation",
         "request_id": request_id,
     }]
-    assert tool_calls == [{"memberName": "侯甦丽", "policyType": "", "limit": 50}]
+    assert tool_calls == [{"memberName": "侯甦丽"}]
     assert result["response"] == "Baoview policy answer."
     assert agent_calls[0][2]["retrieval_document_ids"] == ["b" * 32]
     assert agent_calls[0][2]["require_retrieval_context"] is True

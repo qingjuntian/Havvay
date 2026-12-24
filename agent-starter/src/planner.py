@@ -17,18 +17,37 @@ from .structured_logging import (
 )
 
 
-TOOL_SCHEMAS = {
-    "calc": {
-        "description": "计算安全数学表达式，arguments.expression 是表达式。",
-        "properties": {"expression": "string"},
-        "required": ["expression"],
-    },
-    "search_web": {
-        "description": "搜索实时网络资料，arguments.query 是搜索词。",
-        "properties": {"query": "string"},
-        "required": ["query"],
-    },
+@dataclass(frozen=True)
+class ToolDefinition:
+    """Schema and trusted executor binding for one planner-visible tool."""
+
+    schema: dict
+    handler: str
+    argument_name: Optional[str] = None
+    validate_arguments: Optional[Callable[[str, dict], None]] = None
+
+
+TOOL_REGISTRY = {
+    "calc": ToolDefinition(
+        schema={
+            "description": "计算安全数学表达式，arguments.expression 是表达式。",
+            "properties": {"expression": "string"},
+            "required": ["expression"],
+        },
+        handler="calc",
+        argument_name="expression",
+    ),
+    "search_web": ToolDefinition(
+        schema={
+            "description": "搜索实时网络资料，arguments.query 是搜索词。",
+            "properties": {"query": "string"},
+            "required": ["query"],
+        },
+        handler="search_web",
+        argument_name="query",
+    ),
 }
+TOOL_SCHEMAS = {name: definition.schema for name, definition in TOOL_REGISTRY.items()}
 
 
 @dataclass(frozen=True)
@@ -62,12 +81,24 @@ class Planner:
         model_call: Optional[Callable[[str], str]] = None,
         *,
         tool_schemas=None,
+        tool_registry=None,
         planning_guidance: str = "",
         include_current_date: bool = False,
     ):
         self.safety = safety or SafetyLayer()
         self.model_call = model_call
-        self.tool_schemas = tool_schemas or TOOL_SCHEMAS
+        if tool_registry is not None:
+            self.tool_registry = dict(tool_registry)
+            self.tool_schemas = {
+                name: definition.schema
+                for name, definition in self.tool_registry.items()
+            }
+        else:
+            self.tool_schemas = tool_schemas or TOOL_SCHEMAS
+            self.tool_registry = {
+                name: ToolDefinition(schema=schema, handler=name)
+                for name, schema in self.tool_schemas.items()
+            }
         self.planning_guidance = planning_guidance
         self.include_current_date = include_current_date
 
@@ -81,7 +112,9 @@ class Planner:
             "你是工具规划器。根据用户问题选择需要的工具和结构化参数。\n"
             "不要回答问题，不要编造数据；只输出一个有效 JSON 对象。\n"
             "格式：{\"steps\":[{\"action\":\"tool\",\"tool\":\"工具名\",\"arguments\":{},\"input\":\"原始子任务\"}]}\n"
-            "若不需要工具，输出 action=respond、tool=null、arguments={}。\n"
+            "若不需要工具，输出 action=respond、tool=null、arguments={}；若目标或意图有歧义、"
+            "或无法有把握地选择工具，输出 action=clarify、tool=null、arguments={}，"
+            "并在 input 中提出简短澄清问题。不要猜测用户本人或家庭成员。\n"
             f"{self.planning_guidance}\n"
             "只可使用下面列出的工具，并严格提供所需字段。steps 最多 4 个。\n"
             f"{current_date}"
@@ -119,9 +152,9 @@ class Planner:
             self.safety.validate(step_input)
             if not isinstance(arguments, dict):
                 raise ValueError("Planner arguments must be an object.")
-            if action == "respond":
+            if action in {"respond", "clarify"}:
                 if tool not in (None, "none"):
-                    raise ValueError("Respond steps cannot select a tool.")
+                    raise ValueError(f"{action.title()} steps cannot select a tool.")
                 arguments = {}
                 tool = None
             elif action == "tool":
@@ -136,6 +169,9 @@ class Planner:
                 if any(name not in schema["properties"] for name in arguments):
                     raise ValueError(f"Unknown argument for {tool}.")
                 self._validate_arguments(tool, arguments)
+                definition = self.tool_registry[tool]
+                if definition.validate_arguments:
+                    definition.validate_arguments(tool, arguments)
             else:
                 raise ValueError(f"Unsupported planned action: {action}")
             reason = raw.get("reason") or raw.get("rationale")
@@ -227,17 +263,23 @@ class Executor:
         tools=None,
         safety=None,
         clause_evidence_detector=None,
+        tool_registry=None,
     ):
         self.agent = agent
         self.tools = tools or agent.tools
         self.safety = safety or agent.safety
         self.clause_evidence_detector = clause_evidence_detector
+        self.tool_registry = {**TOOL_REGISTRY, **(tool_registry or {})}
 
     def execute(self, steps: List[PlanStep], session_id: str = "default", user_task: str = None) -> ExecutionResult:
         if not steps:
             raise ValueError("Plan must contain at least one step.")
-        if len(steps) == 1 and steps[0].action == "clarify":
-            return ExecutionResult(response=steps[0].input, steps=list(steps))
+        clarifications = [step for step in steps if step.action == "clarify"]
+        if clarifications:
+            return ExecutionResult(
+                response=clarifications[0].input,
+                steps=clarifications[:1],
+            )
         has_self_policy_query = any(
             step.action == "tool" and step.tool == "query_self_policies"
             for step in steps
@@ -322,7 +364,7 @@ class Executor:
             "query_policies", "query_member_policies", "query_self_policies",
             "query_related_member_policies",
             "get_family_summary", "get_family_members",
-            "get_member_insurance_summary", "get_upcoming_payments"
+            "get_upcoming_payments"
         }
         has_structured_policy_output = any(
             step.action == "tool" and step.tool in structured_policy_tools
@@ -475,27 +517,16 @@ class Executor:
         return ExecutionResult(response=response, steps=list(steps), outputs=outputs)
 
     def _execute_tool(self, step, validated_input):
-        if step.tool == "calc":
-            return self.tools.calc(step.arguments.get("expression", validated_input))
-        if step.tool == "search_web":
-            return self.tools.search_web(step.arguments.get("query", validated_input))
-        if step.tool == "query_policies":
-            return self.tools.query_policies(step.arguments)
-        if step.tool == "query_member_policies":
-            return self.tools.query_member_policies(step.arguments)
-        if step.tool == "query_self_policies":
-            return self.tools.query_self_policies(step.arguments)
-        if step.tool == "query_related_member_policies":
-            return self.tools.query_related_member_policies(step.arguments)
-        if step.tool == "get_family_summary":
-            return self.tools.get_family_summary(step.arguments)
-        if step.tool == "get_family_members":
-            return self.tools.get_family_members(step.arguments)
-        if step.tool == "get_member_insurance_summary":
-            return self.tools.get_member_insurance_summary(step.arguments)
-        if step.tool == "get_upcoming_payments":
-            return self.tools.get_upcoming_payments(step.arguments)
-        raise ValueError(f"Unsupported tool: {step.tool}")
+        definition = self.tool_registry.get(step.tool)
+        if definition is None:
+            raise ValueError(f"Unsupported tool: {step.tool}")
+        handler = getattr(self.tools, definition.handler, None)
+        if not callable(handler):
+            raise ValueError(f"Tool handler is not available: {step.tool}")
+        if definition.argument_name:
+            argument = step.arguments.get(definition.argument_name, validated_input)
+            return handler(argument)
+        return handler(step.arguments)
 
 
 class PlannerExecutor:
@@ -506,7 +537,10 @@ class PlannerExecutor:
             safety=agent.safety,
             model_call=getattr(agent, "model_call", None),
         )
-        self.executor = executor or Executor(agent)
+        self.executor = executor or Executor(
+            agent,
+            tool_registry=self.planner.tool_registry,
+        )
 
     def run(self, task: str, session_id: str = "default") -> ExecutionResult:
         steps = self.planner.plan(task)
