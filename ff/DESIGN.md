@@ -1,10 +1,10 @@
-# FF 系统架构与设计
+# Baoview（FF）系统架构与设计
 
 本文描述 FF 当前实现的系统边界、OIDC 登录流程、FF 与 Agent 的 HTTP 契约及 SQLite 数据结构，并区分已实现能力与后续建议。部署参数和 Authentik 配置步骤见 [README.md](README.md#群晖远程访问与-authentik-passkey)。
 
 ## 1. 系统架构
 
-FF 是本地优先的家庭保险档案应用。FF 是保单和家庭成员结构化数据的唯一权威来源；Agent 负责自然语言编排、合同知识检索和回答生成，不直接读取 FF 数据库。
+Baoview（仓库内部简称 FF）是本地优先的家庭保险档案应用。Baoview 是保单和家庭成员结构化数据的唯一权威来源；Agent 负责自然语言编排、合同知识检索和回答生成，不直接读取 Baoview 数据库。
 
 ```mermaid
 flowchart LR
@@ -14,10 +14,10 @@ flowchart LR
     ff <-->|Discovery、Token、UserInfo| auth
     ff -->|读写| db["data/.ff-policies.sqlite3\n保单 + 家庭成员"]
     ff -->|原始 PDF| documents["data/policy-documents\nNAS 持久卷"]
-    ff -->|当前聊天 POST /query| agent["agent-starter\nPlanner / Executor / Retriever"]
+    ff -->|OIDC session → signed baoview.read delegation\nPOST /integrations/baoview/query| agent["agent-starter\ntrusted-service registry"]
     ff -->|服务令牌 + 原始 PDF| agent
     agent -->|服务令牌调用提取接口| ff
-    agent -->|查询工具 Bearer token| ff
+    agent -->|FF_AGENT_TOKEN + request-bound delegation| ff
     agent --> kb["Agent 知识库 / 向量存储"]
     agent --> llm["配置的模型服务"]
     ff -. "旧版本机合同索引，不参与当前聊天" .-> oldrag["data/.ff-rag-index.sqlite3"]
@@ -27,12 +27,12 @@ flowchart LR
 | --- | --- | --- |
 | 浏览器 | 保单和家庭成员界面、聊天面板、发起认证 | 只请求 FF，不直接访问 Agent 或数据库 |
 | Synology 反向代理 | 提供公网 HTTPS 并转发到 FF 容器端口 `8765` | FF 容器端口不应绕过代理直接暴露公网 |
-| FF | 静态资源、会话验证、业务 API、条款 PDF 归档/文字提取、Chat BFF | 保单、家庭成员和条款元数据/提取文本的权威所有者 |
+| Baoview（FF 服务） | 静态资源、会话验证、业务 API、条款 PDF 归档/文字提取、Chat BFF | 保单、家庭成员和条款元数据/提取文本的权威所有者 |
 | Authentik | OIDC 身份认证、Passkey/WebAuthn、SSO 会话 | FF 不接触或验证 Face ID、生物特征或 Passkey 私钥 |
-| agent-starter | Planner/Executor、合同检索、模型调用及回答 | 通过 FF 内部工具 API 查询结构化数据，不连 FF SQLite |
+| agent-starter | Planner/Executor、合同检索、模型调用及回答 | 仅接受登记服务；通过带 request-bound 委托的 Baoview 内部工具 API 查询结构化数据，不连 SQLite |
 | SQLite | 保存 FF 业务数据、条款元数据/提取文本和旧本机合同索引 | 数据库及 `data/policy-documents/` 原件目录应放在群晖持久化存储中并纳入备份 |
 
-FF 当前是单进程 Python `ThreadingHTTPServer` 服务，业务模块包括 `policy_store.py`、`member_store.py`、`document_store.py` 和旧版 `rag_index.py`。条款 PDF 由 FF 提取一次并归档，随后按页文本和元数据经服务令牌保护的标准入库接口发送给 Agent；Agent 使用共享 embedding 配置，将脱敏后的文本块写入配置的保险条款 collection。保单与条款文档通过多对多关联表连接；保单详情支持上传新条款或关联条款库中的已有文档，解除关联不会删除原件。
+Baoview 当前是单进程 Python `ThreadingHTTPServer` 服务，业务模块包括 `policy_store.py`、`member_store.py`、`document_store.py` 和旧版 `rag_index.py`。条款 PDF 由 Baoview 提取一次并归档，随后按页文本和元数据经服务令牌保护的标准入库接口发送给 Agent；Agent 使用共享 embedding 配置，将脱敏后的文本块写入配置的保险条款 collection。保单与条款文档通过多对多关联表连接；保单详情支持上传新条款或关联条款库中的已有文档，解除关联不会删除原件。
 
 ## 2. 登录与退出流程
 

@@ -25,6 +25,7 @@ from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit, parse_
 from urllib.request import Request, urlopen
 
 from baoview_logging import configure_logging, event, request_id, safe_policy_id
+from delegation import issue_delegation, principal_reference, verify_delegation
 from cash_value_store import (
     CashValueNotFoundError,
     CashValueValidationError,
@@ -88,6 +89,8 @@ POLICY_DATABASE = ROOT / "data" / ".ff-policies.sqlite3"
 DOCUMENT_DIRECTORY = ROOT / "data" / "policy-documents"
 AGENT_BASE_URL = os.environ.get("AGENT_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 FF_AGENT_TOKEN = os.environ.get("FF_AGENT_TOKEN", "")
+FF_AGENT_SERVICE_TOKEN = os.environ.get("FF_AGENT_SERVICE_TOKEN", "")
+FF_AGENT_DELEGATION_SECRET = os.environ.get("FF_AGENT_DELEGATION_SECRET", "")
 MAX_JSON_BYTES = 512 * 1024
 AUTH_ENABLED = os.environ.get("FF_AUTH_ENABLED", "false").lower() == "true"
 OIDC_ISSUER = os.environ.get("FF_OIDC_ISSUER", "").strip()
@@ -1411,6 +1414,27 @@ class LocalAppHandler(BaseHTTPRequestHandler):
     def internal_tool(self, tool_name: str) -> None:
         if not self.require_agent_token():
             return
+        delegation = self.headers.get("X-Baoview-Delegation", "")
+        request_identifier = self.headers.get("X-Request-ID", "")
+        if not delegation or not request_identifier:
+            self.send_json(401, {"error": "Agent delegated request is invalid."})
+            return
+        try:
+            claims = verify_delegation(delegation, request_identifier)
+        except RuntimeError:
+            self.send_json(503, {"error": "Agent delegation is not configured."})
+            return
+        except ValueError:
+            self.send_json(401, {"error": "Agent delegated request is invalid."})
+            return
+        event(
+            logging.INFO,
+            "agent.tool.principal.validated",
+            "Delegated Baoview read principal validated",
+            principal_ref=principal_reference(claims["sub"]),
+            role=claims["attributes"]["role"],
+            family_match=claims["attributes"]["family_match"],
+        )
         try:
             body = self.read_json()
             if tool_name == "query_policies":
@@ -1460,6 +1484,9 @@ class LocalAppHandler(BaseHTTPRequestHandler):
 
     def chat(self) -> None:
         started = time.monotonic()
+        principal = None
+        principal_ref = None
+        delegation = None
         try:
             body = self.read_json()
             message = str(body.get("message", "")).strip()
@@ -1467,31 +1494,123 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             if not message or len(message) > 4000:
                 self.send_json(400, {"error": "消息必须为 1 到 4000 字。"})
                 return
-            event(logging.INFO, "agent.query.started", "Agent query started", operation="query")
-            payload = json.dumps({"prompt": message, "session_id": session_id}, ensure_ascii=False).encode("utf-8")
+            secure_path = AUTH_ENABLED
+            if secure_path:
+                principal = self.session_user()
+                if principal is None:
+                    self.send_json(401, {"error": "登录状态已失效，请重新登录。"})
+                    return
+                try:
+                    delegation = issue_delegation(principal, request_id.get() or "")
+                except RuntimeError:
+                    event(
+                        logging.ERROR,
+                        "agent.query.failed",
+                        "Agent query delegation is not configured",
+                        operation="baoview.query",
+                        failure_reason="delegation_not_configured",
+                        duration_ms=round((time.monotonic() - started) * 1000, 2),
+                    )
+                    self.send_json(503, {"error": "Agent 查询尚未正确配置。"})
+                    return
+                except ValueError:
+                    event(
+                        logging.ERROR,
+                        "agent.query.failed",
+                        "Agent query principal is invalid",
+                        operation="baoview.query",
+                        failure_reason="invalid_authenticated_principal",
+                        duration_ms=round((time.monotonic() - started) * 1000, 2),
+                    )
+                    self.send_json(401, {"error": "登录状态已失效，请重新登录。"})
+                    return
+                principal_ref = principal_reference(principal["sub"])
+            operation = "baoview.query" if secure_path else "query"
+            event(
+                logging.INFO,
+                "agent.query.started",
+                "Agent query started",
+                operation=operation,
+                **(
+                    {
+                        "principal_ref": principal_ref,
+                        "role": principal["role"],
+                        "family_match": principal["familyMatch"],
+                    }
+                    if secure_path
+                    else {}
+                ),
+            )
+            payload = json.dumps(
+                {"prompt": message, "session_id": session_id},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                **({"X-Request-ID": request_id.get()} if request_id.get() else {}),
+            }
+            if secure_path:
+                if (
+                    len(FF_AGENT_SERVICE_TOKEN.encode("utf-8")) < 32
+                    or not FF_AGENT_TOKEN
+                    or hmac.compare_digest(FF_AGENT_SERVICE_TOKEN, FF_AGENT_TOKEN)
+                ):
+                    event(
+                        logging.ERROR,
+                        "agent.query.failed",
+                        "Agent query service credentials are not configured",
+                        operation=operation,
+                        principal_ref=principal_ref,
+                        failure_reason="service_credentials_not_configured",
+                        duration_ms=round((time.monotonic() - started) * 1000, 2),
+                    )
+                    self.send_json(503, {"error": "Agent 查询尚未正确配置。"})
+                    return
+                headers["Authorization"] = f"Bearer {FF_AGENT_SERVICE_TOKEN}"
+                headers["X-Baoview-Delegation"] = delegation
             request = Request(
-                f"{AGENT_BASE_URL}/query",
+                f"{AGENT_BASE_URL}{'/integrations/baoview/query' if secure_path else '/query'}",
                 data=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    **({"X-Request-ID": request_id.get()} if request_id.get() else {}),
-                },
+                headers=headers,
                 method="POST",
             )
             with urlopen(request, timeout=90) as response:
                 result = json.load(response)
-            event(logging.INFO, "agent.query.completed", "Agent query completed", operation="query",
-                  status="completed", duration_ms=round((time.monotonic() - started) * 1000, 2))
+            event(
+                logging.INFO,
+                "agent.query.completed",
+                "Agent query completed",
+                operation=operation,
+                status="completed",
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                **({"principal_ref": principal_ref} if secure_path else {}),
+            )
             self.send_json(200, {"message": result.get("response", ""), "sessionId": result.get("session_id", session_id), "usage": result.get("usage", {})})
         except PolicyValidationError as error:
             self.send_json(400, {"error": str(error)})
         except HTTPError as error:
-            event(logging.ERROR, "agent.query.failed", "Agent query failed", exc_info=True,
-                  operation="query", status=error.code, duration_ms=round((time.monotonic() - started) * 1000, 2))
+            event(
+                logging.ERROR,
+                "agent.query.failed",
+                "Agent query failed",
+                operation="baoview.query" if AUTH_ENABLED else "query",
+                status=error.code,
+                failure_reason="upstream_http_error",
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                **({"principal_ref": principal_ref} if principal_ref else {}),
+            )
             self.send_json(502, {"error": "Agent 请求失败。", "status": error.code})
         except (URLError, TimeoutError, OSError, json.JSONDecodeError):
-            event(logging.ERROR, "agent.query.failed", "Agent query failed", exc_info=True,
-                  operation="query", status="failed", duration_ms=round((time.monotonic() - started) * 1000, 2))
+            event(
+                logging.ERROR,
+                "agent.query.failed",
+                "Agent query failed",
+                operation="baoview.query" if AUTH_ENABLED else "query",
+                status="failed",
+                failure_reason="upstream_connection_or_response_error",
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                **({"principal_ref": principal_ref} if principal_ref else {}),
+            )
             self.send_json(502, {"error": "暂时无法连接 Agent 服务。"})
 
 class AppServer(ThreadingHTTPServer):

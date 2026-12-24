@@ -10,7 +10,7 @@ from functools import wraps
 from queue import Empty
 from typing import Any, List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, validator
 from starlette.concurrency import run_in_threadpool
@@ -20,11 +20,14 @@ from .graph_workflow import build_graph, default_checkpointer, describe_pending
 from .planner import Executor, Planner
 from .safety import UnsafePromptError
 from .task_queue import TaskQueue, is_long_running_prompt
+from .tools import Tools
+from .trusted_services import authenticate_service, principal_reference, service_policy
 from .embeddings import embedding_dimension
 from .vector_store import VectorStore
 from .structured_logging import (
     configure_logging,
     event as log_event,
+    ff_model_diagnostics_scope,
     query_scope,
     request_id_context,
     run_tool,
@@ -129,6 +132,21 @@ class BookviewQueryRequest(BaseModel):
         return value
 
 
+class IntegratedQueryRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    session_id: str = Field(default="default", min_length=1, max_length=120)
+
+    class Config:
+        extra = "forbid"
+
+    @validator("prompt", "session_id")
+    def normalize_ff_query_fields(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("field must not be blank")
+        return value
+
+
 class TaskRequest(BaseModel):
     prompts: List[str]
     session_id: str = "default"
@@ -162,27 +180,6 @@ def _require_ff_agent_token(request: Request) -> None:
     expected = os.getenv("FF_AGENT_TOKEN", "")
     provided = request.headers.get("authorization", "")
     if not expected or not hmac.compare_digest(provided, f"Bearer {expected}"):
-        raise HTTPException(status_code=401, detail="Invalid service token.")
-
-
-def _require_bookview_service_token(request: Request) -> None:
-    expected = os.getenv("BOOKVIEW_AGENT_SERVICE_TOKEN", "")
-    bookview_read_token = os.getenv("BOOKVIEW_AGENT_TOKEN", "")
-    provided = request.headers.get("authorization", "")
-    if (
-        not expected
-        or len(expected.encode("utf-8")) < 32
-        or len(bookview_read_token.encode("utf-8")) < 32
-        or (
-            bookview_read_token
-            and hmac.compare_digest(expected, bookview_read_token)
-        )
-    ):
-        raise HTTPException(
-            status_code=503,
-            detail="Bookview Agent service credentials are not configured correctly.",
-        )
-    if not hmac.compare_digest(provided, f"Bearer {expected}"):
         raise HTTPException(status_code=401, detail="Invalid service token.")
 
 
@@ -243,49 +240,194 @@ async def health():
     return {"status": "ok"}
 
 
-@app.post("/bookview/query", dependencies=[Depends(_require_bookview_service_token)])
+def _run_integrated_agent_query(
+    prompt: str,
+    session_id: str,
+    delegation: str,
+    request_id: str,
+    tool_context: str,
+    service_id: str,
+):
+    request_agent = new_request_agent()
+    request_agent.tools = (
+        Tools(ff_delegation=delegation, request_id=request_id)
+        if tool_context == "baoview"
+        else Tools()
+    )
+    with ff_model_diagnostics_scope(request_id, service_id=service_id):
+        if hasattr(request_agent, "plan_and_execute"):
+            result = request_agent.plan_and_execute(prompt, session_id)
+            answer = result.response
+        else:
+            answer = request_agent.run(prompt, session_id)
+    return {
+        "response": answer,
+        "session_id": session_id,
+        "usage": getattr(request_agent, "last_usage", {}),
+    }
+
+
+async def _run_trusted_service_query(
+    service_id: str,
+    req: IntegratedQueryRequest,
+    request: Request,
+    response: Response,
+):
+    try:
+        policy = service_policy(service_id)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Trusted service configuration is invalid."
+        ) from exc
+    if policy is None:
+        raise HTTPException(status_code=404, detail="Trusted service is not registered.")
+    request_id = request.headers.get("X-Request-ID", "")
+    delegation = request.headers.get(policy["delegation_header"], "")
+    try:
+        policy, claims = authenticate_service(
+            service_id,
+            request.headers.get("authorization", ""),
+            delegation,
+            request_id,
+            policy["query_scope"],
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Trusted service credentials are not configured."
+        ) from exc
+    except ValueError as exc:
+        if str(exc) == "unregistered_service":
+            raise HTTPException(
+                status_code=404, detail="Trusted service is not registered."
+            ) from exc
+        raise HTTPException(
+            status_code=401, detail="Trusted service request is invalid."
+        ) from exc
+    response.headers["X-Request-ID"] = request_id
+
+    if policy["handler"] == "bookview":
+        try:
+            return await run_in_threadpool(
+                run_bookview_query,
+                req.prompt,
+                request_id,
+                delegation,
+            )
+        except BookviewAgentError as exc:
+            log_event(
+                logging.WARNING, "agent.bookview.query.failed", "Bookview query failed",
+                error_type=type(exc).__name__, error_code=exc.error_code, stage=exc.stage,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Bookview Agent dependency failed.",
+                headers={
+                    "X-Bookview-Agent-Error-Code": exc.error_code,
+                    "X-Bookview-Agent-Stage": exc.stage,
+                },
+            ) from exc
+        except Exception as exc:
+            log_event(
+                logging.ERROR, "agent.bookview.query.failed", "Bookview query failed",
+                error_type=type(exc).__name__, error_code="UNEXPECTED_AGENT_ERROR", stage="request",
+            )
+            raise HTTPException(
+                status_code=502, detail="Bookview Agent request failed."
+            ) from exc
+
+    try:
+        attributes = claims.get("attributes", {})
+        principal_ref = principal_reference(claims["sub"])
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise HTTPException(
+            status_code=401, detail="Trusted service principal is invalid."
+        ) from exc
+    role = attributes.get("role", "readonly")
+    family_match = attributes.get("family_match", "unmatched")
+    session_id = f"{service_id}-{principal_ref}-{req.session_id}"
+    log_event(
+        logging.INFO,
+        f"agent.{service_id}.query.started",
+        f"{service_id.title()} Agent query started",
+        principal_ref=principal_ref,
+        role=role,
+        family_match=family_match,
+    )
+    started = time.perf_counter()
+    try:
+        with query_scope(request_id, f"{service_id}.query"):
+            result = await run_in_threadpool(
+                _run_integrated_agent_query,
+                req.prompt,
+                session_id,
+                delegation,
+                request_id,
+                policy["tool_context"],
+                service_id,
+            )
+    except UnsafePromptError as exc:
+        log_event(
+            logging.WARNING,
+            f"agent.{service_id}.query.failed",
+            f"{service_id.title()} Agent query rejected",
+            principal_ref=principal_ref,
+            failure_reason="unsafe_prompt",
+            error_type=type(exc).__name__,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+        raise HTTPException(status_code=400, detail="Query rejected.") from exc
+    except Exception as exc:
+        log_event(
+            logging.ERROR,
+            f"agent.{service_id}.query.failed",
+            f"{service_id.title()} Agent query failed",
+            principal_ref=principal_ref,
+            failure_reason="agent_execution_failed",
+            error_type=type(exc).__name__,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+        raise HTTPException(
+            status_code=502, detail=f"{service_id.title()} Agent query failed.",
+        ) from exc
+    log_event(
+        logging.INFO,
+        f"agent.{service_id}.query.completed",
+        f"{service_id.title()} Agent query completed",
+        principal_ref=principal_ref,
+        status="completed",
+        duration_ms=round((time.perf_counter() - started) * 1000, 2),
+    )
+    return result
+
+
+@app.post("/integrations/{service_id}/query")
+async def integrated_service_query(
+    service_id: str,
+    req: IntegratedQueryRequest,
+    request: Request,
+    response: Response,
+):
+    return await _run_trusted_service_query(service_id, req, request, response)
+
+
+@app.post("/bookview/query")
 @query_logged("bookview.query")
 async def bookview_query(
     req: BookviewQueryRequest,
     request: Request,
     response: Response,
-    delegation: str | None = Header(default=None, alias="X-Bookview-Delegation"),
 ):
-    request_id = request.headers.get("X-Request-ID", "")
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", request_id):
-        raise HTTPException(status_code=400, detail="A valid request ID is required.")
-    if not delegation:
-        raise HTTPException(status_code=401, detail="Delegated principal is required.")
-    response.headers["X-Request-ID"] = request_id
-    try:
-        result = await run_in_threadpool(
-            run_bookview_query,
-            req.prompt,
-            request_id,
-            delegation,
-        )
-    except BookviewAgentError as exc:
-        log_event(
-            logging.WARNING, "agent.bookview.query.failed", "Bookview query failed",
-            error_type=type(exc).__name__, error_code=exc.error_code, stage=exc.stage,
-        )
-        raise HTTPException(
-            status_code=502,
-            detail="Bookview Agent dependency failed.",
-            headers={
-                "X-Bookview-Agent-Error-Code": exc.error_code,
-                "X-Bookview-Agent-Stage": exc.stage,
-            },
-        ) from exc
-    except Exception as exc:
-        log_event(
-            logging.ERROR, "agent.bookview.query.failed", "Bookview query failed",
-            error_type=type(exc).__name__, error_code="UNEXPECTED_AGENT_ERROR", stage="request",
-        )
-        raise HTTPException(
-            status_code=502, detail="Bookview Agent request failed."
-        ) from exc
-    return result
+    integrated = IntegratedQueryRequest(prompt=req.prompt)
+    return await _run_trusted_service_query("bookview", integrated, request, response)
+
+
+@app.post("/ff/query")
+async def ff_query(
+    req: IntegratedQueryRequest,
+    request: Request,
+    response: Response,
+):
+    return await _run_trusted_service_query("baoview", req, request, response)
 
 
 @app.put("/internal/policies/{policy_id}/document")

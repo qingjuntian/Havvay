@@ -392,9 +392,10 @@ def test_skill_match_logs_report_names_and_methods_without_query(monkeypatch):
     ]
     assert match_records[1]["matched_skills"] == []
     assert match_records[1]["skill_matches"] == []
-    assert private_match_query not in stream.getvalue()
-    assert "reading history" not in stream.getvalue()
-    assert private_no_match_query not in stream.getvalue()
+    skill_match_log_text = json.dumps(match_records)
+    assert private_match_query not in skill_match_log_text
+    assert "reading history" not in skill_match_log_text
+    assert private_no_match_query not in skill_match_log_text
     loaded = next(
         record for record in records
         if record["event"] == "agent.bookview.skill.loaded"

@@ -17,6 +17,11 @@ from .safety import SafetyLayer
 from .tools import Tools
 from .model_provider import resolve_model_provider
 from .structured_logging import (
+    begin_ff_model_call,
+    complete_ff_model_call,
+    fail_ff_model_call,
+    log_ff_model_input,
+    model_call_stage,
     record_model_call,
     run_tool,
 )
@@ -265,35 +270,73 @@ class Agent:
             self.last_usage = self._empty_usage()
             self.last_usage["provider"] = "local"
             self.last_usage["model"] = self._model_name()
-            response = self._local_model_call(prompt)
+            diagnostic_call = begin_ff_model_call(
+                self.last_usage["provider"], self.last_usage["model"]
+            )
+            log_ff_model_input(diagnostic_call, prompt)
+            try:
+                response = self._local_model_call(prompt)
+            except Exception as exc:
+                fail_ff_model_call(diagnostic_call, exc)
+                raise
             self._usage_prompt = prompt
             self._usage_response = response
             self.last_usage["prompt_tokens"] = self._estimated_tokens(prompt)
             self.last_usage["completion_tokens"] = self._estimated_tokens(response)
             self.last_usage["total_tokens"] = self.last_usage["prompt_tokens"] + self.last_usage["completion_tokens"]
             self.last_usage_token_source = "estimated"
+            complete_ff_model_call(
+                diagnostic_call,
+                response,
+                token_source=self.last_usage_token_source,
+                usage={
+                    "prompt_tokens": self.last_usage["prompt_tokens"],
+                    "completion_tokens": self.last_usage["completion_tokens"],
+                },
+            )
             self._cache_response(prompt, response)
             return response
 
         client = self._build_client()
         model_name = self._model_name()
         config = resolve_model_provider()
+        messages = [
+            {"role": "system", "content": config.system_prompt},
+            {"role": "user", "content": prompt},
+        ]
+        diagnostic_call = begin_ff_model_call(config.name, model_name)
+        log_ff_model_input(diagnostic_call, messages)
 
         try:
             completion = client.chat.completions.create(
                 model=model_name,
-                messages=[
-                    {"role": "system", "content": config.system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
+                messages=messages,
             )
         except Exception as exc:
+            fail_ff_model_call(diagnostic_call, exc)
+            if diagnostic_call is not None:
+                raise RuntimeError(
+                    f"{config.name} API call failed ({type(exc).__name__})"
+                ) from None
             raise RuntimeError(f"{config.name} API call failed: {exc}") from exc
 
         content: Optional[str] = completion.choices[0].message.content
+        message = completion.choices[0].message
         self._usage_prompt = prompt
         self._usage_response = content or ""
-        self._update_usage_from_response(getattr(completion, "usage", None), model_name)
+        usage = getattr(completion, "usage", None)
+        self._update_usage_from_response(usage, model_name)
+        complete_ff_model_call(
+            diagnostic_call,
+            content,
+            finish_reason=getattr(completion.choices[0], "finish_reason", None),
+            refusal=getattr(message, "refusal", None),
+            usage={
+                "prompt_tokens": self.last_usage["prompt_tokens"],
+                "completion_tokens": self.last_usage["completion_tokens"],
+            },
+            token_source=self.last_usage_token_source,
+        )
         response = content or ""
         self._cache_response(prompt, response)
         return response
@@ -453,7 +496,8 @@ the documents.
             self.last_usage = self._empty_usage()
         else:
             # 4. call model
-            response = self.model_call(full)
+            with model_call_stage("answer"):
+                response = self.model_call(full)
         self.memory.add(session_id, prompt, response)
         self.long_term_memory.add(session_id, prompt, response)
         return response

@@ -60,24 +60,31 @@ FF 本地会话有效期为 12 小时；页面退出会清除 FF 会话并跳转
 
 ## Agent 问答连接
 
-FF 提供家庭成员和保单结构化 API，并将聊天问题转发给 `agent-starter` 的 `/query`。Agent 查询这些结构化数据时，会带令牌调用 FF 的 `/api/internal/tools/...`。两个服务都在 Mac 主机运行时，配置如下。
+服务信任边界、请求委托、凭证配置、扩展登记和迁移说明见
+[Agent Service Integration Design](../docs/design/agent-service-integration.md)。
+
+Baoview 提供家庭成员和保单结构化 API。启用 OIDC 后，聊天通过注册服务端点 `/integrations/baoview/query` 调用 `agent-starter`；旧 `/ff/query` 保留为兼容入口。Baoview 只从已验证的服务端会话签发带有 issuer `baoview`、audience `agent-starter`、`baoview.read` scope 和 request ID 的短期委托，并用独立服务凭证认证。Agent 查询 Baoview 数据时使用 `FF_AGENT_TOKEN` 调用 `/api/internal/tools/...`，且每次调用都必须附带匹配的 request ID 和有效委托；仅有工具令牌的请求会被拒绝。其他 Agent 客户端必须先登记服务策略；未启用 OIDC 的本机 `/query` 一般对话不会伪造用户身份，也不能访问 Baoview 数据工具。直接调用内部工具的外部集成必须迁移为提供受信任 Baoview 会话签发的委托。两个服务都在 Mac 主机运行时，配置如下。
 
 在 `agent-starter/.env` 中设置 FF 地址和共享随机令牌：
 
 ```dotenv
 FF_BASE_URL=http://127.0.0.1:8765
-FF_AGENT_TOKEN=<随机令牌>
+FF_AGENT_TOKEN=<Agent 到 FF 只读工具的随机令牌>
+FF_AGENT_SERVICE_TOKEN=<FF 到 Agent 的另一随机令牌>
+FF_AGENT_DELEGATION_SECRET=<双方共享的独立签名密钥>
 ```
 
 先启动 `agent-starter`（Qdrant 和 API），再在 FF 项目的另一个终端启动 FF：
 
 ```sh
 export AGENT_BASE_URL=http://127.0.0.1:8000
-export FF_AGENT_TOKEN='<与 agent-starter 相同的随机令牌>'
+export FF_AGENT_TOKEN='<与 agent-starter 相同的只读工具令牌>'
+export FF_AGENT_SERVICE_TOKEN='<与 agent-starter 相同的 FF 服务令牌>'
+export FF_AGENT_DELEGATION_SECRET='<与 agent-starter 相同的委托签名密钥>'
 python3 server.py
 ```
 
-令牌只由服务端读取，不要写入浏览器代码或提交到版本库。若 `agent-starter` 在 Docker 容器内运行，容器中的 `127.0.0.1` 指向容器自身；需要配置容器网络和 FF 可访问地址。FF 当前只绑定本机回环地址，不要为了容器互通直接暴露到公网。
+三项凭证都必须是不同的随机值，服务端令牌和签名密钥至少 32 字节；只由服务端读取，不要写入浏览器代码或提交到版本库。Baoview 查询需要启用 OIDC 并从有效的登录会话取得主体；浏览器请求体中的身份字段不会被采用。Agent 默认登记 `baoview` 和 `bookview`；未来集成在 Agent `AGENT_TRUSTED_SERVICES` JSON 配置中登记唯一 client ID、独立凭证环境变量、固定 audience、只读 `.read` scopes、delegation header/mode 和工具上下文后，可使用 `/integrations/{service_id}/query`，无需为服务身份另写路由。未登记 client、scope 或凭证混用都会失败关闭。若 `agent-starter` 在 Docker 容器内运行，容器中的 `127.0.0.1` 指向容器自身；需要配置容器网络和 Baoview 可访问地址。服务目前只绑定本机回环地址，不要为了容器互通直接暴露到公网。
 
 保单与家庭成员数据保存在本机 `data/.ff-policies.sqlite3`；用“导出备份”下载 JSON 文件，也可用“导入备份”恢复。导入会替换当前列表，确认前请先备份现有档案。旧版浏览器本地存储中的保单只会在数据库为空时提示迁移。
 

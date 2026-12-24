@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import hmac
 import io
 import json
 import pytest
@@ -6,8 +9,10 @@ from member_store import create_member, get_member, update_member
 from policy_store import create_policy
 
 import sys
+import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
+import uuid
 
 import server
 from document_store import create_document, document_path, get_document
@@ -27,6 +32,32 @@ class FakeHandler(server.LocalAppHandler):
 
     def send_redirect(self, location, cookies=None):
         self.redirects.append((location, cookies or []))
+
+
+def _delegated_tool_headers(monkeypatch, request_id):
+    service_token = "service-" + "s" * 40
+    tool_token = "tool-" + "t" * 40
+    delegation_secret = "delegation-" + "d" * 40
+    monkeypatch.setattr(server, "FF_AGENT_SERVICE_TOKEN", service_token)
+    monkeypatch.setattr(server, "FF_AGENT_TOKEN", tool_token)
+    monkeypatch.setattr(server, "FF_AGENT_DELEGATION_SECRET", delegation_secret)
+    monkeypatch.setenv("FF_AGENT_SERVICE_TOKEN", service_token)
+    monkeypatch.setenv("FF_AGENT_TOKEN", tool_token)
+    monkeypatch.setenv("FF_AGENT_DELEGATION_SECRET", delegation_secret)
+    delegation = server.issue_delegation(
+        {
+            "sub": "test-subject",
+            "role": "readonly",
+            "familyMatch": "unmatched",
+            "familyMember": None,
+        },
+        request_id,
+    )
+    return {
+        "Authorization": f"Bearer {tool_token}",
+        "X-Baoview-Delegation": delegation,
+        "X-Request-ID": request_id,
+    }
 
 
 class FakeResponse(io.BytesIO):
@@ -91,6 +122,90 @@ def test_chat_forwards_message_and_session_to_agent(monkeypatch):
     })]
 
 
+def test_authenticated_chat_delegates_server_session_not_browser_identity(
+    monkeypatch,
+):
+    identifier = "9065bf4a-a56b-4ae1-b55f-79fb65b67121"
+    captured = []
+    user = {
+        "sub": "oidc-subject-opaque",
+        "email": "private@example.test",
+        "name": "Private Name",
+        "role": "readonly",
+        "familyMatch": "matched",
+        "familyMember": {"id": "member-7", "name": "Private Name"},
+    }
+
+    def fake_urlopen(request, timeout):
+        captured.append((request, timeout))
+        return FakeResponse(json.dumps({
+            "response": "Answer",
+            "session_id": "ff-session",
+            "usage": {"total_tokens": 10},
+        }).encode())
+
+    monkeypatch.setattr(server, "AUTH_ENABLED", True)
+    monkeypatch.setattr(server, "AGENT_BASE_URL", "http://agent.test")
+    monkeypatch.setattr(server, "FF_AGENT_SERVICE_TOKEN", "service-" + "s" * 40)
+    monkeypatch.setattr(server, "FF_AGENT_TOKEN", "tool-" + "t" * 40)
+    monkeypatch.setattr(server, "FF_AGENT_DELEGATION_SECRET", "delegation-" + "d" * 40)
+    monkeypatch.setenv("FF_AGENT_SERVICE_TOKEN", server.FF_AGENT_SERVICE_TOKEN)
+    monkeypatch.setenv("FF_AGENT_TOKEN", server.FF_AGENT_TOKEN)
+    monkeypatch.setenv("FF_AGENT_DELEGATION_SECRET", server.FF_AGENT_DELEGATION_SECRET)
+    monkeypatch.setattr(server, "urlopen", fake_urlopen)
+    token = server.request_id.set(identifier)
+    try:
+        handler = FakeHandler({
+            "message": "Summarize my policy",
+            "sessionId": "browser-session",
+            "sub": "browser-forged-subject",
+            "role": "admin",
+            "memberId": "browser-forged-member",
+        })
+        monkeypatch.setattr(server.LocalAppHandler, "session_user", lambda _self: user)
+        handler.chat()
+    finally:
+        server.request_id.reset(token)
+
+    request, timeout = captured[0]
+    assert request.full_url == "http://agent.test/integrations/baoview/query"
+    assert request.get_header("Authorization") == (
+        f"Bearer {server.FF_AGENT_SERVICE_TOKEN}"
+    )
+    assert request.get_header("X-request-id") == identifier
+    delegated = request.get_header("X-baoview-delegation")
+    claims = server.verify_delegation(delegated, identifier)
+    assert claims["sub"] == "oidc-subject-opaque"
+    assert claims["iss"] == "baoview"
+    assert claims["aud"] == "agent-starter"
+    assert claims["scope"] == ["baoview.read"]
+    assert claims["attributes"]["role"] == "readonly"
+    assert claims["attributes"]["member_id"] == "member-7"
+    body = json.loads(request.data)
+    assert body == {"prompt": "Summarize my policy", "session_id": "browser-session"}
+    assert timeout == 90
+    assert handler.responses == [(200, {
+        "message": "Answer",
+        "sessionId": "ff-session",
+        "usage": {"total_tokens": 10},
+    })]
+
+
+def test_authenticated_chat_rejects_missing_server_session(monkeypatch):
+    monkeypatch.setattr(server, "AUTH_ENABLED", True)
+    monkeypatch.setattr(server.LocalAppHandler, "session_user", lambda _self: None)
+    monkeypatch.setattr(
+        server,
+        "urlopen",
+        lambda *_args, **_kwargs: pytest.fail("must not call Agent without a session"),
+    )
+    handler = FakeHandler({"message": "Summarize my policy", "sub": "spoofed"})
+
+    handler.chat()
+
+    assert handler.responses == [(401, {"error": "登录状态已失效，请重新登录。"})]
+
+
 def test_chat_maps_agent_http_errors_to_gateway_error(monkeypatch):
     def fail_urlopen(*_args, **_kwargs):
         raise HTTPError("http://agent.test/query", 503, "Unavailable", None, None)
@@ -103,8 +218,7 @@ def test_chat_maps_agent_http_errors_to_gateway_error(monkeypatch):
     assert handler.responses == [(502, {"error": "Agent 请求失败。", "status": 503})]
 
 
-def test_internal_policy_tools_require_agent_token(monkeypatch):
-    monkeypatch.setattr(server, "FF_AGENT_TOKEN", "shared-secret")
+def test_internal_policy_tools_require_agent_token_and_delegation(monkeypatch):
     monkeypatch.setattr(server, "list_policies", lambda *_args, **_kwargs: [{"name": "家庭重疾险"}])
     unauthorized = FakeHandler({"query": "重疾险"})
 
@@ -112,9 +226,21 @@ def test_internal_policy_tools_require_agent_token(monkeypatch):
 
     assert unauthorized.responses == [(401, {"error": "Agent 服务令牌无效。"})]
 
+    request_id = str(uuid.uuid4())
+    valid_headers = _delegated_tool_headers(monkeypatch, request_id)
+    token_only = FakeHandler(
+        {"query": "重疾险", "limit": 10},
+        headers={"Authorization": valid_headers["Authorization"]},
+    )
+    token_only.internal_tool("query_policies")
+
+    assert token_only.responses == [
+        (401, {"error": "Agent delegated request is invalid."})
+    ]
+
     authorized = FakeHandler(
         {"query": "重疾险", "limit": 10},
-        headers={"Authorization": "Bearer shared-secret"},
+        headers=valid_headers,
     )
     authorized.internal_tool("query_policies")
 
@@ -124,10 +250,111 @@ def test_internal_policy_tools_require_agent_token(monkeypatch):
     })]
 
 
+def test_internal_policy_tool_validates_request_bound_delegation(
+    monkeypatch, tmp_path
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    monkeypatch.setattr(server, "FF_AGENT_SERVICE_TOKEN", "service-" + "s" * 40)
+    monkeypatch.setattr(server, "FF_AGENT_TOKEN", "tool-" + "t" * 40)
+    monkeypatch.setattr(server, "FF_AGENT_DELEGATION_SECRET", "delegation-" + "d" * 40)
+    monkeypatch.setenv("FF_AGENT_SERVICE_TOKEN", server.FF_AGENT_SERVICE_TOKEN)
+    monkeypatch.setenv("FF_AGENT_TOKEN", server.FF_AGENT_TOKEN)
+    monkeypatch.setenv("FF_AGENT_DELEGATION_SECRET", server.FF_AGENT_DELEGATION_SECRET)
+    monkeypatch.setattr(
+        server, "list_policies", lambda *_args, **_kwargs: [{"id": "policy-a"}]
+    )
+    identifier = "481b9f4b-672e-473f-8611-dc83ba8c864d"
+    user = {
+        "sub": "stable-subject",
+        "role": "readonly",
+        "familyMatch": "unmatched",
+        "familyMember": None,
+    }
+    token = server.issue_delegation(user, identifier)
+    encoded_claims, _signature = token.split(".", 1)
+    claims_payload = json.loads(
+        base64.urlsafe_b64decode(
+            encoded_claims + "=" * (-len(encoded_claims) % 4)
+        )
+    )
+    claims_payload["iat"] = int(time.time()) - 600
+    claims_payload["exp"] = int(time.time()) - 300
+    expired_payload = server._b64url(
+        json.dumps(
+            claims_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).encode()
+    )
+    expired_signature = server._b64url(
+        hmac.new(
+            server.FF_AGENT_DELEGATION_SECRET.encode(),
+            expired_payload.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+    )
+    expired_token = f"{expired_payload}.{expired_signature}"
+    auth = {"Authorization": f"Bearer {server.FF_AGENT_TOKEN}"}
+
+    missing = FakeHandler(
+        {"query": "policy"}, {**auth, "X-Request-ID": identifier}
+    )
+    missing.internal_tool("query_policies")
+    missing_request = FakeHandler(
+        {"query": "policy"}, {**auth, "X-Baoview-Delegation": token}
+    )
+    missing_request.internal_tool("query_policies")
+    wrong_request = FakeHandler(
+        {"query": "policy"},
+        {
+            **auth,
+            "X-Request-ID": "4c3b9f4b-672e-473f-8611-dc83ba8c864d",
+            "X-Baoview-Delegation": token,
+        },
+    )
+    wrong_request.internal_tool("query_policies")
+    expired = FakeHandler(
+        {"query": "policy"},
+        {
+            **auth,
+            "X-Request-ID": identifier,
+            "X-Baoview-Delegation": expired_token,
+        },
+    )
+    expired.internal_tool("query_policies")
+    valid = FakeHandler(
+        {"query": "policy"},
+        {
+            **auth,
+            "X-Request-ID": identifier,
+            "X-Baoview-Delegation": token,
+        },
+    )
+    valid.internal_tool("query_policies")
+    token_only = FakeHandler({"query": "policy"}, auth)
+    token_only.internal_tool("query_policies")
+
+    assert missing.responses == [(401, {"error": "Agent delegated request is invalid."})]
+    assert missing_request.responses == [
+        (401, {"error": "Agent delegated request is invalid."})
+    ]
+    assert token_only.responses == [
+        (401, {"error": "Agent delegated request is invalid."})
+    ]
+    assert wrong_request.responses == [
+        (401, {"error": "Agent delegated request is invalid."})
+    ]
+    assert expired.responses == [
+        (401, {"error": "Agent delegated request is invalid."})
+    ]
+    assert valid.responses == [(200, {
+        "sourceType": "structured_policy",
+        "policies": [{"id": "policy-a"}],
+    })]
+
+
 def test_internal_member_policy_tool_returns_structured_policy_details(monkeypatch, tmp_path):
     database = tmp_path / "ff.sqlite3"
     monkeypatch.setattr(server, "POLICY_DATABASE", database)
-    monkeypatch.setattr(server, "FF_AGENT_TOKEN", "shared-secret")
     create_member(database, {
         "id": "member-1",
         "name": "林先生",
@@ -147,7 +374,7 @@ def test_internal_member_policy_tool_returns_structured_policy_details(monkeypat
     })
     handler = FakeHandler(
         {"memberName": "林先生", "policyType": "重疾险"},
-        headers={"Authorization": "Bearer shared-secret"},
+        headers=_delegated_tool_headers(monkeypatch, str(uuid.uuid4())),
     )
 
     handler.internal_tool("query_member_policies")

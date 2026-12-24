@@ -14,6 +14,10 @@ from datetime import datetime, timezone
 
 request_id_context = contextvars.ContextVar("agent_request_id", default=None)
 _metrics_context = contextvars.ContextVar("agent_request_metrics", default=None)
+_ff_model_diagnostics_context = contextvars.ContextVar(
+    "agent_ff_model_diagnostics", default=None
+)
+_model_stage_context = contextvars.ContextVar("agent_model_stage", default="answer")
 _TOOL_NAMES = frozenset({
     "calc",
     "search_web",
@@ -132,6 +136,183 @@ def query_scope(correlation_id, operation, query=None):
         )
         _metrics_context.reset(metrics_token)
         request_id_context.reset(request_token)
+
+
+@contextmanager
+def ff_model_diagnostics_scope(correlation_id, service_id="baoview"):
+    state = {
+        "request_id": correlation_id,
+        "service_id": service_id,
+        "call_index": 0,
+    }
+    token = _ff_model_diagnostics_context.set(state)
+    try:
+        yield
+    finally:
+        _ff_model_diagnostics_context.reset(token)
+
+
+@contextmanager
+def model_call_stage(stage):
+    token = _model_stage_context.set(stage)
+    try:
+        yield
+    finally:
+        _model_stage_context.reset(token)
+
+
+def begin_ff_model_call(provider, model):
+    state = _ff_model_diagnostics_context.get()
+    if state is None:
+        return None
+    state["call_index"] += 1
+    return {
+        "request_id": state["request_id"],
+        "service_id": state["service_id"],
+        "model_call_index": state["call_index"],
+        "stage": _model_stage_context.get(),
+        "provider": provider,
+        "model": model,
+        "started": time.perf_counter(),
+        "input_logged": False,
+    }
+
+
+def log_ff_model_input(call, normalized_input):
+    if call is None:
+        return
+    development = os.getenv(
+        "AGENT_ENVIRONMENT", os.getenv("ENV", "development")
+    ).strip().lower() == "development"
+    fields = {
+        key: call[key]
+        for key in ("request_id", "model_call_index", "stage", "provider", "model")
+    }
+    fields["input_chars"] = (
+        len(normalized_input)
+        if isinstance(normalized_input, str)
+        else len(json.dumps(normalized_input, ensure_ascii=False, default=str))
+    )
+    fields["status"] = "started"
+    if development:
+        fields["input"] = normalized_input
+    service_id = call["service_id"]
+    event(
+        logging.INFO,
+        f"agent.{service_id}.model.request",
+        f"{service_id.title()} Agent model request",
+        **fields,
+    )
+    call["input_logged"] = True
+
+
+def _ff_model_cost(provider, prompt_tokens, completion_tokens):
+    input_rate_raw = os.getenv(f"{provider.upper()}_INPUT_COST_PER_1M_TOKENS")
+    output_rate_raw = os.getenv(f"{provider.upper()}_OUTPUT_COST_PER_1M_TOKENS")
+    try:
+        input_rate = float(input_rate_raw) if input_rate_raw is not None else None
+        output_rate = float(output_rate_raw) if output_rate_raw is not None else None
+    except (TypeError, ValueError):
+        input_rate = output_rate = None
+    known = (
+        input_rate is not None
+        and output_rate is not None
+        and input_rate >= 0
+        and output_rate >= 0
+    )
+    estimated = (
+        (
+            prompt_tokens * input_rate + completion_tokens * output_rate
+        ) / 1_000_000
+        if known
+        and isinstance(prompt_tokens, int)
+        and isinstance(completion_tokens, int)
+        else None
+    )
+    return input_rate_raw, output_rate_raw, estimated
+
+
+def complete_ff_model_call(
+    call,
+    response,
+    *,
+    finish_reason=None,
+    refusal=None,
+    usage=None,
+    token_source="unavailable",
+):
+    if call is None:
+        return
+    prompt_tokens = _usage_field(usage, "prompt_tokens")
+    completion_tokens = _usage_field(usage, "completion_tokens")
+    if prompt_tokens is None:
+        prompt_tokens = 0
+    if completion_tokens is None:
+        completion_tokens = 0
+    input_rate, output_rate, estimated_cost = _ff_model_cost(
+        call["provider"], prompt_tokens, completion_tokens
+    )
+    development = os.getenv(
+        "AGENT_ENVIRONMENT", os.getenv("ENV", "development")
+    ).strip().lower() == "development"
+    response_text = response if isinstance(response, str) else ""
+    fields = {
+        key: call[key]
+        for key in ("request_id", "model_call_index", "stage", "provider", "model")
+    }
+    fields.update(
+        status="succeeded",
+        duration_ms=round((time.perf_counter() - call["started"]) * 1000, 2),
+        finish_reason=finish_reason,
+        output_type=type(response).__name__,
+        output_chars=len(response_text),
+        refusal_present=refusal is not None,
+        input_tokens=prompt_tokens,
+        output_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        token_source=token_source,
+        input_cost_per_1m_tokens=input_rate,
+        output_cost_per_1m_tokens=output_rate,
+        estimated_cost_usd=estimated_cost,
+        cost_status="estimated" if estimated_cost is not None else "unknown",
+    )
+    if development:
+        fields["output"] = response
+        fields["refusal"] = refusal
+    service_id = call["service_id"]
+    event(
+        logging.INFO,
+        f"agent.{service_id}.model.completed",
+        f"{service_id.title()} Agent model call completed",
+        **fields,
+    )
+
+
+def fail_ff_model_call(call, error):
+    if call is None:
+        return
+    fields = {
+        key: call[key]
+        for key in ("request_id", "model_call_index", "stage", "provider", "model")
+    }
+    fields.update(
+        status="failed",
+        failure_reason="provider_call_failed",
+        error_type=type(error).__name__,
+        duration_ms=round((time.perf_counter() - call["started"]) * 1000, 2),
+        input_tokens=0,
+        output_tokens=0,
+        total_tokens=0,
+        estimated_cost_usd=None,
+        cost_status="unknown",
+    )
+    service_id = call["service_id"]
+    event(
+        logging.ERROR,
+        f"agent.{service_id}.model.failed",
+        f"{service_id.title()} Agent model call failed",
+        **fields,
+    )
 
 
 def _result_succeeded(result):

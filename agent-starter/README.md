@@ -38,10 +38,16 @@ counts when the provider does not return usage metadata.
 
 ## Structured request logs
 
+For the implemented Baoview/Bookview trust boundaries, service registry,
+credential setup, diagnostics, and migration notes, see
+[Agent Service Integration Design](../docs/design/agent-service-integration.md).
+
 Agent logs are JSON records on stdout and use the same request ID returned in
-`X-Request-ID`. Baoview forwards its validated request ID to Agent; Bookview
-requests retain their existing correlation header. Query-start records include
-the full user query. Tool records include actual execution order, outcome,
+`X-Request-ID`. Baoview forwards its validated request ID to the registered-service
+endpoint `/integrations/baoview/query`; `/ff/query` remains a compatibility alias.
+Bookview retains `/bookview/query` and its existing correlation header. Query-start
+records include the full user query for the existing general query API. Tool
+records include actual execution order, outcome,
 duration, and result size/count; model-call records include provider/model,
 token counts and source, cache status, duration, and estimated cost.
 
@@ -50,9 +56,56 @@ calls. Configure the per-million-token input and output rates with
 `<PROVIDER>_INPUT_COST_PER_1M_TOKENS` and
 `<PROVIDER>_OUTPUT_COST_PER_1M_TOKENS` (for example,
 `OPENAI_INPUT_COST_PER_1M_TOKENS`). Costs are explicitly estimates; if rates
-are not configured, logs mark cost as unknown. Raw tool arguments/results and
-credentials are not logged. Set `AGENT_LOG_LEVEL` to control verbosity, and
-`AGENT_ENVIRONMENT` to label the environment.
+are not configured, logs mark cost as unknown. Baoview model-call diagnostics include
+the exact normalized model input and output only when `AGENT_ENVIRONMENT=development`;
+they are metadata-only otherwise. Development logs can contain private Baoview prompts,
+retrieved context, policy results, and model answers. Credentials, service headers,
+and delegated tokens are never logged. Set `AGENT_LOG_LEVEL` to control verbosity,
+and `AGENT_ENVIRONMENT` to label the environment.
+
+Baoview authenticated chat uses a dedicated upstream `FF_AGENT_SERVICE_TOKEN`,
+signs short-lived request-ID-bound principal context with
+`FF_AGENT_DELEGATION_SECRET`, and uses the distinct `FF_AGENT_TOKEN` for downstream
+read tools. All three are different random values of at least 32 bytes. Browser
+identity fields are not accepted as the delegated principal. Both the Baoview
+delegation and Bookview's own delegated capability are required for private-data
+tools; token-only calls are rejected. The generic `/query` endpoint remains
+available for non-private tools.
+
+Trusted service policies are registered in `AGENT_TRUSTED_SERVICES`, an optional
+JSON object keyed by a lowercase service ID. Its entries overlay the built-in
+`baoview` and `bookview` policies. A new service can use
+`/integrations/{service_id}/query` after adding a policy, without changing route
+code. Each policy declares `service_token_env`, `audience`, `scopes`,
+`query_scope`, `delegation_header`, `delegation_mode` (`signed` or `downstream`),
+`handler` (`agent` or the existing `bookview` handler), and `tool_context`
+(`generic`, `baoview`, or `bookview`). Signed policies also declare
+`delegation_secret_env`; private-tool contexts declare `downstream_token_env`.
+Credentials must be distinct and at least 32 bytes. Signed delegations must bind
+the registered service ID as issuer, configured audience, an allowed read scope,
+request ID, expiry, subject, and attributes. A `generic` tool context cannot
+access Baoview or Bookview private tools. The Bookview `downstream` mode preserves
+its existing opaque capability: Bookview validates that capability when the
+Agent calls its fixed read-only API. Unregistered clients and undeclared scopes
+fail closed.
+
+For example, onboarding another generic read-only caller is configuration-only:
+
+```json
+{
+  "research-assistant": {
+    "service_token_env": "RESEARCH_SERVICE_TOKEN",
+    "delegation_secret_env": "RESEARCH_DELEGATION_SECRET",
+    "audience": "agent-starter",
+    "scopes": ["catalog.read"],
+    "query_scope": "catalog.read",
+    "delegation_header": "X-Research-Delegation",
+    "delegation_mode": "signed",
+    "handler": "agent",
+    "tool_context": "generic"
+  }
+}
+```
 
 In VS Code, select the project interpreter with **Python: Select Interpreter**
 and choose `.venv/bin/python` (or `.venv\Scripts\python.exe` on Windows).

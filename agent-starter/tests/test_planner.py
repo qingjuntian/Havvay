@@ -1,6 +1,7 @@
 import io
 import json
 import pytest
+import uuid
 
 from src.agent import Agent
 from src.planner import Executor, PlanStep, Planner, PlannerExecutor
@@ -143,8 +144,13 @@ def test_member_policy_tool_calls_ff_internal_endpoint(monkeypatch):
     monkeypatch.setenv("FF_BASE_URL", "http://ff.test")
     monkeypatch.setenv("FF_AGENT_TOKEN", "test-token")
     monkeypatch.setattr("src.tools.urlopen", fake_urlopen)
+    request_id = str(uuid.uuid4())
+    delegation = "signed-request-delegation"
 
-    response = Tools().query_member_policies({
+    response = Tools(
+        ff_delegation=delegation,
+        request_id=request_id,
+    ).query_member_policies({
         "memberName": "林先生",
         "policyType": "重疾险",
     })
@@ -153,6 +159,8 @@ def test_member_policy_tool_calls_ff_internal_endpoint(monkeypatch):
     assert request.full_url == "http://ff.test/api/internal/tools/query_member_policies"
     assert request.get_method() == "POST"
     assert request.get_header("Authorization") == "Bearer test-token"
+    assert request.get_header("X-baoview-delegation") == delegation
+    assert request.get_header("X-request-id") == request_id
     assert json.loads(request.data) == {
         "memberName": "林先生",
         "policyType": "重疾险",

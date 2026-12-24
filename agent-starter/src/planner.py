@@ -7,7 +7,7 @@ import re
 from typing import Callable, List, Optional
 
 from .safety import SafetyLayer
-from .structured_logging import run_tool
+from .structured_logging import model_call_stage, run_tool
 
 
 TOOL_SCHEMAS = {
@@ -112,7 +112,9 @@ class Planner:
     def _llm_plan(self, task: str) -> List[PlanStep]:
         if self.model_call is None:
             raise RuntimeError("LLM planner is not configured.")
-        payload = self._extract_json(self.model_call(self._planner_prompt(task)))
+        with model_call_stage("planner"):
+            planned_response = self.model_call(self._planner_prompt(task))
+        payload = self._extract_json(planned_response)
         raw_steps = payload.get("steps")
         if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 4:
             raise ValueError("Planner must return between one and four steps.")

@@ -55,6 +55,10 @@ def _evaluate_expression(expression: str) -> float:
     return result
 
 class Tools:
+    def __init__(self, *, ff_delegation=None, request_id=None):
+        self.ff_delegation = ff_delegation
+        self.request_id = request_id
+
     def calc(self, prompt: str) -> str:
         m = re.search(r"calculate\s+(.*)", prompt, re.I)
         expr = m.group(1) if m else prompt.strip()
@@ -67,8 +71,12 @@ class Tools:
     def _query_ff(self, tool: str, payload: dict) -> str:
         base_url = os.getenv("FF_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
         token = os.getenv("FF_AGENT_TOKEN", "").strip()
+        if not isinstance(self.ff_delegation, str) or not self.ff_delegation.strip():
+            return "Baoview policy tool is unavailable: delegated request context is required."
+        if not isinstance(self.request_id, str) or not self.request_id.strip():
+            return "Baoview policy tool is unavailable: delegated request context is required."
         if not token:
-            return "FF policy tool is unavailable: set FF_AGENT_TOKEN."
+            return "Baoview policy tool is unavailable: set FF_AGENT_TOKEN."
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = Request(
             f"{base_url}/api/internal/tools/{tool}",
@@ -76,6 +84,8 @@ class Tools:
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
+                "X-Baoview-Delegation": self.ff_delegation,
+                "X-Request-ID": self.request_id,
             },
             method="POST",
         )
