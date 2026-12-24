@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from src.agent import Agent
 from src.main import app
 from src import main as main_module
+from src.planner import Executor, Planner
 from src.structured_logging import (
     JsonLogFormatter,
     call_model,
@@ -91,7 +92,8 @@ def test_query_events_capture_prompt_and_request_id(monkeypatch):
     assert query_records[0]["environment"] == "test"
     assert query_records[0]["message"] == "Agent query started"
     assert all(item["request_id"] == "e2e-request.123" for item in query_records)
-    assert query_records[0]["query"] == query
+    assert query_records[0]["query_chars"] == len(query)
+    assert "query" not in query_records[0]
     assert query_records[-1]["status"] == "completed"
     assert query_records[-1]["tool_sequence"] == []
 
@@ -119,6 +121,7 @@ def test_multi_agent_and_stream_queries_keep_request_id(monkeypatch):
 
 def test_workflow_and_bookview_query_events_are_correlated(monkeypatch):
     stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
     monkeypatch.setattr(main_module, "new_request_agent", _FakeAgent)
     monkeypatch.setattr(
         main_module,
@@ -170,6 +173,7 @@ def test_workflow_and_bookview_query_events_are_correlated(monkeypatch):
 
 def test_tool_events_record_order_status_and_never_result_content(monkeypatch):
     stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
     with query_scope("tool-request", "test", "safe query"):
         assert run_tool("calc", lambda: "Calculation result: 3") == "Calculation result: 3"
         assert run_tool(
@@ -179,7 +183,10 @@ def test_tool_events_record_order_status_and_never_result_content(monkeypatch):
         run_tool("secret-untrusted-tool-name", lambda: "safe metadata only")
 
     records = [json.loads(line) for line in stream.getvalue().splitlines()]
-    tools = [item for item in records if item["event"].startswith("agent.tool.")]
+    tools = [
+        item for item in records
+        if item["event"] in {"agent.tool.completed", "agent.tool.failed"}
+    ]
     assert [(item["tool_name"], item["sequence_index"], item["status"]) for item in tools] == [
         ("calc", 1, "succeeded"),
         ("query_policies", 2, "failed"),
@@ -198,6 +205,7 @@ def test_tool_events_record_order_status_and_never_result_content(monkeypatch):
 
 def test_model_call_usage_aggregates_multiple_calls_and_labels_estimates(monkeypatch):
     stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
     monkeypatch.setenv("MODEL_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", "not-a-real-key")
     monkeypatch.setenv("OPENAI_INPUT_COST_PER_1M_TOKENS", "2")
@@ -240,6 +248,9 @@ def test_model_call_usage_aggregates_multiple_calls_and_labels_estimates(monkeyp
     calls = [item for item in records if item["event"] == "agent.model.call.completed"]
     assert len(calls) == 2
     assert all(item["token_source"] == "provider_reported" for item in calls)
+    assert calls[0]["input"][0]["role"] == "system"
+    assert calls[0]["input"][1]["content"] == "first prompt"
+    assert calls[0]["output"] == "answer"
     assert all(item["cost_status"] == "estimated" for item in calls)
     summary = next(item for item in records if item["event"] == "agent.query.completed")
     assert (summary["input_tokens"], summary["output_tokens"], summary["total_tokens"]) == (
@@ -354,6 +365,7 @@ def test_model_cost_is_unknown_without_configured_rates(monkeypatch):
 
 def test_bookview_model_calls_use_structured_usage_events(monkeypatch):
     stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
     monkeypatch.setenv("OPENAI_INPUT_COST_PER_1M_TOKENS", "1")
     monkeypatch.setenv("OPENAI_OUTPUT_COST_PER_1M_TOKENS", "2")
     completion = type(
@@ -397,3 +409,150 @@ def test_tool_exception_logs_type_without_exception_content(monkeypatch):
     assert failed["error_type"] == "RuntimeError"
     assert failed["request_id"] == "tool-error-request"
     assert "private-result-and-token" not in stream.getvalue()
+
+
+def test_development_logs_full_tool_and_model_payloads_but_redacts_credentials(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-api-key-value")
+
+    with query_scope("debug-payloads", "test", "private query"):
+        run_tool(
+            "query_self_policies",
+            lambda: {
+                "policy": "private policy result",
+                "access_token": "result-token-value",
+            },
+            arguments={
+                "query": "private policy query",
+                "api_key": "input-key-value",
+                "authorization": "Bearer header-token-value",
+            },
+        )
+        record_model_call(
+            provider="openai",
+            model="test-model",
+            input_tokens=3,
+            output_tokens=2,
+            token_source="estimated",
+            cache_status="miss",
+            duration_ms=1.0,
+            estimated_cost_usd=None,
+            model_input=(
+                "prompt with token=inline-token-value and "
+                "Authorization: Bearer header-token-value and "
+                "password is inline-password-value"
+            ),
+            model_output="private model result",
+        )
+
+    serialized = stream.getvalue()
+    records = [json.loads(line) for line in serialized.splitlines()]
+    tool_events = [item for item in records if item["event"].startswith("agent.tool.")]
+    assert any(item["event"] == "agent.tool.started" for item in tool_events)
+    tool_result = next(
+        item for item in tool_events if item["event"] == "agent.tool.completed"
+    )
+    assert tool_result["tool_name"] == "query_self_policies"
+    assert tool_result["arguments"]["query"] == "private policy query"
+    assert tool_result["result"]["policy"] == "private policy result"
+    model_event = next(
+        item for item in records if item["event"] == "agent.model.call.completed"
+    )
+    assert model_event["input"].startswith("prompt")
+    assert model_event["output"] == "private model result"
+    for secret in (
+        "test-api-key-value",
+        "result-token-value",
+        "input-key-value",
+        "header-token-value",
+        "inline-token-value",
+        "inline-password-value",
+    ):
+        assert secret not in serialized
+
+
+@pytest.mark.parametrize("environment", ["production", "test", None])
+def test_full_payloads_require_explicit_development_environment(monkeypatch, environment):
+    stream = _capture_logs(monkeypatch)
+    if environment is None:
+        monkeypatch.delenv("AGENT_ENVIRONMENT", raising=False)
+        monkeypatch.setenv("ENV", "development")
+    else:
+        monkeypatch.setenv("AGENT_ENVIRONMENT", environment)
+
+    with query_scope("payload-gate", "test", "private query"):
+        run_tool(
+            "calc",
+            lambda: "private tool result",
+            arguments={"expression": "private tool input"},
+        )
+        Planner(
+            model_call=lambda _prompt: (
+                '{"steps":[{"action":"respond","input":"private planner input",'
+                '"reason":"private planner rationale"}]}'
+            )
+        ).plan("private planner request")
+        record_model_call(
+            provider="test",
+            model="test-model",
+            input_tokens=1,
+            output_tokens=1,
+            token_source="estimated",
+            cache_status="miss",
+            duration_ms=1.0,
+            estimated_cost_usd=None,
+            model_input="private model input",
+            model_output="private model output",
+        )
+
+    serialized = stream.getvalue()
+    assert "private query" not in serialized
+    assert "private tool input" not in serialized
+    assert "private tool result" not in serialized
+    assert "private planner input" not in serialized
+    assert "private planner rationale" not in serialized
+    assert "private model input" not in serialized
+    assert "private model output" not in serialized
+    planned_step = next(
+        item for item in map(json.loads, serialized.splitlines())
+        if item["event"] == "agent.plan.step"
+    )
+    assert planned_step["reason"] == "available"
+
+
+def test_plan_trace_records_source_reason_and_step_lifecycle(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+
+    class _Agent:
+        tools = type("Tools", (), {
+            "calc": lambda _self, _expression: "calculation result",
+        })()
+        safety = type("Safety", (), {"validate": lambda _self, value: value})()
+        memory = None
+        long_term_memory = None
+        run = lambda _self, prompt, session_id="default": prompt
+
+    planner = Planner(
+        model_call=lambda _prompt: (
+            '{"steps":[{"action":"tool","tool":"calc",'
+            '"arguments":{"expression":"2 + 3"},"input":"calculate 2 + 3"}]}'
+        )
+    )
+    steps = planner.plan("calculate 2 + 3")
+    Executor(_Agent()).execute(steps)
+
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    planned_step = next(item for item in records if item["event"] == "agent.plan.step")
+    assert planned_step["source"] == "llm"
+    assert planned_step["reason"] == "unavailable"
+    assert planned_step["arguments"] == {"expression": "2 + 3"}
+    assert [item["event"] for item in records if item["event"].startswith("agent.step.")] == [
+        "agent.step.started",
+        "agent.step.completed",
+    ]
+
+    fallback_step = Planner().plan("calculate 2 + 3")[0]
+    assert fallback_step.source == "fallback_rule"
+    assert fallback_step.reason == "matched_rule:calculate_keyword"

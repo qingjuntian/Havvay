@@ -752,7 +752,11 @@ the documents.
                 )
 
             if "calculate" in prompt.lower():
-                result = run_tool("calc", lambda: request_agent.tools.calc(prompt))
+                result = run_tool(
+                    "calc",
+                    lambda: request_agent.tools.calc(prompt),
+                    arguments={"prompt": prompt},
+                )
                 request_agent.last_usage = request_agent._empty_usage()
                 payload = {
                     "type": "final",

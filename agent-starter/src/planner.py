@@ -4,10 +4,17 @@ from dataclasses import dataclass, field
 from datetime import date
 import json
 import re
+import time
 from typing import Callable, List, Optional
 
 from .safety import SafetyLayer
-from .structured_logging import model_call_stage, run_tool
+from .structured_logging import (
+    model_call_stage,
+    record_plan,
+    record_step_completed,
+    record_step_started,
+    run_tool,
+)
 
 
 TOOL_SCHEMAS = {
@@ -33,6 +40,8 @@ class PlanStep:
     input: str
     tool: Optional[str] = None
     arguments: dict = field(default_factory=dict)
+    source: str = "unavailable"
+    reason: Optional[str] = None
 
 
 @dataclass
@@ -129,7 +138,16 @@ class Planner:
                 self._validate_arguments(tool, arguments)
             else:
                 raise ValueError(f"Unsupported planned action: {action}")
-            steps.append(PlanStep(f"step-{index}", action, step_input, tool, arguments))
+            reason = raw.get("reason") or raw.get("rationale")
+            steps.append(PlanStep(
+                f"step-{index}",
+                action,
+                step_input,
+                tool,
+                arguments,
+                "llm",
+                reason if isinstance(reason, str) and reason.strip() else None,
+            ))
         return steps
 
     @staticmethod
@@ -154,31 +172,45 @@ class Planner:
             if clause.strip()
         ]
         steps = []
+
+        def add(index, action, clause, tool=None, arguments=None, reason=None):
+            steps.append(PlanStep(
+                f"step-{index}",
+                action,
+                clause,
+                tool,
+                arguments or {},
+                "fallback_rule",
+                reason,
+            ))
+
         for index, clause in enumerate(clauses, start=1):
             normalized = clause.lower()
             if "calculate" in normalized:
                 expression = clause.lower().split("calculate", 1)[-1].strip()
-                steps.append(PlanStep(
-                    f"step-{index}", "tool", clause, "calc",
-                    {"expression": expression},
-                ))
+                add(index, "tool", clause, "calc", {"expression": expression},
+                    "matched_rule:calculate_keyword")
             elif any(term in normalized for term in ("search", "look up", "find online", "web")):
-                steps.append(PlanStep(
-                    f"step-{index}", "tool", clause, "search_web",
-                    {"query": clause},
-                ))
+                add(index, "tool", clause, "search_web", {"query": clause},
+                    "matched_rule:web_search_keyword")
             else:
-                steps.append(PlanStep(f"step-{index}", "respond", clause))
+                add(index, "respond", clause, reason="no_fallback_rule_matched")
         return steps
 
     def plan(self, task: str) -> List[PlanStep]:
         task = self.safety.validate(task)
+        fallback_reason = None
         if self.model_call is not None:
             try:
-                return self._llm_plan(task)
-            except (ValueError, TypeError, json.JSONDecodeError, RuntimeError):
-                pass
-        return self._fallback_plan(task)
+                steps = self._llm_plan(task)
+            except (ValueError, TypeError, json.JSONDecodeError, RuntimeError) as exc:
+                fallback_reason = f"llm_plan_failed:{type(exc).__name__}"
+                steps = self._fallback_plan(task)
+        else:
+            fallback_reason = "llm_planner_not_configured"
+            steps = self._fallback_plan(task)
+        record_plan(steps, fallback_reason=fallback_reason)
+        return steps
 
 
 class Executor:
@@ -228,28 +260,46 @@ class Executor:
 
         outputs = []
         for step in steps:
-            validated_input = self.safety.validate(step.input)
-            if step.action == "respond" and outputs:
-                if len(outputs) == 1:
-                    previous_outputs = outputs[0]
-                else:
-                    previous_outputs = "\n\n".join(
-                        f"Step {index + 1} ({steps[index].tool or steps[index].action}):\n{output}"
-                        for index, output in enumerate(outputs)
+            started = time.perf_counter()
+            record_step_started(step)
+            try:
+                validated_input = self.safety.validate(step.input)
+                if step.action == "respond" and outputs:
+                    if len(outputs) == 1:
+                        previous_outputs = outputs[0]
+                    else:
+                        previous_outputs = "\n\n".join(
+                            f"Step {index + 1} ({steps[index].tool or steps[index].action}):\n{output}"
+                            for index, output in enumerate(outputs)
+                        )
+                    validated_input = (
+                        f"{validated_input}\n\n"
+                        f"Previous step output:\n{previous_outputs}"
                     )
-                validated_input = (
-                    f"{validated_input}\n\n"
-                    f"Previous step output:\n{previous_outputs}"
+                if step.action == "tool":
+                    output = run_tool(
+                        step.tool,
+                        lambda: self._execute_tool(step, validated_input),
+                        arguments=step.arguments,
+                    )
+                elif step.action == "respond":
+                    output = self.agent.run(validated_input, session_id=session_id)
+                else:
+                    raise ValueError(f"Unsupported plan action: {step.action}")
+                record_step_completed(
+                    step,
+                    "succeeded",
+                    round((time.perf_counter() - started) * 1000, 2),
+                    output=output,
                 )
-            if step.action == "tool":
-                output = run_tool(
-                    step.tool,
-                    lambda: self._execute_tool(step, validated_input),
+            except Exception as exc:
+                record_step_completed(
+                    step,
+                    "failed",
+                    round((time.perf_counter() - started) * 1000, 2),
+                    error_type=type(exc).__name__,
                 )
-            elif step.action == "respond":
-                output = self.agent.run(validated_input, session_id=session_id)
-            else:
-                raise ValueError(f"Unsupported plan action: {step.action}")
+                raise
             outputs.append(output)
             if step.action == "tool":
                 memory = getattr(self.agent, "memory", None)

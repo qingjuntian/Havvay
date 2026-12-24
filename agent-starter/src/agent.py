@@ -38,6 +38,7 @@ class Agent:
         self.safety = safety or SafetyLayer()
         self.last_usage = self._empty_usage()
         self.last_usage_token_source = "unavailable"
+        self._last_model_input = None
         self._response_cache = OrderedDict()
         self._cache_lock = Lock()
 
@@ -225,6 +226,7 @@ class Agent:
                 estimated_cost_usd=None,
                 status="failed",
                 error_type=type(exc).__name__,
+                model_input=self._last_model_input or prompt,
             )
             raise
         cached = bool(self.last_usage.get("cache_hit"))
@@ -254,10 +256,13 @@ class Agent:
             cache_status="hit" if cached else "miss",
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
             estimated_cost_usd=cost,
+            model_input=self._last_model_input or prompt,
+            model_output=response,
         )
         return response
 
     def _model_call(self, prompt: str) -> str:
+        self._last_model_input = prompt
         cached = self._cached_response(prompt)
         if cached is not None:
             response, usage = cached
@@ -304,6 +309,7 @@ class Agent:
             {"role": "system", "content": config.system_prompt},
             {"role": "user", "content": prompt},
         ]
+        self._last_model_input = messages
         diagnostic_call = begin_ff_model_call(config.name, model_name)
         log_ff_model_input(diagnostic_call, messages)
 
@@ -343,8 +349,11 @@ class Agent:
 
     def iter_model_stream(self, prompt: str):
         started = time.perf_counter()
+        chunks = []
         try:
-            yield from self._iter_model_stream(prompt)
+            for chunk in self._iter_model_stream(prompt):
+                chunks.append(chunk)
+                yield chunk
         except Exception as exc:
             try:
                 provider, model = self._provider(), self._model_name()
@@ -361,6 +370,8 @@ class Agent:
                 estimated_cost_usd=None,
                 status="failed",
                 error_type=type(exc).__name__,
+                model_input=self._last_model_input or prompt,
+                model_output="".join(chunks),
             )
             raise
         cached = bool(self.last_usage.get("cache_hit"))
@@ -388,9 +399,12 @@ class Agent:
             cache_status="hit" if cached else "miss",
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
             estimated_cost_usd=cost,
+            model_input=self._last_model_input or prompt,
+            model_output="".join(chunks),
         )
 
     def _iter_model_stream(self, prompt: str):
+        self._last_model_input = prompt
         cached = self._cached_response(prompt)
         if cached is not None:
             response, usage = cached
@@ -418,16 +432,18 @@ class Agent:
         client = self._build_client()
         model_name = self._model_name()
         config = resolve_model_provider()
+        messages = [
+            {"role": "system", "content": config.system_prompt},
+            {"role": "user", "content": prompt},
+        ]
+        self._last_model_input = messages
         final_usage = None
         response_chunks = []
 
         try:
             stream = client.chat.completions.create(
                 model=model_name,
-                messages=[
-                    {"role": "system", "content": config.system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
+                messages=messages,
                 stream=True,
             )
             for chunk in stream:
@@ -518,7 +534,11 @@ the documents.
             )
         # 3. decide to call tools (simple heuristic)
         if "calculate" in prompt.lower():
-            response = run_tool("calc", lambda: self.tools.calc(prompt))
+            response = run_tool(
+                "calc",
+                lambda: self.tools.calc(prompt),
+                arguments={"prompt": prompt},
+            )
             self.last_usage = self._empty_usage()
         else:
             # 4. call model

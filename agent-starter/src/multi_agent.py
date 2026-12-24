@@ -3,11 +3,16 @@
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from dataclasses import dataclass
+import time
 from typing import List, Optional
 from uuid import uuid4
 
 from .planner import ExecutionResult, PlanStep, Planner
-from .structured_logging import run_tool
+from .structured_logging import (
+    record_step_completed,
+    record_step_started,
+    run_tool,
+)
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,8 @@ class StepWorker:
         self.safety = agent.safety
 
     def execute(self, message: WorkerMessage) -> WorkerResult:
+        started = time.perf_counter()
+        record_step_started(message.step)
         try:
             step_input = self.safety.validate(message.step.input)
             if message.step.action == "respond":
@@ -49,18 +56,32 @@ class StepWorker:
                     output = run_tool(
                         message.step.tool,
                         lambda: self.tools.calc(step_input),
+                        arguments={"prompt": step_input},
                     )
                 elif message.step.tool == "search_web":
                     output = run_tool(
                         message.step.tool,
                         lambda: self.tools.search_web(step_input),
+                        arguments={"query": step_input},
                     )
                 else:
                     raise ValueError(f"Unsupported tool: {message.step.tool}")
             else:
                 raise ValueError(f"Unsupported plan action: {message.step.action}")
+            record_step_completed(
+                message.step,
+                "succeeded",
+                round((time.perf_counter() - started) * 1000, 2),
+                output=output,
+            )
             return WorkerResult(message.run_id, message.step.id, output=output)
         except Exception as exc:
+            record_step_completed(
+                message.step,
+                "failed",
+                round((time.perf_counter() - started) * 1000, 2),
+                error_type=type(exc).__name__,
+            )
             return WorkerResult(message.run_id, message.step.id, error=exc)
 
 

@@ -46,22 +46,25 @@ Agent logs are JSON records on stdout and use the same request ID returned in
 `X-Request-ID`. Baoview forwards its validated request ID to the registered-service
 endpoint `/integrations/baoview/query`; `/ff/query` remains a compatibility alias.
 Bookview retains `/bookview/query` and its existing correlation header. Query-start
-records include the full user query for the existing general query API. Tool
-records include actual execution order, outcome,
-duration, and result size/count; model-call records include provider/model,
-token counts and source, cache status, duration, and estimated cost.
+records include query length; the query text, selected plan/step payloads, tool
+arguments/results, and model inputs/outputs are included only when
+`AGENT_ENVIRONMENT=development`. Tool records include actual execution order,
+outcome, duration, and result size/count; model-call records include
+provider/model, stage, token counts and source, cache status, duration, and
+estimated cost.
 
 Request summaries aggregate tool order, tokens, and estimated cost across model
 calls. Configure the per-million-token input and output rates with
 `<PROVIDER>_INPUT_COST_PER_1M_TOKENS` and
 `<PROVIDER>_OUTPUT_COST_PER_1M_TOKENS` (for example,
 `OPENAI_INPUT_COST_PER_1M_TOKENS`). Costs are explicitly estimates; if rates
-are not configured, logs mark cost as unknown. Baoview model-call diagnostics include
-the exact normalized model input and output only when `AGENT_ENVIRONMENT=development`;
-they are metadata-only otherwise. Development logs can contain private Baoview prompts,
-retrieved context, policy results, and model answers. Credentials, service headers,
-and delegated tokens are never logged. Set `AGENT_LOG_LEVEL` to control verbosity,
-and `AGENT_ENVIRONMENT` to label the environment.
+are not configured, logs mark cost as unknown. Development logs can contain private
+Baoview prompts, retrieved context, policy results, and model answers. Payload logging
+requires the explicit `AGENT_ENVIRONMENT=development` value; other environments
+remain metadata-only. Credential fields and recognizable API keys, bearer tokens,
+secrets, passwords, and delegated credentials are redacted in every environment.
+Set `AGENT_LOG_LEVEL` to control verbosity, and `AGENT_ENVIRONMENT` to label the
+environment.
 
 Baoview authenticated chat uses a dedicated upstream `FF_AGENT_SERVICE_TOKEN`,
 signs short-lived request-ID-bound principal context with
