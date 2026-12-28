@@ -53,8 +53,10 @@ from policy_store import (
     create_policy,
     delete_policy,
     family_summary,
+    find_named_policies,
     get_policy,
     list_policies,
+    mentions_policy_name,
     payment_schedule,
     replace_policies,
     upcoming_payments,
@@ -394,6 +396,15 @@ def _mentions_other_member(query, members, target_name):
         for member in members if member["name"] != target_name
         for match in re.finditer(re.escape(member["name"]), query)
     )
+
+
+def _explicit_insured_name(query, name):
+    prefix = (
+        r"(?:^|[\s,，。？！?!:：、\"'“”‘’]|请问|查询|查看|看看|关于|"
+        r"帮我查一下|帮我查询|被保险人(?:是|为)?|我老婆|我妻子|我老公|我丈夫)"
+    )
+    suffix = r"(?=$|[\s,，。？！?!:：、\"'“”‘’]|的|投保|被保|购买|买的|名下|有没有)"
+    return bool(re.search(prefix + re.escape(name) + suffix, query))
 
 
 class LocalAppHandler(BaseHTTPRequestHandler):
@@ -1501,6 +1512,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
 
             def log_tool_result(status, result, error_type=None):
                 member_match = result.get("memberMatch") if isinstance(result, dict) else None
+                policy_match = result.get("policyMatch") if isinstance(result, dict) else None
                 reason_by_match = {
                     "matched": "normalized_member_name_match",
                     "policy_name_only": "policy_name_only_match",
@@ -1536,6 +1548,12 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                         "linked": "authenticated_member_linked",
                         "unmatched": "authenticated_identity_unmatched",
                     }.get(member_match, resolution_reason)
+                elif tool_name == "query_named_policy":
+                    resolution_reason = {
+                        "matched": "unique_policy_name_match",
+                        "ambiguous": "policy_target_ambiguous",
+                        "not_found": "policy_name_not_found",
+                    }.get(policy_match, "resolver_outcome_unavailable")
                 policy_ids = [
                     safe_policy_id(policy.get("id"))
                     for policy in policies if isinstance(policy, dict)
@@ -1550,12 +1568,15 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                     http_status=status,
                     error_type=error_type or "unavailable",
                     member_match=member_match or "unavailable",
+                    policy_match=policy_match or "unavailable",
                     resolution_source=(
-                        "baoview_member_policy_resolver" if resolver_tool
+                        "baoview_policy_name_resolver" if tool_name == "query_named_policy"
+                        else "baoview_member_policy_resolver" if resolver_tool
                         else "structured_policy_store"
                     ),
                     resolution_reason=(
-                        resolution_reason if resolver_tool else "not_applicable"
+                        resolution_reason if resolver_tool or tool_name == "query_named_policy"
+                        else "not_applicable"
                     ),
                     resolved_relationship=(
                         result.get("resolvedRelationship", "unavailable")
@@ -1591,6 +1612,51 @@ class LocalAppHandler(BaseHTTPRequestHandler):
 
             if tool_name == "query_policies":
                 result = {"policies": list_policies(POLICY_DATABASE, query=str(body.get("query", "")), limit=int(body.get("limit", 50)))}
+            elif tool_name == "query_named_policy":
+                if not isinstance(body, dict) or set(body) not in (
+                    {"policyName", "targetQuery"},
+                    {"policyName", "insuredName", "targetQuery"},
+                ):
+                    raise ValueError("保单查询参数无效。")
+                query = body["targetQuery"]
+                name = body["policyName"]
+                insured = body.get("insuredName", "")
+                if not isinstance(query, str) or not query.strip() or len(query) > 4000:
+                    raise ValueError("保单查询问题无效。")
+                if (
+                    not isinstance(name, str) or not name.strip()
+                    or name != name.strip() or len(name) > 200 or name not in query
+                    or not isinstance(insured, str) or len(insured) > 60
+                    or ("insuredName" in body and (
+                        not insured or insured != insured.strip()
+                        or not _explicit_insured_name(query, insured)
+                    ))
+                ):
+                    raise ValueError("保单名称和被保险人必须来自用户问题。")
+                remaining_query = query.replace(name, "")
+                mentioned_members = {
+                    member["name"] for member in list_members(POLICY_DATABASE, limit=200)
+                    if member.get("name") and member["name"] in remaining_query
+                }
+                candidates = find_named_policies(POLICY_DATABASE, name, insured)
+                if (
+                    len(candidates) > 1
+                    or (mentioned_members and mentioned_members != {insured})
+                    or mentions_policy_name(POLICY_DATABASE, remaining_query)
+                ):
+                    result = {"policyMatch": "ambiguous", "policies": [], "policyDocuments": []}
+                elif not candidates:
+                    result = {"policyMatch": "not_found", "policies": [], "policyDocuments": []}
+                else:
+                    policy = candidates[0]
+                    fields = (
+                        "id", "name", "company", "insured", "type", "coverage",
+                        "premium", "frequency", "startDate", "coverageEnd",
+                    )
+                    result = attach_policy_documents({
+                        "policyMatch": "matched",
+                        "policies": [{key: policy[key] for key in fields}],
+                    })
             elif tool_name == "get_policy":
                 policy = get_policy(POLICY_DATABASE, str(body.get("policyId", "")))
                 if policy is None:

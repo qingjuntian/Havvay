@@ -21,6 +21,7 @@ from document_store import (
     document_path,
     get_document,
     set_index_status,
+    set_policy_documents,
 )
 
 
@@ -595,6 +596,137 @@ def test_member_summary_planner_to_baoview_tool(monkeypatch, tmp_path):
     }]
     assert "保单数量：1" in result.response
     assert "年度保费：1200" in result.response
+
+
+def test_named_policy_planner_to_baoview_tool(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "agent-starter"))
+    from src.baoview_planner import BaoviewPlannerExecutor
+    from src.safety import SafetyLayer
+    from src.tools import Tools
+    import src.tools as agent_tools
+
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    for member_id, name in (("member-1", "林先生"), ("member-2", "王女士")):
+        create_member(database, {
+            "id": member_id, "name": name, "birthDate": "1990-01-01",
+        })
+        create_policy(database, {
+            "id": "policy-" + member_id, "name": "平安福2025", "insured": name,
+            "insuredMemberId": member_id, "startDate": "2021-01-01",
+        })
+    docs = []
+    for member_id in ("member-1", "member-2"):
+        document = create_document(
+            database, tmp_path / "docs", member_id + ".pdf", b"%PDF-1.7 " + member_id.encode(),
+            page_count=1, extracted_text="保险责任", pages=["保险责任"], metadata={},
+            policy_id="policy-" + member_id,
+        )
+        set_index_status(database, document["id"], "indexed", collection_name="insurance_contracts")
+        docs.append(document["id"])
+    request_id = str(uuid.uuid4())
+    headers = _delegated_tool_headers(
+        monkeypatch, request_id, family_match="matched", member_id="member-1",
+    )
+    requests = []
+
+    def call_baoview(request, timeout):
+        requests.append(json.loads(request.data))
+        handler = FakeHandler(requests[-1], headers={
+            "Authorization": request.get_header("Authorization"),
+            "X-Baoview-Delegation": request.get_header("X-baoview-delegation"),
+            "X-Request-ID": request.get_header("X-request-id"),
+        })
+        handler.internal_tool("query_named_policy")
+        status, result = handler.responses[0]
+        assert status == 200
+        return FakeResponse(json.dumps(result, ensure_ascii=False).encode())
+
+    monkeypatch.setattr(agent_tools, "urlopen", call_baoview)
+    question = "林先生的平安福等待期多久？"
+
+    class Agent:
+        safety = SafetyLayer()
+        tools = Tools(ff_delegation=headers["X-Baoview-Delegation"], request_id=request_id)
+        run_options = None
+
+        def model_call(self, _prompt):
+            return json.dumps({"steps": [{
+                "action": "tool", "tool": "query_named_policy",
+                "arguments": {"policyName": "平安福", "insuredName": "林先生"},
+                "input": question,
+            }]}, ensure_ascii=False)
+
+        def run(self, prompt, **kwargs):
+            self.run_options = kwargs
+            return "只依据已关联条款回答。"
+
+    agent = Agent()
+    result = BaoviewPlannerExecutor(agent).run(question)
+    assert requests == [{
+        "policyName": "平安福", "insuredName": "林先生", "targetQuery": question,
+    }]
+    assert agent.run_options["retrieval_document_ids"] == [docs[0]]
+    assert agent.run_options["use_session_memory"] is False
+    assert result.response == "只依据已关联条款回答。"
+
+    ambiguous = FakeHandler(
+        {"policyName": "平安福", "targetQuery": "平安福的等待期"},
+        headers=headers,
+    )
+    ambiguous.internal_tool("query_named_policy")
+    assert ambiguous.responses[0][1]["policyMatch"] == "ambiguous"
+    assert ambiguous.responses[0][1]["policies"] == []
+
+    omitted_insured = FakeHandler(
+        {"policyName": "平安福", "targetQuery": question}, headers=headers,
+    )
+    omitted_insured.internal_tool("query_named_policy")
+    assert omitted_insured.responses[0][1]["policyMatch"] == "ambiguous"
+
+    invalid = FakeHandler(
+        {"policyName": "平安福", "insuredName": "王女士", "targetQuery": question},
+        headers=headers,
+    )
+    invalid.internal_tool("query_named_policy")
+    assert invalid.responses[0][0] == 400
+    truncated = FakeHandler(
+        {"policyName": "平安福", "insuredName": "林", "targetQuery": question},
+        headers=headers,
+    )
+    truncated.internal_tool("query_named_policy")
+    assert truncated.responses[0][0] == 400
+    no_delegation = FakeHandler(
+        {"policyName": "平安福", "targetQuery": question},
+        headers={"Authorization": headers["Authorization"]},
+    )
+    no_delegation.internal_tool("query_named_policy")
+    assert no_delegation.responses[0][0] == 401
+
+    create_policy(database, {
+        "id": "policy-other", "name": "康宁", "insured": "林先生",
+        "startDate": "2021-01-01",
+    })
+    multi = FakeHandler({
+        "policyName": "平安福", "insuredName": "林先生",
+        "targetQuery": "林先生的平安福和康宁有什么区别？",
+    }, headers=headers)
+    multi.internal_tool("query_named_policy")
+    assert multi.responses[0][1]["policyMatch"] == "ambiguous"
+
+    omitted_unique = FakeHandler({
+        "policyName": "康宁", "targetQuery": "王女士的康宁等待期多久？",
+    }, headers=headers)
+    omitted_unique.internal_tool("query_named_policy")
+    assert omitted_unique.responses[0][1]["policyMatch"] == "ambiguous"
+
+    set_policy_documents(database, "policy-member-1", [])
+    after_unlink = Agent()
+    result = BaoviewPlannerExecutor(after_unlink).run(question)
+    assert "没有关联已索引的条款" in result.response
+    assert after_unlink.run_options is None
+    assert get_document(database, docs[0])["indexStatus"] == "indexed"
+    assert get_document(database, docs[1])["policyIds"] == ["policy-member-2"]
 
 
 def test_internal_related_member_tool_resolves_unique_spouse_and_linked_terms(

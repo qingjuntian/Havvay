@@ -106,6 +106,9 @@ class Tools:
             arguments = {"query": arguments, "limit": 50}
         return self._query_ff("query_policies", arguments)
 
+    def query_named_policy(self, arguments) -> str:
+        return self._query_ff("query_named_policy", arguments)
+
     def get_family_summary(self, arguments) -> str:
         return self._query_ff("get_family_summary", {})
 

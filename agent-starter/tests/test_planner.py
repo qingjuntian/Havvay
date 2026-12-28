@@ -39,6 +39,7 @@ class FakeAgent:
         self.safety = SafetyLayer()
         self.calls = []
         self.run_options = []
+        self.session_memory_options = []
         self.model_call = self._semantic_plan
 
     @staticmethod
@@ -77,6 +78,7 @@ class FakeAgent:
         retrieval_document_ids=None,
         use_long_term_memory=True,
         require_retrieval_context=False,
+        use_session_memory=True,
     ):
         self.calls.append((prompt, session_id))
         self.run_options.append((
@@ -84,6 +86,7 @@ class FakeAgent:
             use_long_term_memory,
             require_retrieval_context,
         ))
+        self.session_memory_options.append(use_session_memory)
         return f"answer: {prompt}"
 
 
@@ -230,7 +233,7 @@ def test_baoview_plans_family_policy_count_and_explicit_self_query_differently()
 
 def test_baoview_registry_exposes_safe_member_summary_but_not_id_lookup():
     expected = {
-        "query_policies", "query_self_policies", "query_member_policies",
+        "query_policies", "query_named_policy", "query_self_policies", "query_member_policies",
         "query_related_member_policies", "get_family_summary", "get_family_members",
         "get_upcoming_payments", "get_target_member_insurance_summary",
         "calc", "search_web",
@@ -720,6 +723,85 @@ def test_executor_scopes_explicit_member_clause_query_to_that_members_policy_doc
     assert result.steps[0].tool == "query_member_policies"
     assert agent.tools.arguments["memberName"] == "侯甦丽"
     assert agent.run_options[-1] == (["b" * 32], False, True)
+
+
+@pytest.mark.parametrize(
+    ("question", "arguments", "expected_action"),
+    [
+        ("平安福的等待期多久？", {"policyName": "平安福"}, "tool"),
+        ("林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "林先生"}, "tool"),
+        ("平安福能报销吗？", {"policyName": "康宁"}, "clarify"),
+        ("林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "王女士"}, "clarify"),
+        ("林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "林"}, "clarify"),
+        ("我老婆的平安福能报销吗？", {"policyName": "平安福"}, "clarify"),
+        ("我的平安福能报销吗？", {"policyName": "平安福"}, "clarify"),
+    ],
+)
+def test_named_policy_plan_validates_original_target(question, arguments, expected_action):
+    planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+        "tool", "query_named_policy", arguments, question,
+    ))
+    step = planner.plan(question)[0]
+    assert step.action == expected_action
+
+
+def test_named_policy_retrieves_only_matched_policy_documents():
+    class PolicyTools(FakeTools):
+        def query_named_policy(self, arguments):
+            self.arguments = arguments
+            return json.dumps({
+                "sourceType": "structured_policy",
+                "policyMatch": "matched",
+                "policies": [{"id": "policy-a", "name": "平安福2025", "insured": "林先生"}],
+                "policyDocuments": [
+                    {"policyId": "policy-a", "documentId": "a" * 32},
+                    {"policyId": "policy-b", "documentId": "b" * 32},
+                ],
+            }, ensure_ascii=False)
+
+    question = "林先生的平安福等待期多久？"
+    agent = FakeAgent()
+    agent.tools = PolicyTools()
+    agent.model_call = lambda _: _baoview_response(
+        "tool", "query_named_policy",
+        {"policyName": "平安福", "insuredName": "林先生"}, question,
+    )
+    result = BaoviewPlannerExecutor(agent).run(question)
+
+    assert agent.tools.arguments == {
+        "policyName": "平安福", "insuredName": "林先生", "targetQuery": question,
+    }
+    assert agent.run_options == [(["a" * 32], False, True)]
+    assert agent.session_memory_options == [False]
+    assert "只根据与该保单关联的检索条款" in result.response
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"policyMatch": "ambiguous", "policies": [], "policyDocuments": []}, "无法唯一确定"),
+        ({"policyMatch": "not_found", "policies": [], "policyDocuments": []}, "没有找到"),
+        ({"policyMatch": "matched", "policies": [{"id": "p", "name": "平安福", "insured": "林先生"}],
+          "policyDocuments": []}, "没有关联已索引的条款"),
+        ({"policyMatch": "matched", "policies": [{"id": "p", "name": "康宁", "insured": "林先生"}],
+          "policyDocuments": [{"policyId": "p", "documentId": "a" * 32}]}, "无法安全"),
+        ({"policyMatch": "matched", "policies": [], "policyDocuments": []}, "无法安全"),
+    ],
+)
+def test_named_policy_without_verified_evidence_does_not_call_model(payload, message):
+    class PolicyTools(FakeTools):
+        def query_named_policy(self, _arguments):
+            return json.dumps({"sourceType": "structured_policy", **payload}, ensure_ascii=False)
+
+    agent = FakeAgent()
+    agent.tools = PolicyTools()
+    agent.model_call = lambda _: _baoview_response(
+        "tool", "query_named_policy", {"policyName": "平安福"}, "平安福的等待期",
+    )
+    result = BaoviewPlannerExecutor(agent).run("平安福的等待期")
+
+    assert message in result.response
+    assert agent.calls == []
 
 
 def test_executor_scopes_related_member_clause_query_to_verified_relationship_documents():

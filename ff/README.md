@@ -65,6 +65,8 @@ FF 本地会话有效期为 12 小时；页面退出会清除 FF 会话并跳转
 
 Baoview 提供家庭成员和保单结构化 API。启用 OIDC 后，聊天通过注册服务端点 `/integrations/baoview/query` 调用 `agent-starter`；旧 `/ff/query` 保留为兼容入口。Baoview 只从已验证的服务端会话签发带有 issuer `baoview`、audience `agent-starter`、`baoview.read` scope 和 request ID 的短期委托，并用独立服务凭证认证。Agent 查询 Baoview 数据时使用 `FF_AGENT_TOKEN` 调用 `/api/internal/tools/...`，且每次调用都必须附带匹配的 request ID 和有效委托；仅有工具令牌的请求会被拒绝。其他 Agent 客户端必须先登记服务策略；未启用 OIDC 的本机 `/query` 一般对话不会伪造用户身份，也不能访问 Baoview 数据工具。直接调用内部工具的外部集成必须迁移为提供受信任 Baoview 会话签发的委托。两个服务都在 Mac 主机运行时，配置如下。
 
+可在问题中写出保单名称或名称片段，查询单份保单及其已关联条款；若有多份匹配，请在同一个问题中同时写出更完整的保单名称和被保险人姓名。仍无法唯一确定时需在保单列表中核对。无关联且已索引的条款或检索不到证据时，不能确认保障和合同条件；名称及多目标识别是保守启发式。
+
 在 `agent-starter/.env` 中设置 FF 地址和共享随机令牌：
 
 ```dotenv

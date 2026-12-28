@@ -25,24 +25,35 @@ BAOVIEW_PLANNER_GUIDANCE = (
     "按明确姓名查询具体保单列表时使用 query_member_policies，memberName 必须逐字来自用户原话；"
     "按配偶、子女或父母查询具体保单列表时使用 query_related_member_policies，只传允许的关系类别，"
     "由服务端按已验证 principal 唯一解析。不要编造、传入或推断 memberId、policyId、身份或授权。"
+    "询问指定名称的单份保单信息或条款时使用 query_named_policy；policyName 必须逐字来自问题，"
+    "用户明确提供被保险人姓名时必须同时传 insuredName，姓名也必须逐字来自问题。"
+    "用户询问多份保单、对象不明确或无法确认单份目标时先澄清。"
     "若用户目标/意图歧义、工具选择信心不足或目标无法从原话确认，输出 action=clarify 并提出简短问题；"
     "绝不能把不明确的家庭请求默认当成本人查询。"
-    "护理、疾病或医疗费用保障问题必须先查询对应目标成员的保单，再只结合明确关联到这些保单的检索条款；"
+    "护理、疾病或医疗费用保障问题必须先查询指定保单或对应目标成员的保单，再只结合明确关联到这些保单的检索条款；"
     "没有目标且无法确定对象时先澄清。没有可对应条款时说明无法确认，不得根据险种名称推断承保或理赔。"
     "只有用户询问待缴保费或缴费日期时才使用 get_upcoming_payments。"
-    "其他合同等待期、除外责任、理赔条件等条款问题选择 respond。"
+    "未指定保单名称的其他合同等待期、除外责任、理赔条件等条款问题选择 respond。"
 )
 
 
 def _validate_baoview_arguments(tool: str, arguments: dict) -> None:
     for name, value in arguments.items():
-        if name in {"from", "to", "memberName", "policyType", "relationship"}:
+        if name in {"from", "to", "memberName", "policyType", "relationship", "policyName", "insuredName"}:
             if not isinstance(value, str) or len(value) > 500:
                 raise ValueError(f"Invalid {name} argument for {tool}.")
     if "relationship" in arguments and arguments["relationship"] not in {
         "配偶", "子女", "父母",
     }:
         raise ValueError("Invalid family relationship.")
+    if tool == "query_named_policy":
+        fields = [("policyName", 200), ("insuredName", 60)]
+        if any(
+            not arguments[name] or arguments[name] != arguments[name].strip()
+            or len(arguments[name]) > limit
+            for name, limit in fields if name in arguments
+        ):
+            raise ValueError("Invalid policy name or insured name.")
     if tool == "get_target_member_insurance_summary":
         required_fields = {
             "self": {"targetType"},
@@ -80,6 +91,18 @@ BAOVIEW_TOOL_REGISTRY = {
             "properties": {"query": "string", "limit": "integer 1-50"},
             "required": ["query"],
         },
+    ),
+    "query_named_policy": _baoview_tool(
+        "query_named_policy",
+        {
+            "description": "按问题中的保单名称片段唯一匹配单份保单及其已关联条款；如明确提到被保险人姓名，提供 insuredName，不得提供保单 ID。",
+            "properties": {
+                "policyName": "用户原话中的保单名称或名称片段",
+                "insuredName": "用户原话中明确指定的被保险人姓名，可选",
+            },
+            "required": ["policyName"],
+        },
+        user_task_argument="targetQuery",
     ),
     "query_member_policies": _baoview_tool(
         "query_member_policies",
@@ -238,6 +261,15 @@ class BaoviewPolicyTargetResolver:
         )
         return bool(re.search(prefix + re.escape(name) + suffix, task, re.IGNORECASE))
 
+    @staticmethod
+    def explicit_insured_target(task: str, name: str) -> bool:
+        prefix = (
+            r"(?:^|[\s,，。？！?!:：、\"'“”‘’]|请问|查询|查看|看看|关于|"
+            r"帮我查一下|帮我查询|被保险人(?:是|为)?|我老婆|我妻子|我老公|我丈夫)"
+        )
+        suffix = r"(?=$|[\s,，。？！?!:：、\"'“”‘’]|的|投保|被保|购买|买的|名下|有没有)"
+        return bool(re.search(prefix + re.escape(name) + suffix, task))
+
 
 class BaoviewPlanner(Planner):
     """Use the LLM as the only Baoview semantic routing entry point."""
@@ -267,6 +299,7 @@ class BaoviewPlanner(Planner):
             "query_self_policies",
             "query_related_member_policies",
             "get_target_member_insurance_summary",
+            "query_named_policy",
         }
         targeted = [
             step for step in steps
@@ -289,7 +322,23 @@ class BaoviewPlanner(Planner):
             step.arguments.get("targetType")
             if step.tool == "get_target_member_insurance_summary" else None
         )
-        if step.tool == "query_member_policies" or summary_target == "name":
+        if step.tool == "query_named_policy":
+            if any(value not in task for value in step.arguments.values()):
+                return [self._clarify("请在问题中明确写出保单名称和被保险人姓名。")]
+            if (
+                "insuredName" in step.arguments
+                and not BaoviewPolicyTargetResolver.explicit_insured_target(
+                    task, step.arguments["insuredName"]
+                )
+            ):
+                return [self._clarify("请写出完整的被保险人姓名。")]
+            remaining = task.replace(step.arguments["policyName"], "")
+            if "insuredName" not in step.arguments and (
+                BaoviewPolicyTargetResolver.related_policy_target(remaining) is not None
+                or re.search(r"我的|我本人|我自己", remaining)
+            ):
+                return [self._clarify("请写出这份保单的被保险人姓名。")]
+        elif step.tool == "query_member_policies" or summary_target == "name":
             name = step.arguments["memberName"]
             if (
                 not BaoviewPolicyTargetResolver.explicit_named_target(task, name)

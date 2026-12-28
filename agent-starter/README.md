@@ -108,7 +108,14 @@ the planner prompt and executor then pick it up without changing routing
 algorithm code. Keep target evidence validation in place: named members must
 appear verbatim in the user request, identity comes only from request-bound
 delegation, and FF remains authoritative for principal and relationship
-resolution. The safe `get_target_member_insurance_summary` tool resolves a
+resolution. `query_named_policy` accepts a policy-name fragment from the
+original question and an optional explicit insured name; Baoview resolves it
+uniquely and returns only its indexed linked documents. Ambiguous matches
+require a fuller name and insured name in the same question. The answer path
+retrieves only those document IDs without session or long-term memory; missing
+or unavailable evidence cannot establish contract terms. Name and multi-target
+checks are conservative heuristics, not complete intent parsing.
+The safe `get_target_member_insurance_summary` tool resolves a
 single self, relationship, or named target server-side and returns policy
 count, types, and annual premium; ambiguous targets require clarification.
 The summary is formatted directly from the validated data and is not a

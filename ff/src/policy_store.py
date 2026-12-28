@@ -282,6 +282,36 @@ def list_policies(database_path: Path, *, query: str = "", limit: int = 100) -> 
     return [json.loads(row[0]) for row in rows]
 
 
+def find_named_policies(
+    database_path: Path, name: str, insured: str = "",
+) -> list[dict[str, Any]]:
+    """Return up to two matches so callers can distinguish unique from ambiguous."""
+    initialize_store(database_path)
+    name = name.casefold()
+    insured = insured.strip().casefold()
+    matches = []
+    with sqlite3.connect(database_path) as connection:
+        rows = connection.execute(
+            "SELECT name, insured, data FROM policies ORDER BY updated_at DESC"
+        )
+        for policy_name, policy_insured, data in rows:
+            if name in policy_name.casefold() and (
+                not insured or policy_insured.strip().casefold() == insured
+            ):
+                matches.append(json.loads(data))
+                if len(matches) == 2:
+                    break
+    return matches
+
+
+def mentions_policy_name(database_path: Path, text: str) -> bool:
+    initialize_store(database_path)
+    text = text.casefold()
+    with sqlite3.connect(database_path) as connection:
+        rows = connection.execute("SELECT DISTINCT name FROM policies")
+        return any(len(name) >= 2 and name.casefold() in text for (name,) in rows)
+
+
 def replace_policies(database_path: Path, values: Any) -> list[dict[str, Any]]:
     if not isinstance(values, list):
         raise PolicyValidationError("导入数据必须是保单数组。")

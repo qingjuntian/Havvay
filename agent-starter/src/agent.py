@@ -574,10 +574,11 @@ class Agent:
         retrieval_document_ids: Optional[List[str]] = None,
         use_long_term_memory: bool = True,
         require_retrieval_context: bool = False,
+        use_session_memory: bool = True,
     ) -> str:
         prompt = self.safety.validate(prompt)
         self.last_usage = self._empty_usage()
-        history = self.memory.get(session_id)
+        history = self.memory.get(session_id) if use_session_memory else []
         is_follow_up = self._is_follow_up(prompt, history)
         long_term_ctx = (
             self.long_term_memory.search(prompt, top_k=2)
@@ -596,10 +597,11 @@ class Agent:
             )
         if require_retrieval_context and not ctx:
             response = (
-                "没有检索到与当前本人保单明确关联的条款文档，"
-                "因此无法确认护理费用的保障责任或理赔条件。"
+                "没有检索到与当前目标保单明确关联的条款文档，"
+                "因此无法确认护理费用或其他合同事项的保障责任和理赔条件。"
             )
-            self.memory.add(session_id, prompt, response)
+            if use_session_memory:
+                self.memory.add(session_id, prompt, response)
             return response
         # 2. assemble prompt
         memory_block = "\n---\n".join(long_term_ctx) if long_term_ctx else "No relevant long-term memory found."
@@ -638,7 +640,8 @@ the documents.
             # 4. call model
             with model_call_stage("answer"):
                 response = self.model_call(full)
-        self.memory.add(session_id, prompt, response)
+        if use_session_memory:
+            self.memory.add(session_id, prompt, response)
         if use_long_term_memory:
             self.long_term_memory.add(session_id, prompt, response)
         return response

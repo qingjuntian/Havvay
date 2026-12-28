@@ -322,11 +322,16 @@ class Executor:
             step.action == "tool" and step.tool == "get_target_member_insurance_summary"
             for step in steps
         )
+        has_named_single_policy_query = any(
+            step.action == "tool" and step.tool == "query_named_policy"
+            for step in steps
+        )
         has_targeted_policy_query = (
             has_self_policy_query
             or has_named_policy_query
             or has_related_policy_query
             or has_member_summary
+            or has_named_single_policy_query
         )
         if has_targeted_policy_query and (
             len(steps) != 1 or steps[0].action != "tool"
@@ -381,7 +386,7 @@ class Executor:
             outputs.append(output)
             if step.action == "tool":
                 memory = getattr(self.agent, "memory", None)
-                if memory is not None:
+                if memory is not None and step.tool != "query_named_policy":
                     memory.add(session_id, validated_input, output)
                 long_term_memory = getattr(self.agent, "long_term_memory", None)
                 if long_term_memory is not None and step.tool not in {
@@ -389,8 +394,12 @@ class Executor:
                     "query_member_policies",
                     "query_related_member_policies",
                     "get_target_member_insurance_summary",
+                    "query_named_policy",
                 }:
                     long_term_memory.add(session_id, validated_input, output)
+
+        if has_named_single_policy_query:
+            return self._answer_named_policy(steps, outputs, session_id, user_task)
 
         structured_policy_tools = {
             "query_policies", "query_member_policies", "query_self_policies",
@@ -590,6 +599,81 @@ class Executor:
                 response = self.agent.run(summary_prompt, session_id=session_id)
             outputs.append(response)
         return ExecutionResult(response=response, steps=list(steps), outputs=outputs)
+
+    def _answer_named_policy(self, steps, outputs, session_id, user_task):
+        try:
+            payload = json.loads(outputs[0])
+        except (TypeError, json.JSONDecodeError):
+            payload = None
+        failure = "暂时无法安全查询指定保单，请稍后重试。"
+        if not isinstance(payload, dict) or payload.get("sourceType") != "structured_policy":
+            return ExecutionResult(response=failure, steps=list(steps), outputs=outputs)
+        match = payload.get("policyMatch")
+        if match == "ambiguous":
+            return ExecutionResult(
+                response="无法唯一确定目标保单或被保险人，请在同一个问题中写明更完整的保单名称和被保险人姓名；若仍有多份，请在保单列表中核对。",
+                steps=list(steps), outputs=outputs,
+            )
+        if match == "not_found":
+            return ExecutionResult(
+                response="没有找到匹配的保单，请核对保单名称和被保险人姓名。",
+                steps=list(steps), outputs=outputs,
+            )
+        policies = payload.get("policies")
+        documents = payload.get("policyDocuments")
+        if (
+            match != "matched" or not isinstance(policies, list) or len(policies) != 1
+            or not isinstance(policies[0], dict) or not isinstance(documents, list)
+        ):
+            return ExecutionResult(response=failure, steps=list(steps), outputs=outputs)
+        policy = policies[0]
+        name = policy.get("name")
+        policy_id = policy.get("id")
+        insured = policy.get("insured")
+        expected = steps[0].arguments
+        if (
+            not isinstance(name, str) or expected["policyName"].casefold() not in name.casefold()
+            or not isinstance(policy_id, str) or not policy_id
+            or not isinstance(insured, str)
+            or ("insuredName" in expected
+                and insured.strip().casefold() != expected["insuredName"].strip().casefold())
+        ):
+            return ExecutionResult(response=failure, steps=list(steps), outputs=outputs)
+        document_ids = list(dict.fromkeys(
+            document["documentId"] for document in documents
+            if isinstance(document, dict) and document.get("policyId") == policy_id
+            and isinstance(document.get("documentId"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", document["documentId"])
+        ))
+        if not document_ids:
+            frequency = {
+                "yearly": "每年", "half-yearly": "每半年",
+                "quarterly": "每季度", "monthly": "每月",
+            }.get(policy.get("frequency"), "缴费频率未填写")
+            premium = policy.get("premium")
+            premium_text = (
+                f"；每期保费：{premium}（{frequency}）"
+                if isinstance(premium, (int, float)) and not isinstance(premium, bool)
+                and math.isfinite(premium) else ""
+            )
+            response = (
+                f"找到保单“{name}”（被保险人：{insured or '未填写'}"
+                f"；保险公司：{policy.get('company') or '未填写'}{premium_text}）。"
+                "但没有关联已索引的条款，无法确认条款内容或保障责任。"
+            )
+        else:
+            prompt = (
+                f"用户问题：{user_task}\n\n"
+                f"服务端确认的唯一保单：{json.dumps(policy, ensure_ascii=False)}\n\n"
+                "只根据与该保单关联的检索条款回答；不要根据保单名称或险种推断保障或理赔。"
+                "未检索到足够条款证据时明确说明无法确认，并提醒以正式合同和保险公司核实为准。"
+            )
+            response = self.agent.run(
+                prompt, session_id=session_id, retrieval_document_ids=document_ids,
+                use_long_term_memory=False, require_retrieval_context=True,
+                use_session_memory=False,
+            )
+        return ExecutionResult(response=response, steps=list(steps), outputs=outputs + [response])
 
     def _execute_tool(self, step, validated_input, user_task=None):
         definition = self.tool_registry.get(step.tool)

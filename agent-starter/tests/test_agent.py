@@ -123,6 +123,25 @@ def test_scoped_policy_answer_fails_closed_without_retrieved_contract_context():
     assert retriever.document_scopes == [["a" * 32]]
 
 
+def test_scoped_answer_can_exclude_session_history_and_memory_writes():
+    retriever = StubRetriever()
+    agent = Agent(retriever=retriever)
+    agent.memory.add("test", "previous policy", "unrelated contract")
+    before = agent.memory.get("test")
+    prompts = []
+    agent.model_call = lambda prompt: prompts.append(prompt) or "scoped answer"
+
+    answer = agent.run(
+        "specific policy", session_id="test", retrieval_document_ids=["a" * 32],
+        use_long_term_memory=False, require_retrieval_context=True, use_session_memory=False,
+    )
+
+    assert answer == "scoped answer"
+    assert "unrelated contract" not in prompts[0]
+    assert agent.memory.get("test") == before
+    assert retriever.document_scopes == [["a" * 32]]
+
+
 def test_agent_records_model_usage_and_cost(monkeypatch):
     class Usage:
         prompt_tokens = 100
