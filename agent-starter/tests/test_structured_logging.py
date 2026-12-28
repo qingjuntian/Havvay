@@ -524,6 +524,56 @@ def test_full_payloads_require_explicit_development_environment(monkeypatch, env
     assert planned_step["reason"] == "available"
 
 
+@pytest.mark.parametrize("environment", ["development", "production"])
+def test_llm_planner_logs_steps_before_validation_with_payload_gating(
+    monkeypatch, environment
+):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", environment)
+    planner = Planner(model_call=lambda _prompt: json.dumps({
+        "steps": [
+            {
+                "action": "tool",
+                "tool": "calc",
+                "arguments": {"expression": "private expression"},
+                "input": "private input token=secret-value",
+            },
+            {
+                "action": "tool",
+                "tool": "private unregistered tool",
+                "arguments": {"query": "private argument"},
+                "input": "private second input",
+            },
+        ]
+    }))
+    token = request_id_context.set("planner-request")
+    try:
+        with pytest.raises(ValueError, match="Unsupported planned tool"):
+            planner._llm_plan("private task")
+    finally:
+        request_id_context.reset(token)
+
+    records = [
+        json.loads(line) for line in stream.getvalue().splitlines()
+        if json.loads(line)["event"] == "agent.plan.llm_step"
+    ]
+    assert len(records) == 2
+    assert [record["step_id"] for record in records] == ["step-1", "step-2"]
+    assert all(record["request_id"] == "planner-request" for record in records)
+    assert records[0]["action"] == "tool"
+    assert records[0]["tool"] == "calc"
+    if environment == "development":
+        assert records[0]["arguments"] == {"expression": "private expression"}
+        assert records[0]["step_input"] == "private input token=[REDACTED]"
+        assert records[1]["tool"] == "private unregistered tool"
+        assert records[1]["arguments"] == {"query": "private argument"}
+    else:
+        assert records[1]["tool"] == "unregistered"
+        assert all("arguments" not in record and "step_input" not in record for record in records)
+        assert "private" not in stream.getvalue()
+    assert "secret-value" not in stream.getvalue()
+
+
 def test_plan_trace_records_source_reason_and_step_lifecycle(monkeypatch):
     stream = _capture_logs(monkeypatch)
     monkeypatch.setenv("AGENT_ENVIRONMENT", "development")

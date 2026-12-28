@@ -139,6 +139,9 @@ class Tools:
             {"relationship": relationship},
         )
 
+    def get_target_member_insurance_summary(self, arguments) -> str:
+        return self._query_ff("get_target_member_insurance_summary", arguments)
+
     def get_upcoming_payments(self, arguments) -> str:
         if not isinstance(arguments, dict):
             arguments = {}

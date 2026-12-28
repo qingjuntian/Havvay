@@ -3,12 +3,17 @@
 from dataclasses import dataclass, field
 from datetime import date
 import json
+import logging
+import math
 import re
 import time
 from typing import Callable, List, Optional
 
 from .safety import SafetyLayer
 from .structured_logging import (
+    content_fields,
+    development_payload_logging_enabled,
+    event,
     model_call_stage,
     record_plan,
     record_step_completed,
@@ -25,6 +30,7 @@ class ToolDefinition:
     handler: str
     argument_name: Optional[str] = None
     validate_arguments: Optional[Callable[[str, dict], None]] = None
+    user_task_argument: Optional[str] = None
 
 
 TOOL_REGISTRY = {
@@ -149,6 +155,26 @@ class Planner:
             tool = raw.get("tool")
             arguments = raw.get("arguments", {})
             step_input = str(raw.get("input") or task).strip()
+            development = development_payload_logging_enabled()
+            event(
+                logging.INFO,
+                "agent.plan.llm_step",
+                "LLM planner step received",
+                step_id=f"step-{index}",
+                action=(
+                    action if development or (
+                        isinstance(action, str)
+                        and action in {"tool", "respond", "clarify"}
+                    ) else "invalid"
+                ),
+                tool=(
+                    tool if development or tool is None or (
+                        isinstance(tool, str) and tool in self.tool_registry
+                    ) else "unregistered"
+                ),
+                **content_fields("arguments", arguments),
+                **content_fields("step_input", step_input),
+            )
             self.safety.validate(step_input)
             if not isinstance(arguments, dict):
                 raise ValueError("Planner arguments must be an object.")
@@ -292,10 +318,15 @@ class Executor:
             step.action == "tool" and step.tool == "query_related_member_policies"
             for step in steps
         )
+        has_member_summary = any(
+            step.action == "tool" and step.tool == "get_target_member_insurance_summary"
+            for step in steps
+        )
         has_targeted_policy_query = (
             has_self_policy_query
             or has_named_policy_query
             or has_related_policy_query
+            or has_member_summary
         )
         if has_targeted_policy_query and (
             len(steps) != 1 or steps[0].action != "tool"
@@ -326,7 +357,7 @@ class Executor:
                 if step.action == "tool":
                     output = run_tool(
                         step.tool,
-                        lambda: self._execute_tool(step, validated_input),
+                        lambda: self._execute_tool(step, validated_input, user_task),
                         arguments=step.arguments,
                     )
                 elif step.action == "respond":
@@ -357,12 +388,14 @@ class Executor:
                     "query_self_policies",
                     "query_member_policies",
                     "query_related_member_policies",
+                    "get_target_member_insurance_summary",
                 }:
                     long_term_memory.add(session_id, validated_input, output)
 
         structured_policy_tools = {
             "query_policies", "query_member_policies", "query_self_policies",
             "query_related_member_policies",
+            "get_target_member_insurance_summary",
             "get_family_summary", "get_family_members",
             "get_upcoming_payments"
         }
@@ -438,7 +471,49 @@ class Executor:
                     steps=list(steps),
                     outputs=outputs,
                 )
-            if not isinstance(targeted_policy_payload.get("policies"), list):
+            if has_member_summary:
+                member = targeted_policy_payload.get("member")
+                if (
+                    not isinstance(member, dict)
+                    or not member.get("id")
+                    or not isinstance(member.get("name"), str)
+                    or not member["name"].strip()
+                    or not isinstance(member.get("policyCount"), int)
+                    or isinstance(member.get("policyCount"), bool)
+                    or member["policyCount"] < 0
+                    or not isinstance(member.get("annualPremium"), (int, float))
+                    or isinstance(member.get("annualPremium"), bool)
+                    or (
+                        isinstance(member["annualPremium"], float)
+                        and not math.isfinite(member["annualPremium"])
+                    )
+                    or member["annualPremium"] < 0
+                    or not isinstance(member.get("policyTypes"), list)
+                    or any(not isinstance(item, str) for item in member["policyTypes"])
+                ):
+                    return ExecutionResult(
+                        response="暂时无法安全核实目标成员的保险汇总；请稍后重试。",
+                        steps=list(steps),
+                        outputs=outputs,
+                    )
+                if requires_clause_context:
+                    return ExecutionResult(
+                        response="保险汇总不能确认保障责任，请明确需要查询的保单条款。",
+                        steps=list(steps),
+                        outputs=outputs,
+                    )
+                types = "、".join(item for item in member["policyTypes"] if item) or "未记录"
+                response = (
+                    f"{member['name']}的保险汇总：保单数量：{member['policyCount']}；"
+                    f"年度保费：{member['annualPremium']}；险种：{types}。"
+                    "此汇总不能确认具体保障或理赔条件。"
+                )
+                return ExecutionResult(
+                    response=response,
+                    steps=list(steps),
+                    outputs=outputs + [response],
+                )
+            elif not isinstance(targeted_policy_payload.get("policies"), list):
                 return ExecutionResult(
                     response="暂时无法安全核实目标成员的保单；请稍后重试。",
                     steps=list(steps),
@@ -455,7 +530,7 @@ class Executor:
                 )
             policy_ids = {
                 str(policy.get("id") or "")
-                for policy in targeted_policy_payload["policies"]
+                for policy in targeted_policy_payload.get("policies", [])
                 if isinstance(policy, dict) and policy.get("id")
             }
             policy_documents = targeted_policy_payload.get("policyDocuments")
@@ -516,7 +591,7 @@ class Executor:
             outputs.append(response)
         return ExecutionResult(response=response, steps=list(steps), outputs=outputs)
 
-    def _execute_tool(self, step, validated_input):
+    def _execute_tool(self, step, validated_input, user_task=None):
         definition = self.tool_registry.get(step.tool)
         if definition is None:
             raise ValueError(f"Unsupported tool: {step.tool}")
@@ -526,7 +601,12 @@ class Executor:
         if definition.argument_name:
             argument = step.arguments.get(definition.argument_name, validated_input)
             return handler(argument)
-        return handler(step.arguments)
+        arguments = step.arguments
+        if definition.user_task_argument:
+            if not user_task or definition.user_task_argument in arguments:
+                raise ValueError("Original user task is required for this tool.")
+            arguments = {**arguments, definition.user_task_argument: user_task}
+        return handler(arguments)
 
 
 class PlannerExecutor:

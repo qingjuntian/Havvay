@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import io
 import json
+from pathlib import Path
 import pytest
 from auth_store import ensure_auth_user, initialize_member_roles
 from member_store import create_member, get_member, update_member
@@ -438,6 +439,162 @@ def test_internal_member_policy_tool_returns_structured_policy_details(monkeypat
         "totalCount": 1,
         "truncated": False,
     })]
+
+
+def test_internal_member_summary_resolves_targets_and_calculates_totals(monkeypatch, tmp_path):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    for member_id, name, relationship in (
+        ("self", "林先生", "本人"),
+        ("spouse", "王女士", "配偶"),
+    ):
+        create_member(database, {
+            "id": member_id, "name": name, "relationship": relationship,
+            "birthDate": "1990-01-01", "isPrimary": member_id == "self",
+        })
+    create_policy(database, {
+        "id": "spouse-policy", "name": "医疗险", "insured": "王女士",
+        "insuredMemberId": "spouse", "type": "医疗险",
+        "premium": 100, "frequency": "monthly", "startDate": "2021-01-01",
+    })
+    headers = _delegated_tool_headers(
+        monkeypatch, str(uuid.uuid4()), family_match="matched", member_id="self"
+    )
+    for body, expected_id, count, premium in (
+        ({"targetType": "self", "targetQuery": "我本人保险汇总"}, "self", 0, 0),
+        ({"targetType": "relationship", "relationship": "配偶",
+          "targetQuery": "我老婆的保险汇总"}, "spouse", 1, 1200),
+        ({"targetType": "name", "memberName": "王女士",
+          "targetQuery": "王女士的保险汇总"}, "spouse", 1, 1200),
+    ):
+        handler = FakeHandler(body, headers=headers)
+        handler.internal_tool("get_target_member_insurance_summary")
+        status, result = handler.responses[0]
+        assert status == 200
+        assert result["memberMatch"] == "matched"
+        assert result["member"]["id"] == expected_id
+        assert result["member"]["policyCount"] == count
+        assert result["member"]["annualPremium"] == premium
+
+
+def test_internal_member_summary_rejects_ambiguous_names_and_unverified_identity(
+    monkeypatch, tmp_path
+):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    for member_id, name, relationship in (
+        ("self", "林先生", "本人"),
+        ("spouse-a", "王女士", "配偶"),
+        ("spouse-b", "王女士", "配偶"),
+    ):
+        create_member(database, {
+            "id": member_id, "name": name, "relationship": relationship,
+            "birthDate": "1990-01-01",
+        })
+    matched = _delegated_tool_headers(
+        monkeypatch, str(uuid.uuid4()), family_match="matched", member_id="self"
+    )
+    for body in (
+        {"targetType": "name", "memberName": "王女士", "targetQuery": "王女士的保险汇总"},
+        {"targetType": "name", "memberName": "林先生", "targetQuery": "林先生的保险和王女士的保险汇总"},
+        {"targetType": "self", "targetQuery": "我和王女士的保险汇总"},
+        {"targetType": "relationship", "relationship": "配偶", "targetQuery": "我老婆的保险汇总"},
+    ):
+        handler = FakeHandler(body, headers=matched)
+        handler.internal_tool("get_target_member_insurance_summary")
+        assert handler.responses == [(200, {
+            "sourceType": "structured_policy", "memberMatch": "ambiguous", "member": None,
+        })]
+
+    unmatched = _delegated_tool_headers(monkeypatch, str(uuid.uuid4()))
+    handler = FakeHandler(
+        {"targetType": "self", "targetQuery": "我本人保险汇总"}, headers=unmatched
+    )
+    handler.internal_tool("get_target_member_insurance_summary")
+    assert handler.responses[0][1]["memberMatch"] == "unmatched"
+    assert handler.responses[0][1]["member"] is None
+
+    duplicate_self = _delegated_tool_headers(
+        monkeypatch, str(uuid.uuid4()), family_match="matched", member_id="spouse-a"
+    )
+    handler = FakeHandler(
+        {"targetType": "self", "targetQuery": "我本人保险汇总"}, headers=duplicate_self
+    )
+    handler.internal_tool("get_target_member_insurance_summary")
+    assert handler.responses[0][1]["memberMatch"] == "ambiguous"
+    assert handler.responses[0][1]["member"] is None
+
+    forged = FakeHandler(
+        {"targetType": "self", "targetQuery": "我本人保险汇总", "memberId": "spouse-a"},
+        headers=matched,
+    )
+    forged.internal_tool("get_target_member_insurance_summary")
+    assert forged.responses[0][0] == 400
+    missing = FakeHandler({"targetType": "self", "targetQuery": "我本人保险汇总"})
+    missing.internal_tool("get_target_member_insurance_summary")
+    assert missing.responses[0][0] == 401
+
+
+def test_member_summary_planner_to_baoview_tool(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "agent-starter"))
+    from src.baoview_planner import BaoviewPlannerExecutor
+    from src.safety import SafetyLayer
+    from src.tools import Tools
+    import src.tools as agent_tools
+
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "member-1", "name": "林先生", "relationship": "本人",
+        "birthDate": "1990-01-01",
+    })
+    create_policy(database, {
+        "id": "policy-1", "name": "医疗险", "insured": "林先生",
+        "insuredMemberId": "member-1", "type": "医疗险",
+        "premium": 100, "frequency": "monthly", "startDate": "2021-01-01",
+    })
+    request_id = str(uuid.uuid4())
+    headers = _delegated_tool_headers(
+        monkeypatch, request_id, family_match="matched", member_id="member-1"
+    )
+    requests = []
+
+    def call_baoview(request, timeout):
+        requests.append(json.loads(request.data))
+        handler = FakeHandler(requests[-1], headers={
+            "Authorization": request.get_header("Authorization"),
+            "X-Baoview-Delegation": request.get_header("X-baoview-delegation"),
+            "X-Request-ID": request.get_header("X-request-id"),
+        })
+        handler.internal_tool("get_target_member_insurance_summary")
+        status, result = handler.responses[0]
+        assert status == 200
+        return FakeResponse(json.dumps(result, ensure_ascii=False).encode())
+
+    monkeypatch.setattr(agent_tools, "urlopen", call_baoview)
+
+    class Agent:
+        safety = SafetyLayer()
+        tools = Tools(
+            ff_delegation=headers["X-Baoview-Delegation"], request_id=request_id
+        )
+
+        def model_call(self, _prompt):
+            return json.dumps({"steps": [{
+                "action": "tool", "tool": "get_target_member_insurance_summary",
+                "arguments": {"targetType": "name", "memberName": "林先生"},
+                "input": "林先生的保险汇总",
+            }]}, ensure_ascii=False)
+
+        def run(self, prompt, **kwargs):
+            raise AssertionError("Summary must not use a model to infer coverage.")
+
+    result = BaoviewPlannerExecutor(Agent()).run("林先生的保险汇总")
+    assert requests == [{
+        "targetType": "name", "memberName": "林先生", "targetQuery": "林先生的保险汇总",
+    }]
+    assert "保单数量：1" in result.response
+    assert "年度保费：1200" in result.response
 
 
 def test_internal_related_member_tool_resolves_unique_spouse_and_linked_terms(

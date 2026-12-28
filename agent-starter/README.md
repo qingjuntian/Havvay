@@ -2,6 +2,10 @@
 
 Minimal FastAPI agent starter for RAG, memory, tools, and model calls.
 
+For the current service architecture and application boundaries, see
+[Architecture](DESIGN.md); for the cross-service trust contract, see
+[Agent Service Integration Design](../docs/design/agent-service-integration.md).
+
 ## Prerequisites
 
 - macOS, Linux, or Windows with VS Code
@@ -51,7 +55,8 @@ arguments/results, and model inputs/outputs are included only when
 `AGENT_ENVIRONMENT=development`. Tool records include actual execution order,
 outcome, duration, and result size/count; model-call records include
 provider/model, stage, token counts and source, cache status, duration, and
-estimated cost.
+estimated cost. `agent.plan.llm_step` records each model-produced step before
+validation; its arguments and step input are included only in development.
 
 Request summaries aggregate tool order, tokens, and estimated cost across model
 calls. Configure the per-million-token input and output rates with
@@ -103,8 +108,15 @@ the planner prompt and executor then pick it up without changing routing
 algorithm code. Keep target evidence validation in place: named members must
 appear verbatim in the user request, identity comes only from request-bound
 delegation, and FF remains authoritative for principal and relationship
-resolution. The model is limited to the nine registered tools; the internal
-`get_member_insurance_summary` method is not exposed. The common `Planner`
+resolution. The safe `get_target_member_insurance_summary` tool resolves a
+single self, relationship, or named target server-side and returns policy
+count, types, and annual premium; ambiguous targets require clarification.
+The summary is formatted directly from the validated data and is not a
+substitute for policy-linked clause evidence. Named-target checks are
+conservative and may require rephrasing; they cannot prove intent for every
+natural-language request. The internal
+ID-based `get_member_insurance_summary` method remains unexposed to the model.
+The common `Planner`
 remains service-neutral, and Bookview continues through its dedicated agent
 path. For integrated agent queries, the response returns the client-supplied
 session ID; the service and authenticated principal prefix is used only
@@ -324,8 +336,9 @@ can request a registered Skill with `load_skill`, bounded by the existing
 tool/round limits and separate loaded-Skill, file-size, token, and dynamic
 attempt limits. Skills contain instructions only; Bookview's existing
 authorization and read-only tools remain authoritative. Bookview logs retain
-request correlation and Skill metadata without recording the query or private
-book/read data.
+request correlation and Skill metadata. Its Agent query-start event currently
+records the question in all environments; development also logs a response
+preview. Treat these logs as sensitive.
 
 Coordinated query:
 

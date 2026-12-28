@@ -1,7 +1,8 @@
 # Bookview + Agent 集成架构与实现设计
 
 **文档版本：** 1.0  
-**状态：** Architecture Approved / Ready for Implementation  
+**状态：** 历史方案，保留设计背景；不是当前实现或授权契约。当前实现见 [Bookview 架构](../DESIGN.md) 和 [Agent 集成设计](../../docs/design/agent-service-integration.md)。本文中的待实现清单、示例接口与信任假设可能已经过时。
+
 **适用项目：** Bookview、Agent Service（agent-starter）  
 **目标读者：** GitHub Copilot、开发人员  
 **设计范围：** Bookview 第一阶段 AI 能力集成

@@ -1,7 +1,9 @@
 # ADR-001: Phase 1 Architecture Baseline and Contracts
 
 ## Status
-Accepted (Phase 1 Baseline)
+Historical Phase 1 baseline. This records earlier decisions and is not the
+current implementation contract. See [current architecture](../../DESIGN.md)
+and [service integration](../../../docs/design/agent-service-integration.md).
 
 ## Context
 The `agent-starter` repository was built as a clean, transparent Python & FastAPI AI-agent runtime to demonstrate core agent mechanics without heavy framework abstractions. Before beginning Phase 2 (Production Agent Engineering), this document establishes the baseline architecture, public API contracts, state lifecycle, and explicit single-process limitations.

@@ -367,6 +367,35 @@ def extract_term_metadata(text: str, filename: str = "") -> dict[str, str]:
     return metadata
 
 
+def _related_member_candidates(principal, members, relationship):
+    if principal.get("relationship") == "本人":
+        return [
+            member for member in members
+            if member.get("id") != principal["id"]
+            and member.get("relationship") == relationship
+        ]
+    if principal.get("relationship") == "配偶" and relationship == "配偶":
+        return [
+            member for member in members
+            if member.get("id") != principal["id"]
+            and (member.get("relationship") == "本人" or member.get("isPrimary"))
+        ]
+    return []
+
+
+def _mentions_other_member(query, members, target_name):
+    target_spans = [
+        (match.start(), match.end())
+        for match in re.finditer(re.escape(target_name), query)
+    ]
+    return any(
+        not any(start <= match.start() and match.end() <= end
+                for start, end in target_spans)
+        for member in members if member["name"] != target_name
+        for match in re.finditer(re.escape(member["name"]), query)
+    )
+
+
 class LocalAppHandler(BaseHTTPRequestHandler):
     extractor: list[str] | Path | str
 
@@ -1484,6 +1513,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                     "query_member_policies",
                     "query_self_policies",
                     "query_related_member_policies",
+                    "get_target_member_insurance_summary",
                 }
                 policies = result.get("policies") if isinstance(result, dict) else None
                 resolution_reason = reason_by_match.get(
@@ -1592,6 +1622,81 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                     self.send_json(404, {"error": "家庭成员不存在。"})
                     return
                 result = {"member": member}
+            elif tool_name == "get_target_member_insurance_summary":
+                target_type = body.get("targetType")
+                fields = {
+                    "self": {"targetType", "targetQuery"},
+                    "relationship": {"targetType", "relationship", "targetQuery"},
+                    "name": {"targetType", "memberName", "targetQuery"},
+                }
+                if not isinstance(target_type, str) or set(body) != fields.get(target_type):
+                    raise ValueError("成员汇总目标无效。")
+                query = body["targetQuery"]
+                if not isinstance(query, str) or not query.strip() or len(query) > 4000:
+                    raise ValueError("成员汇总问题无效。")
+                members = list_members(POLICY_DATABASE, limit=200)
+                target = None
+                member_match = "not_found"
+                if target_type == "name":
+                    name = body["memberName"]
+                    if (
+                        not isinstance(name, str) or not name
+                        or name.strip() != name or len(name) > 60 or name not in query
+                    ):
+                        raise ValueError("成员姓名必须来自用户问题。")
+                    matches = [
+                        member for member in members
+                        if "".join(member["name"].split()).casefold()
+                        == "".join(name.split()).casefold()
+                    ]
+                    if len(matches) > 1:
+                        member_match = "ambiguous"
+                    elif matches:
+                        target = matches[0]
+                else:
+                    attributes = claims["attributes"]
+                    family_match = attributes.get("family_match", "unmatched")
+                    member_id = attributes.get("member_id")
+                    if target_type == "relationship" and body["relationship"] not in {
+                        "配偶", "子女", "父母",
+                    }:
+                        raise ValueError("家庭关系筛选无效。")
+                    if family_match not in {"matched", "linked"} or not member_id:
+                        member_match = family_match if family_match in {
+                            "unmatched", "ambiguous", "linked",
+                        } else "unmatched"
+                    else:
+                        principal = get_member(POLICY_DATABASE, member_id)
+                        if principal is not None and target_type == "self":
+                            target = principal
+                        elif principal is not None:
+                            candidates = _related_member_candidates(
+                                principal, members, body["relationship"]
+                            )
+                            if len(candidates) > 1:
+                                member_match = "ambiguous"
+                            elif candidates:
+                                target = candidates[0]
+                if target is not None:
+                    normalized_name = "".join(target["name"].split()).casefold()
+                    same_name_count = sum(
+                        "".join(member["name"].split()).casefold() == normalized_name
+                        for member in members
+                    )
+                    if same_name_count != 1 or _mentions_other_member(query, members, target["name"]):
+                        member_match = "ambiguous"
+                        target = None
+                if target is not None:
+                    summary = next(
+                        (item for item in member_insurance_summaries(POLICY_DATABASE)
+                         if item["id"] == target["id"]),
+                        None,
+                    )
+                    if summary is None:
+                        raise ValueError("无法核实目标成员保险汇总。")
+                    result = {"memberMatch": "matched", "member": summary}
+                else:
+                    result = {"memberMatch": member_match, "member": None}
             elif tool_name == "query_member_policies":
                 result = query_member_policies(
                     POLICY_DATABASE,
@@ -1674,26 +1779,9 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                             POLICY_DATABASE,
                             limit=200,
                         )
-                        if principal.get("relationship") == "本人":
-                            candidates = [
-                                candidate for candidate in household_members
-                                if candidate.get("id") != principal["id"]
-                                and candidate.get("relationship") == relationship
-                            ]
-                        elif (
-                            principal.get("relationship") == "配偶"
-                            and relationship == "配偶"
-                        ):
-                            candidates = [
-                                candidate for candidate in household_members
-                                if candidate.get("id") != principal["id"]
-                                and (
-                                    candidate.get("relationship") == "本人"
-                                    or candidate.get("isPrimary")
-                                )
-                            ]
-                        else:
-                            candidates = []
+                        candidates = _related_member_candidates(
+                            principal, household_members, relationship
+                        )
 
                         if len(candidates) > 1:
                             result = {

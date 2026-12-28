@@ -25,6 +25,8 @@ _TOOL_NAMES = frozenset({
     "query_self_policies",
     "query_policies",
     "query_member_policies",
+    "query_related_member_policies",
+    "get_target_member_insurance_summary",
     "get_family_summary",
     "get_family_members",
     "get_member_insurance_summary",

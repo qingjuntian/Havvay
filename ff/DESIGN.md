@@ -1,6 +1,6 @@
 # Baoview（FF）系统架构与设计
 
-本文描述 FF 当前实现的系统边界、OIDC 登录流程、FF 与 Agent 的 HTTP 契约及 SQLite 数据结构，并区分已实现能力与后续建议。部署参数和 Authentik 配置步骤见 [README.md](README.md#群晖远程访问与-authentik-passkey)。
+本文描述当前工作树中 FF 的系统边界、OIDC 登录、Agent 契约及数据结构；不代表已部署。跨服务认证和委托以 [Agent 集成设计](../docs/design/agent-service-integration.md) 为准；另见 [Agent 架构](../agent-starter/DESIGN.md)、[Bookview 架构](../bookview/DESIGN.md) 和 [部署说明](README.md#群晖远程访问与-authentik-passkey)。
 
 ## 1. 系统架构
 
@@ -15,8 +15,7 @@ flowchart LR
     ff -->|读写| db["data/.ff-policies.sqlite3\n保单 + 家庭成员"]
     ff -->|原始 PDF| documents["data/policy-documents\nNAS 持久卷"]
     ff -->|OIDC session → signed baoview.read delegation\nPOST /integrations/baoview/query| agent["agent-starter\ntrusted-service registry"]
-    ff -->|服务令牌 + 原始 PDF| agent
-    agent -->|服务令牌调用提取接口| ff
+    ff -->|服务令牌 + 分页文本和元数据| agent
     agent -->|FF_AGENT_TOKEN + request-bound delegation| ff
     agent --> kb["Agent 知识库 / 向量存储"]
     agent --> llm["配置的模型服务"]
@@ -29,7 +28,7 @@ flowchart LR
 | Synology 反向代理 | 提供公网 HTTPS 并转发到 FF 容器端口 `8765` | FF 容器端口不应绕过代理直接暴露公网 |
 | Baoview（FF 服务） | 静态资源、会话验证、业务 API、条款 PDF 归档/文字提取、Chat BFF | 保单、家庭成员和条款元数据/提取文本的权威所有者 |
 | Authentik | OIDC 身份认证、Passkey/WebAuthn、SSO 会话 | FF 不接触或验证 Face ID、生物特征或 Passkey 私钥 |
-| agent-starter | Planner/Executor、合同检索、模型调用及回答 | 仅接受登记服务；通过带 request-bound 委托的 Baoview 内部工具 API 查询结构化数据，不连 SQLite |
+| agent-starter | Planner/Executor、合同检索、模型调用及回答 | 业务集成路径校验登记服务；通过带 request-bound 委托的 Baoview 内部工具 API 查询结构化数据，不连 SQLite。通用 `/query` 另行提供 |
 | SQLite | 保存 FF 业务数据、条款元数据/提取文本和旧本机合同索引 | 数据库及 `data/policy-documents/` 原件目录应放在群晖持久化存储中并纳入备份 |
 
 Baoview 当前是单进程 Python `ThreadingHTTPServer` 服务，业务模块包括 `src/policy_store.py`、`src/member_store.py`、`src/document_store.py` 和旧版 `src/rag_index.py`。条款 PDF 由 Baoview 提取一次并归档，随后按页文本和元数据经服务令牌保护的标准入库接口发送给 Agent；Agent 使用共享 embedding 配置，将脱敏后的文本块写入配置的保险条款 collection。保单与条款文档通过多对多关联表连接；保单详情支持上传新条款或关联条款库中的已有文档，解除关联不会删除原件。
@@ -75,7 +74,7 @@ Content-Type: application/json
 
 ### FF → Agent
 
-FF 以 JSON POST 请求 `${AGENT_BASE_URL}/query`，超时 90 秒：
+启用 OIDC 时，FF 以 JSON POST 请求 `${AGENT_BASE_URL}/integrations/baoview/query`，超时 90 秒：
 
 ```json
 {
@@ -84,32 +83,37 @@ FF 以 JSON POST 请求 `${AGENT_BASE_URL}/query`，超时 90 秒：
 }
 ```
 
-同步成功响应为 `response`、`session_id` 和 `usage`。Agent 负责安全校验、Planner/Executor、检索与模型生成。当前 FF 到 Agent 的请求没有附加服务认证头，部署应依赖受控内网；不应把 Agent API 无保护地暴露到公网。
+请求携带独立服务令牌、由 FF 根据已验证会话签发的短期 `X-Baoview-Delegation` 和 `X-Request-ID`；Agent 校验登记的服务策略与请求绑定的委托。同步成功响应包含 `response`、`session_id` 和 `usage`。Agent 内部按服务和已验证主体隔离会话标识，响应返回客户端原始 `session_id`；该标识不是身份或授权凭据。
+
+未启用 OIDC 的本机聊天使用通用 `/query`，不会签发 Baoview 委托，也不能调用需要委托的私有 Baoview 工具。`/ff/query` 是受保护的兼容别名。
 
 ### Agent → FF 结构化查询工具
 
-Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <token>` 调用 FF。FF 对工具名做白名单分派，并在结果中标记 `sourceType: "structured_policy"`。
+Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，连同原始委托和相同的 request ID 调用 FF。FF 校验令牌、委托、scope 和请求绑定后按工具白名单分派，并在结果中标记 `sourceType: "structured_policy"`。仅有工具令牌不足以调用私有工具。
 
-| Endpoint | 请求字段 | 结果字段 | 当前 Agent Planner 是否使用 |
-| --- | --- | --- | --- |
-| `POST /api/internal/tools/query_policies` | `query`, `limit` | `policies` | 是 |
-| `POST /api/internal/tools/query_member_policies` | `memberName`, optional `memberId`, `policyType`, `limit` | member match status, candidates, matching `policies` | 是 |
-| `POST /api/internal/tools/get_family_summary` | 无 | `summary` | 是 |
-| `POST /api/internal/tools/get_family_members` | 无 | `members` | 是 |
-| `POST /api/internal/tools/get_member_insurance_summary` | `memberId` | `member` | 是 |
-| `POST /api/internal/tools/get_upcoming_payments` | `from`, `to` | `payments` | 是 |
-| `POST /api/internal/tools/get_policy` | `policyId` | `policy` | 当前 Agent 客户端未注册 |
-| `POST /api/internal/tools/get_payment_schedule` | `policyId` | `schedule` | 当前 Agent 客户端未注册 |
+| Agent 工具 | 模型可提供的目标 / 参数 | 用途 |
+| --- | --- | --- |
+| `query_policies` | 查询字符串、可选数量 | 结构化保单搜索 |
+| `query_member_policies` | 用户原话中的姓名、可选险种和数量 | 指定姓名的保单 |
+| `query_self_policies` | 无 | 已验证当前成员的保单 |
+| `query_related_member_policies` | `配偶`、`子女`或`父母` | 服务端唯一解析关系目标后的保单 |
+| `get_target_member_insurance_summary` | `self`、关系或原话姓名及对应参数 | 单个成员的保单数、险种和年度保费 |
+| `get_family_summary`、`get_family_members` | 无 | 家庭汇总和成员摘要 |
+| `get_upcoming_payments` | 起止日期 | 到期缴费 |
+
+Agent 的注册表还包含通用 `calc` 和 `search_web`；后者是占位实现。上述是模型可用工具，不等于 FF 内部 API 的完整列表。原有按 `memberId` 的 `get_member_insurance_summary` 内部工具未暴露给模型；新汇总工具的原始问题由执行器注入，模型不能提供成员 ID。具体 schema 和验证以 [Baoview 注册表](../agent-starter/src/baoview_planner.py) 为准。
 
 结构化工具只返回计算和回答所需的数据；`get_family_members` 使用年龄摘要，不返回出生日期。该接口应只在 Agent 可访问的受控网络中开放，Bearer token 不得进入浏览器代码或日志。
 
-`query_member_policies` 对姓名做规范化后的精确匹配；同名成员返回候选项，不合并其保单。按 `insuredMemberId` 关联保单，并兼容无成员 ID 的旧保单姓名字段；可按险种子串筛选，只返回保单名称、公司、险种、保障概要和生效日期等必要字段。
+`query_member_policies` 对姓名做规范化后的精确匹配；同名成员返回候选项，不合并其保单。按 `insuredMemberId` 关联保单，并兼容无成员 ID 的旧保单姓名字段。关系查询以已验证主体为起点，依赖成员的历史 `relationship` 标签及主要成员标记，不是通用家庭关系图；成员界面不编辑关系字段，新成员未提供时默认为“其他”，因此可能无法解析关系。姓名和关系的原话检查是保守启发式，并不能保证理解所有自然语言；不能唯一确认目标时应澄清。
+
+保障问题需要目标保单关联的条款证据；不能根据汇总或险种名称推断承保、报销或理赔结果。FF 保存保单与文档的关联，Agent 的检索须限定到相应文档。
 
 ### 已知接口差异
 
-- Agent 的 `/query` 对长任务可能返回 `202` 和 `task_id`；FF 当前按同步 `response` 解析，尚未实现任务轮询，因此此类响应可能显示为空。
-- Agent 已有 `/query/stream` SSE 接口，但 FF 当前没有对应的 `/api/chat/stream` 代理；网页聊天仍是非流式。
-- Agent 的 `/query` 接口没有按 FF 登录用户传递身份或家庭租户上下文。当前设计按一个家庭共享一套数据理解，不能直接视作多租户隔离。
+- 认证聊天使用同步集成路径；未启用 OIDC 的通用 `/query` 可能返回 `202` 和 `task_id`，FF 未实现轮询，可能显示空回答。
+- Agent 有通用 `/query/stream` SSE 接口，但 FF 网页聊天仍是非流式。
+- 当前业务数据按家庭级共享授权，不提供通用多租户隔离或逐成员保单可见性。
 
 ## 4. 数据库设计
 
@@ -162,9 +166,9 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 
 ### 优先级 1：收紧服务间契约
 
-1. 明确 Agent 长任务契约：FF 要么轮询 `/tasks/{task_id}`，要么改用 SSE；在处理完成前，不要把 `202` 的 `task_id` 当作空回答返回给用户。
+1. 明确未启用 OIDC 时的通用 Agent 长任务契约，不要把 `202` 的 `task_id` 当作空回答。
 2. 评估把 Agent `/query/stream` 通过 FF 做 SSE 代理，改善长回答体验，并为断线、超时和取消定义行为。
-3. 为 FF → Agent 加服务级认证或严格限制在隔离内网；保留 Agent → FF 的 Bearer token 鉴权，并对密钥轮换形成操作步骤。
+3. 保持现有双向服务认证及 request-bound 委托，定期验证配置、拒绝路径和密钥轮换；不要将 Agent 无保护地暴露到公网。
 4. 给 FF 工具 API 和 Agent Planner 保持一份契约测试，避免有 endpoint 但 Agent 工具未注册的情况。
 
 ### 优先级 2：强化数据生命周期与边界
@@ -172,8 +176,9 @@ Agent 使用 `FF_BASE_URL` 和 `FF_AGENT_TOKEN`，以 `Authorization: Bearer <to
 1. 增加数据库 schema 版本与迁移测试；明确删除家庭成员时如何处理引用该成员的保单。
 2. 为备份增加加密、保留周期和定期恢复演练；记录谁能访问群晖卷与导出文件。
 3. 若未来支持多个家庭或不同家庭成员的差异权限，应先引入明确的 household/tenant ID 和服务端授权边界。当前 `sessionId` 只是对话标识，不能承担数据隔离职责。
-4. 明确发送给 Agent/模型的数据最小化策略，并检查应用日志不记录保单正文、Token 或其他不必要的敏感资料。
+4. 明确发送给 Agent/模型的数据最小化策略，并检查生产日志不记录保单正文、Token 或其他不必要的敏感资料。开发模式的 Agent payload 日志可能包含敏感内容。
+5. 为关系数据设计明确的维护和迁移方式；在此之前不得假设 UI 新建的成员已有可解析的家庭关系。
 
 ## 当前状态摘要
 
-已实现：FF 服务端 SQLite 保单/成员/条款文档存储、条款 PDF 持久归档和 Agent collection 索引、成员档案权限、OIDC 登录和本地签名会话、管理员/只读权限控制、非流式 Chat BFF、Agent 内部结构化数据工具。待验证/改进：群晖持久卷与端到端登录退出及白名单迁移验收、FF 对 Agent `202` 长任务的处理、SSE 聊天代理和通用数据库 schema 版本管理。
+已实现：SQLite 保单/成员/条款存储、PDF 归档及 Agent 索引提交、OIDC 会话、管理员/只读权限、受委托的非流式 Agent 查询和结构化只读工具。待验证/改进：实际部署和恢复验收、通用 `/query` 的 `202` 处理、关系数据维护、SSE 聊天代理和通用数据库 schema 版本管理。

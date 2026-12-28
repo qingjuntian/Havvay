@@ -19,9 +19,11 @@ from .structured_logging import record_plan
 BAOVIEW_PLANNER_GUIDANCE = (
     "理解用户问题的语义后，从注册工具中选择最匹配的工具，不要按关键词机械匹配。"
     "家庭整体保单数量、总览、缴费中数量或年度保费使用 get_family_summary；"
-    "明确询问当前用户本人的保单时使用 query_self_policies；"
-    "用户明确给出成员姓名时使用 query_member_policies，memberName 必须逐字来自用户原话；"
-    "用户明确指称配偶、子女或父母时使用 query_related_member_policies，只传允许的关系类别，"
+    "询问某一个人的保单数量、险种或年度保费汇总时使用 get_target_member_insurance_summary；"
+    "targetType 只能为 self、relationship 或 name，并只提供该目标类型对应的参数。"
+    "询问当前用户本人的具体保单列表时使用 query_self_policies；"
+    "按明确姓名查询具体保单列表时使用 query_member_policies，memberName 必须逐字来自用户原话；"
+    "按配偶、子女或父母查询具体保单列表时使用 query_related_member_policies，只传允许的关系类别，"
     "由服务端按已验证 principal 唯一解析。不要编造、传入或推断 memberId、policyId、身份或授权。"
     "若用户目标/意图歧义、工具选择信心不足或目标无法从原话确认，输出 action=clarify 并提出简短问题；"
     "绝不能把不明确的家庭请求默认当成本人查询。"
@@ -41,6 +43,17 @@ def _validate_baoview_arguments(tool: str, arguments: dict) -> None:
         "配偶", "子女", "父母",
     }:
         raise ValueError("Invalid family relationship.")
+    if tool == "get_target_member_insurance_summary":
+        required_fields = {
+            "self": {"targetType"},
+            "relationship": {"targetType", "relationship"},
+            "name": {"targetType", "memberName"},
+        }
+        target_type = arguments.get("targetType")
+        if not isinstance(target_type, str) or set(arguments) != required_fields.get(target_type):
+            raise ValueError("Invalid member summary target.")
+        if target_type == "name" and not arguments["memberName"].strip():
+            raise ValueError("Member name must not be blank.")
     if tool == "get_upcoming_payments":
         start = date.fromisoformat(arguments["from"])
         end = date.fromisoformat(arguments["to"])
@@ -48,12 +61,13 @@ def _validate_baoview_arguments(tool: str, arguments: dict) -> None:
             raise ValueError("Payment date range is invalid.")
 
 
-def _baoview_tool(handler, schema, argument_name=None):
+def _baoview_tool(handler, schema, argument_name=None, user_task_argument=None):
     return ToolDefinition(
         schema=schema,
         handler=handler,
         argument_name=argument_name,
         validate_arguments=_validate_baoview_arguments,
+        user_task_argument=user_task_argument,
     )
 
 
@@ -94,6 +108,19 @@ BAOVIEW_TOOL_REGISTRY = {
             "properties": {"relationship": "配偶、子女或父母"},
             "required": ["relationship"],
         },
+    ),
+    "get_target_member_insurance_summary": _baoview_tool(
+        "get_target_member_insurance_summary",
+        {
+            "description": "查询明确指定的单个成员的保单数量、险种和年度保费汇总，不用于判断承保或理赔。本人用 self，关系用 relationship，明确姓名用 name；不得提供成员 ID。",
+            "properties": {
+                "targetType": "self、relationship 或 name",
+                "relationship": "配偶、子女或父母",
+                "memberName": "用户原话中的完整成员姓名",
+            },
+            "required": ["targetType"],
+        },
+        user_task_argument="targetQuery",
     ),
     "get_family_summary": _baoview_tool(
         "get_family_summary",
@@ -155,7 +182,8 @@ class BaoviewPolicyTargetResolver:
         ),
     }
     _SELF_REFERENCE = re.compile(
-        r"我(?:本人|自己|和|与|有|有哪些|有什么|哪份|名下|的(?:保单|保险)|"
+        r"我(?:本人|自己|和|与|有|有哪些|有什么|哪份|名下|"
+        r"(?:的)?(?:保单|保险|年度保费|年保费|保费汇总|险种)|"
         r"生病|需要护理|需要住院)|(?:和|与)我(?:自己|本人|生病|需要)|"
         r"本人|自己|for myself|my (?:polic|insurance)",
         re.IGNORECASE,
@@ -191,9 +219,24 @@ class BaoviewPolicyTargetResolver:
             for marker in (
                 "护理费用", "护理费", "覆盖费用", "承担费用", "报销", "理赔",
                 "保障责任", "能覆盖", "是否保障", "护理时", "需要护理",
+                "医疗费用", "医疗费", "治疗费", "住院费", "手术费", "赔付",
+                "赔偿", "是否承保", "能否保障", "能保障", "保不保",
+                "能不能保", "能否覆盖", "是否覆盖", "医疗保障",
                 "coverage for", "cover the cost", "claim",
             )
         )
+
+    @staticmethod
+    def explicit_named_target(task: str, name: str) -> bool:
+        if not name or name.strip() != name:
+            return False
+        prefix = r"(?:^|[\s,，。？！?!:：、\"'“”‘’]|请问|查询|查看|看看|关于|帮我查一下|帮我查询)"
+        suffix = (
+            r"(?=$|[\s,，。？！?!:：、\"'“”‘’]|"
+            r"的(?:保单|保险|保障|年度保费|年保费|保费|医疗|重疾|护理)|"
+            r"有哪些|有多少|有几|有没有|名下|需要|买了|投保)"
+        )
+        return bool(re.search(prefix + re.escape(name) + suffix, task, re.IGNORECASE))
 
 
 class BaoviewPlanner(Planner):
@@ -223,6 +266,7 @@ class BaoviewPlanner(Planner):
             "query_member_policies",
             "query_self_policies",
             "query_related_member_policies",
+            "get_target_member_insurance_summary",
         }
         targeted = [
             step for step in steps
@@ -230,7 +274,9 @@ class BaoviewPlanner(Planner):
         ]
         if (
             BaoviewPolicyTargetResolver.is_clause_evidence_question(task)
-            and not targeted
+            and (not targeted or any(
+                step.tool == "get_target_member_insurance_summary" for step in targeted
+            ))
         ):
             return [self._clarify()]
         if not targeted:
@@ -239,13 +285,20 @@ class BaoviewPlanner(Planner):
             return [self._clarify()]
 
         step = targeted[0]
-        if step.tool == "query_member_policies":
+        summary_target = (
+            step.arguments.get("targetType")
+            if step.tool == "get_target_member_insurance_summary" else None
+        )
+        if step.tool == "query_member_policies" or summary_target == "name":
             name = step.arguments["memberName"]
-            if name.strip() != name or name not in task:
+            if (
+                not BaoviewPolicyTargetResolver.explicit_named_target(task, name)
+                or BaoviewPolicyTargetResolver.related_policy_target(task) is not None
+            ):
                 return [self._clarify(
                     "请在问题中明确写出要查询的成员姓名；我不会推测姓名。"
                 )]
-        elif step.tool == "query_related_member_policies":
+        elif step.tool == "query_related_member_policies" or summary_target == "relationship":
             relationship = step.arguments["relationship"]
             if BaoviewPolicyTargetResolver.related_policy_target(task) != relationship:
                 return [self._clarify()]

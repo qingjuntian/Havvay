@@ -1,8 +1,10 @@
 # Agent Service Integration Design
 
-This document describes the implemented service boundary between the Agent,
-Baoview (the product name; `ff/` is the repository directory), Bookview, and
-future registered callers. It records current behavior, not a deployment claim.
+This document describes the service boundary in the current working tree
+between the Agent, Baoview (`ff/`), Bookview, and future registered callers;
+it is not a deployment claim. Project architecture:
+[Agent](../../agent-starter/DESIGN.md), [Baoview](../../ff/DESIGN.md),
+[Bookview](../../bookview/DESIGN.md).
 
 ## Request paths
 
@@ -227,13 +229,11 @@ development flag is not a content redactor or retention control.
   downstream validation in addition to operator registration.
 - This work does not provide key rotation overlap, central identity federation,
   arbitrary downstream API routing, write tools, or deployment automation.
-- The Agent full suite currently has two known response-text assertion failures
-  in `tests/test_graph_workflow.py`; those are unrelated to this integration
-  change and remain outstanding. See the validation record below.
 
 ## Validation record
 
-Observed in the shared checkout; not a deployment verification:
+Historical snapshot from the integration work, not a statement of current
+test status or deployment verification. Rerun the relevant tests for changes:
 
 ```text
 cd agent-starter && python3 -m pytest -q \

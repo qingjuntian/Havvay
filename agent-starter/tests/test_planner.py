@@ -201,7 +201,7 @@ def test_common_planner_has_no_baoview_policy_routes_or_prompt_rules():
 def test_baoview_prompt_does_not_expose_member_id_lookup_tool():
     prompt = BaoviewPlanner()._planner_prompt("question")
 
-    assert "get_member_insurance_summary" not in prompt
+    assert '"get_member_insurance_summary"' not in prompt
     assert '"memberId"' not in prompt
 
 
@@ -228,17 +228,137 @@ def test_baoview_plans_family_policy_count_and_explicit_self_query_differently()
     assert self_policy.tool == "query_self_policies"
 
 
-def test_baoview_registry_exposes_nine_tools_but_not_member_summary():
+def test_baoview_registry_exposes_safe_member_summary_but_not_id_lookup():
     expected = {
         "query_policies", "query_self_policies", "query_member_policies",
         "query_related_member_policies", "get_family_summary", "get_family_members",
-        "get_upcoming_payments", "calc", "search_web",
+        "get_upcoming_payments", "get_target_member_insurance_summary",
+        "calc", "search_web",
     }
 
     assert set(BAOVIEW_TOOL_SCHEMAS) == expected
     assert set(BAOVIEW_TOOL_REGISTRY) == expected
     assert "get_member_insurance_summary" not in BAOVIEW_TOOL_SCHEMAS
-    assert "get_member_insurance_summary" not in BaoviewPlanner()._planner_prompt("question")
+    assert '"get_member_insurance_summary"' not in BaoviewPlanner()._planner_prompt("question")
+
+
+@pytest.mark.parametrize(
+    ("question", "arguments"),
+    [
+        ("我本人保险汇总", {"targetType": "self"}),
+        ("我的年度保费", {"targetType": "self"}),
+        ("我老婆的保险汇总", {"targetType": "relationship", "relationship": "配偶"}),
+        ("林先生的保险汇总", {"targetType": "name", "memberName": "林先生"}),
+    ],
+)
+def test_member_summary_plans_explicit_target(question, arguments):
+    planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+        "tool", "get_target_member_insurance_summary", arguments, question
+    ))
+    step = planner.plan(question)[0]
+    assert step.tool == "get_target_member_insurance_summary"
+    assert step.arguments == arguments
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"targetType": "self", "memberId": "other"},
+        {"targetType": "self", "memberName": "林先生"},
+        {"targetType": "relationship"},
+        {"targetType": "relationship", "relationship": "兄弟"},
+        {"targetType": "name", "memberName": ""},
+        {"targetType": "other"},
+    ],
+)
+def test_member_summary_rejects_invalid_target_arguments(arguments):
+    planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+        "tool", "get_target_member_insurance_summary", arguments, "我的保险汇总"
+    ))
+    with pytest.raises(PlanningError):
+        planner.plan("我的保险汇总")
+
+
+@pytest.mark.parametrize(
+    ("question", "name"),
+    [
+        ("张三丰的保险汇总", "张三"),
+        ("陈张三的保险汇总", "张三"),
+        ("我和林先生的保险汇总", "林先生"),
+        ("哪位成员的保险汇总", "王女士"),
+    ],
+)
+def test_member_summary_clarifies_invented_partial_or_multiple_targets(question, name):
+    planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+        "tool", "get_target_member_insurance_summary",
+        {"targetType": "name", "memberName": name}, question,
+    ))
+    assert planner.plan(question)[0].action == "clarify"
+
+
+def test_member_policy_query_rejects_partial_name():
+    planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+        "tool", "query_member_policies", {"memberName": "张三"}, "张三丰的保单"
+    ))
+    assert planner.plan("张三丰的保单")[0].action == "clarify"
+
+
+def test_member_summary_cannot_answer_clause_question():
+    planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+        "tool", "get_target_member_insurance_summary", {"targetType": "self"},
+        "我本人哪些保险可以报销护理费用？",
+    ))
+    assert planner.plan("我本人哪些保险可以报销护理费用？")[0].action == "clarify"
+
+
+def test_member_summary_execution_forwards_original_task_and_scopes_response():
+    class SummaryTools(FakeTools):
+        def get_target_member_insurance_summary(self, arguments):
+            self.arguments = arguments
+            return json.dumps({
+                "sourceType": "structured_policy",
+                "memberMatch": "matched",
+                "member": {
+                    "id": "member-1", "name": "林先生", "policyCount": 2,
+                    "annualPremium": 1200, "policyTypes": ["医疗险"],
+                },
+            })
+
+    question = "林先生的保险汇总"
+    agent = FakeAgent()
+    agent.tools = SummaryTools()
+    agent.model_call = lambda _: _baoview_response(
+        "tool", "get_target_member_insurance_summary",
+        {"targetType": "name", "memberName": "林先生"}, "model-generated input",
+    )
+    result = BaoviewPlannerExecutor(agent).run(question)
+    assert agent.tools.arguments == {
+        "targetType": "name", "memberName": "林先生", "targetQuery": question,
+    }
+    assert "林先生" in result.response
+    assert "保单数量：2" in result.response
+    assert "年度保费：1200" in result.response
+    assert "不能确认具体保障或理赔条件" in result.response
+    assert agent.calls == []
+
+    coverage_result = BaoviewPlannerExecutor(agent).run("林先生的保险涵盖癌症吗")
+    assert "不能确认具体保障或理赔条件" in coverage_result.response
+    assert agent.calls == []
+
+
+def test_member_summary_fails_closed_for_invalid_response():
+    class SummaryTools(FakeTools):
+        def get_target_member_insurance_summary(self, _arguments):
+            return '{"sourceType":"structured_policy","memberMatch":"matched","member":{}}'
+
+    agent = FakeAgent()
+    agent.tools = SummaryTools()
+    agent.model_call = lambda _: _baoview_response(
+        "tool", "get_target_member_insurance_summary", {"targetType": "self"}, "我本人保险汇总",
+    )
+    result = BaoviewPlannerExecutor(agent).run("我本人保险汇总")
+    assert "无法安全核实" in result.response
+    assert agent.calls == []
 
 
 @pytest.mark.parametrize(
