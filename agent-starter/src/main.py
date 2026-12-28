@@ -456,7 +456,7 @@ async def _run_trusted_service_query(
         status="completed",
         duration_ms=round((time.perf_counter() - started) * 1000, 2),
     )
-    return result
+    return {**result, "session_id": req.session_id}
 
 
 @app.post("/integrations/{service_id}/query")

@@ -114,6 +114,7 @@ def test_ff_query_authenticates_delegation_and_forwards_it_to_read_tools(
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] == request_id
     assert response.json()["response"] == "Policy summary."
+    assert response.json()["session_id"] == "browser-session"
     assert response.json()["usage"] == {"total_tokens": 9}
     request, timeout = outbound[0]
     assert request.full_url.endswith("/api/internal/tools/query_self_policies")
@@ -122,6 +123,74 @@ def test_ff_query_authenticates_delegation_and_forwards_it_to_read_tools(
     assert request.get_header("X-request-id") == request_id
     assert json.loads(request.data) == {}
     assert timeout == 15
+
+
+@pytest.mark.parametrize("path", ["/ff/query", "/integrations/baoview/query"])
+@pytest.mark.parametrize("initial_session_id", ["browser-session", "s" * 120])
+def test_baoview_session_id_stays_stable_and_isolated(
+    monkeypatch, path, initial_session_id
+):
+    _configure_auth(monkeypatch)
+    internal_sessions = []
+
+    class FakeRequestAgent:
+        safety = SafetyLayer()
+        last_usage = {}
+
+        def model_call(self, _prompt):
+            return json.dumps({
+                "steps": [{
+                    "action": "respond",
+                    "tool": None,
+                    "arguments": {},
+                    "input": "Hello",
+                }]
+            })
+
+        def run(self, _prompt, session_id="default"):
+            internal_sessions.append(session_id)
+            return "Hello"
+
+    monkeypatch.setattr(main_module, "new_request_agent", FakeRequestAgent)
+    client = TestClient(app)
+    session_id = initial_session_id
+    for _ in range(8):
+        request_id = str(uuid.uuid4())
+        response = client.post(
+            path,
+            json={"prompt": "Hello", "session_id": session_id},
+            headers={
+                "Authorization": f"Bearer {SERVICE_TOKEN}",
+                "X-Baoview-Delegation": _delegation(request_id),
+                "X-Request-ID": request_id,
+            },
+        )
+        assert response.status_code == 200
+        session_id = response.json()["session_id"]
+        assert session_id == initial_session_id
+
+    request_id = str(uuid.uuid4())
+    response = client.post(
+        path,
+        json={"prompt": "Hello", "session_id": initial_session_id},
+        headers={
+            "Authorization": f"Bearer {SERVICE_TOKEN}",
+            "X-Baoview-Delegation": _delegation(request_id, sub="another-subject"),
+            "X-Request-ID": request_id,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["session_id"] == initial_session_id
+    assert len(set(internal_sessions[:8])) == 1
+    assert internal_sessions[0] == (
+        f"baoview-{main_module.principal_reference('oidc-subject-opaque')}-"
+        f"{initial_session_id}"
+    )
+    assert internal_sessions[8] == (
+        f"baoview-{main_module.principal_reference('another-subject')}-"
+        f"{initial_session_id}"
+    )
+    assert internal_sessions[0] != internal_sessions[8]
 
 
 @pytest.mark.parametrize(

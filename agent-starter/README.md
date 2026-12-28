@@ -106,7 +106,9 @@ delegation, and FF remains authoritative for principal and relationship
 resolution. The model is limited to the nine registered tools; the internal
 `get_member_insurance_summary` method is not exposed. The common `Planner`
 remains service-neutral, and Bookview continues through its dedicated agent
-path.
+path. For integrated agent queries, the response returns the client-supplied
+session ID; the service and authenticated principal prefix is used only
+internally to isolate conversation memory.
 
 For example, onboarding another generic read-only caller is configuration-only:
 
