@@ -60,6 +60,8 @@ FF 本地会话有效期为 12 小时；页面退出会清除 FF 会话并跳转
 
 ## Agent 问答连接
 
+聊天输入框按 Enter 发送，按 Shift+Enter 换行。
+
 服务信任边界、请求委托、凭证配置、扩展登记和迁移说明见
 [Agent Service Integration Design](../docs/design/agent-service-integration.md)。
 

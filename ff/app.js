@@ -1488,7 +1488,7 @@
     var input = document.getElementById('chat-input');
     var button = document.getElementById('chat-send-button');
     var message = input.value.trim();
-    if (!message) return;
+    if (!message || button.disabled) return;
     var userMessage = appendChatMessage('user', message);
     input.value = '';
     button.disabled = true;
@@ -1651,6 +1651,13 @@
   });
   document.getElementById('close-chat-button').addEventListener('click', function () { setChatOpen(false); });
   document.getElementById('chat-form').addEventListener('submit', sendChat);
+  document.getElementById('chat-input').addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!document.getElementById('chat-send-button').disabled) {
+      document.getElementById('chat-form').requestSubmit();
+    }
+  });
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape') setChatOpen(false);
   });

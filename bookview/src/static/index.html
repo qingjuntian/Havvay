@@ -3046,6 +3046,11 @@
       }
     });
     byId("agent-query-form").addEventListener("submit", runBookviewAgentQuery);
+    byId("agent-query-prompt").addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      if (!byId("agent-query-submit").disabled) byId("agent-query-form").requestSubmit();
+    });
     byId("search").addEventListener("input", (event) => {
       state.query = event.target.value;
       state.page = 1;

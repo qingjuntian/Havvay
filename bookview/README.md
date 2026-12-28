@@ -69,6 +69,8 @@ https://<Bookview 域名>/auth/callback
 
 ## Agent API
 
+聊天输入框按 Enter 发送，按 Shift+Enter 换行。
+
 代码已接入现有 Havvay Agent Service，完成服务端凭据配置后可提供经过 Bookview 登录会话授权的只读自然语言查询：书目搜索、分类/主题分析、当前成员自己的阅读记录分析，以及按可见书架和个人阅读分类排序的推荐。访客只会检索访客可见书目，且没有个人阅读记录。
 
 ```text
