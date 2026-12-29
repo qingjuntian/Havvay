@@ -26,7 +26,6 @@
       --sidebar-slogan: #d7e1d7;
       --sidebar-link: #dce4dc;
       --sidebar-category: #c1cdc3;
-      --brand-mark-bg: #e7c89d;
       --focus-border: #8ca594;
       --book-border: rgba(225,224,215,.85);
       --cover-start: #dce7dc;
@@ -67,7 +66,6 @@
       --sidebar-slogan: #f0d8b8;
       --sidebar-link: #f3e6d5;
       --sidebar-category: #dcc4a8;
-      --brand-mark-bg: #efc983;
       --focus-border: #d6a270;
       --book-border: rgba(218,197,173,.75);
       --cover-start: #efd7b9;
@@ -111,9 +109,7 @@
     }
     .brand { display: flex; align-items: center; gap: 12px; }
     .brand-mark {
-      width: 40px; height: 40px; display: grid; place-items: center;
-      border-radius: 13px; background: var(--brand-mark-bg); color: var(--green-dark);
-      font-family: Georgia, serif; font-size: 24px; font-weight: 700;
+      display: block; width: 40px; height: 40px; flex: 0 0 40px;
     }
     .brand-name { font: 700 19px/1 Georgia, serif; letter-spacing: .04em; }
     .brand-sub { color: var(--sidebar-muted); font-size: 10px; letter-spacing: .15em; margin-top: 6px; }
@@ -821,7 +817,7 @@
 </head>
 <body>
   <div id="auth-gate" class="auth-gate" hidden>
-    <div class="brand-mark" style="margin:0 auto 15px">B</div>
+    <img class="brand-mark" src="./favicon.svg" alt="" style="margin:0 auto 15px">
     <h1>欢迎回到书无忧</h1>
     <p>登录后查看家里的藏书、书评与阅读标签。</p>
     <a class="primary-btn" href="/auth/login" style="display:inline-block;text-decoration:none">使用 Authentik 登录</a>
@@ -830,7 +826,7 @@
   <div id="app" class="app-shell" hidden>
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-mark">B</div>
+        <img class="brand-mark" src="./favicon.svg" alt="">
         <div class="brand-text">
           <div class="brand-name">书无忧</div>
           <div class="brand-sub">Books and stories</div>

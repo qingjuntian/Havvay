@@ -5,6 +5,12 @@ from pathlib import Path
 INDEX_HTML = Path(__file__).parents[1] / "src" / "static" / "index.html"
 
 
+def test_brand_mark_uses_book_icon_on_login_and_sidebar():
+    html = INDEX_HTML.read_text(encoding="utf-8")
+
+    assert len(re.findall(r'<img class="brand-mark" src="\./favicon\.svg" alt=""', html)) == 2
+
+
 def test_bookview_agent_ui_uses_ff_style_chat_with_protected_stateless_api():
     html = INDEX_HTML.read_text(encoding="utf-8")
     query_function = re.search(
