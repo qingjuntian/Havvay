@@ -12,7 +12,7 @@ COPY requirements-docker.txt ./
 RUN pip install --no-cache-dir -r requirements-docker.txt
 
 COPY src/ ./src/
-COPY index.html app.js styles.css ./
+COPY index.html app.js styles.css favicon.svg ./
 RUN mkdir -p /app/data
 
 EXPOSE 8765

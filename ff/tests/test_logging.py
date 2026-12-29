@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -244,6 +245,30 @@ def test_environment_header_is_chat_only_and_marks_non_development(
         health_response = connection.getresponse()
         health_response.read()
         assert health_response.getheader("X-FF-Development") is None
+    finally:
+        connection.close()
+
+
+def test_favicon_is_public_and_linked_from_index(http_server, monkeypatch):
+    connection = http.client.HTTPConnection(*http_server.server_address, timeout=3)
+    try:
+        monkeypatch.setattr(server, "AUTH_ENABLED", False)
+        connection.request("GET", "/")
+        page = connection.getresponse()
+        assert page.status == 200
+        assert b'<link rel="icon" type="image/svg+xml" href="./favicon.svg"' in page.read()
+
+        monkeypatch.setattr(server, "AUTH_ENABLED", True)
+        connection.request("GET", "/favicon.svg")
+        icon = connection.getresponse()
+        assert icon.status == 200
+        assert icon.getheader("Content-Type") == "image/svg+xml"
+        assert ET.fromstring(icon.read()).tag == "{http://www.w3.org/2000/svg}svg"
+
+        connection.request("GET", "/api/policies")
+        protected = connection.getresponse()
+        assert protected.status == 401
+        protected.read()
     finally:
         connection.close()
 

@@ -109,12 +109,31 @@ algorithm code. Keep target evidence validation in place: named members must
 appear verbatim in the user request, identity comes only from request-bound
 delegation, and FF remains authoritative for principal and relationship
 resolution. `query_named_policy` accepts a policy-name fragment from the
-original question and an optional explicit insured name; Baoview resolves it
-uniquely and returns only its indexed linked documents. Ambiguous matches
+original question and an optional explicit insured name. The model extracts
+these by meaning rather than fixed name punctuation; Baoview checks the name
+against policy records, checks known conflicting names and resolves the policy
+uniquely. Names appearing only inside the extracted policy name are not
+accepted as independent insured evidence. Named-policy requests using self or
+family relationship references require rephrasing with the insured's name;
+other member tools retain their request-bound identity resolution. Baoview
+returns only the policy's indexed linked documents. Ambiguous matches
 require a fuller name and insured name in the same question. The answer path
 retrieves only those document IDs without session or long-term memory; missing
-or unavailable evidence cannot establish contract terms. Name and multi-target
-checks are conservative heuristics, not complete intent parsing.
+or unavailable evidence cannot establish contract terms. Name, negation, and
+multi-target checks are conservative heuristics, not complete intent parsing;
+an exact recorded name match cannot prove that the model understood the user.
+Generic `Executor` handles tool execution and memory without policy-specific
+response rules. `BaoviewExecutor` owns policy result validation, evidence
+scoping, and business messages. Baoview tool definitions require that execution
+context; this prevents accidental use through the generic executor but does
+not replace request-bound authorization. A `BaoviewPlanner` selects its
+matching executor when used with `PlannerExecutor`.
+
+`Agent.run(require_retrieval_context=True)` does not call the answer model when
+retrieval is empty. Its default response is business-neutral; an integration
+may supply `missing_context_response` while preserving the same fail-closed
+behavior and memory settings.
+
 The safe `get_target_member_insurance_summary` tool resolves a
 single self, relationship, or named target server-side and returns policy
 count, types, and annual premium; ambiguous targets require clarification.
@@ -592,11 +611,11 @@ provider's current prices and adjust the profiles in
 - `src/agent.py` - RAG context, memory, provider calls, usage, and response cache
 - `src/bookview_agent.py` - stateless Bookview-only read capabilities
 - `src/planner.py` - service-neutral planning core and shared executor facade
-- `src/baoview_planner.py` - Baoview policy target resolver and planner adapter
+- `src/baoview_planner.py` - Baoview planning, policy validation, and evidence-scoped execution
 - `src/multi_agent.py` - experimental worker-message coordinator and ordered result aggregator
 - `src/task_queue.py` - in-process task queue and event subscriptions
 - `src/retriever.py`, `src/memory.py`, `src/vector_store.py` - retrieval and memory backends
-- `src/tools.py` - restricted calculator and placeholder web search
+- `src/tools.py` - calculator, web search, and delegated Baoview tool client
 - `requirements.txt` - Python dependencies
 - `Dockerfile`, `docker-compose.yml` - API and Qdrant local container setup
 - `tests/` - pytest unit and API tests

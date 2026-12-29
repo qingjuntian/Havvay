@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from src.agent import Agent
 from src.main import app
 from src import main as main_module
-from src.planner import Executor, Planner
+from src.planner import Executor, Planner, PlanStep
 from src.structured_logging import (
     JsonLogFormatter,
     call_model,
@@ -17,6 +17,7 @@ from src.structured_logging import (
     logger as structured_logger,
     query_scope,
     record_model_call,
+    record_plan,
     request_id_context,
     run_tool,
 )
@@ -29,6 +30,16 @@ def _capture_logs(monkeypatch):
     monkeypatch.setattr(structured_logger, "handlers", [handler])
     monkeypatch.setattr(structured_logger, "propagate", False)
     return stream
+
+
+def test_named_policy_plan_logs_registered_tool_name(monkeypatch):
+    stream = _capture_logs(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    record_plan([PlanStep("step-1", "tool", "private question", "query_named_policy")])
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    step = next(item for item in records if item["event"] == "agent.plan.step")
+    assert step["tool_name"] == "query_named_policy"
+    assert "private question" not in stream.getvalue()
 
 
 class _FakeAgent:

@@ -282,6 +282,14 @@ def list_policies(database_path: Path, *, query: str = "", limit: int = 100) -> 
     return [json.loads(row[0]) for row in rows]
 
 
+def list_policy_insured_names(database_path: Path) -> list[str]:
+    initialize_store(database_path)
+    with sqlite3.connect(database_path) as connection:
+        return [row[0] for row in connection.execute(
+            "SELECT DISTINCT insured FROM policies WHERE insured != ''"
+        )]
+
+
 def find_named_policies(
     database_path: Path, name: str, insured: str = "",
 ) -> list[dict[str, Any]]:

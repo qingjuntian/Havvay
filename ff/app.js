@@ -54,7 +54,7 @@
     }
   }
 
-  function apiJson(path, options) {
+  function apiJson(path, options, shouldRedirectOnAuthError) {
     return fetch(path, options).then(function (response) {
       function attachChatMetadata(target, result) {
         if (path !== '/api/chat') return;
@@ -70,15 +70,20 @@
           : bodyDevelopment;
       }
       if (response.status === 401) {
+        function redirectToLogin() {
+          if (!shouldRedirectOnAuthError || shouldRedirectOnAuthError()) {
+            window.location.assign('/auth/login');
+          }
+        }
         return response.json().then(function (result) {
           var authError = new Error('登录状态已失效，正在跳转登录。');
           attachChatMetadata(authError, result);
-          window.location.assign('/auth/login');
+          redirectToLogin();
           throw authError;
         }, function () {
           var authError = new Error('登录状态已失效，正在跳转登录。');
           attachChatMetadata(authError, null);
-          window.location.assign('/auth/login');
+          redirectToLogin();
           throw authError;
         });
       }
@@ -1481,7 +1486,9 @@
     article.querySelector('.chat-bubble').appendChild(footer);
   }
 
-  var chatSessionId = 'ff-' + Date.now().toString(36);
+  var chatSessionPrefix = 'ff-' + Date.now().toString(36);
+  var chatSessionId = chatSessionPrefix;
+  var chatGeneration = 0;
 
   function sendChat(event) {
     event.preventDefault();
@@ -1489,6 +1496,7 @@
     var button = document.getElementById('chat-send-button');
     var message = input.value.trim();
     if (!message || button.disabled) return;
+    var requestGeneration = chatGeneration;
     var userMessage = appendChatMessage('user', message);
     input.value = '';
     button.disabled = true;
@@ -1498,12 +1506,16 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: message, sessionId: chatSessionId })
+    }, function () {
+      return requestGeneration === chatGeneration;
     }).then(function (result) {
+      if (requestGeneration !== chatGeneration) return;
       chatSessionId = result.sessionId || chatSessionId;
       var assistantMessage = appendChatMessage('assistant', result.message || 'Agent 没有返回内容。');
       if (result.development) appendChatRequestId(assistantMessage, result.requestId);
       document.getElementById('chat-status').textContent = '回答已返回 · 请以正式合同和保险公司记录为准';
     }).catch(function (error) {
+      if (requestGeneration !== chatGeneration) return;
       var errorMessage = appendChatMessage(
         'assistant',
         error.message || '暂时无法连接解语无忧。',
@@ -1512,16 +1524,21 @@
       if (error.development) appendChatRequestId(errorMessage, error.requestId);
       document.getElementById('chat-status').textContent = 'Agent 请求失败，请稍后重试。';
     }).then(function () {
+      if (requestGeneration !== chatGeneration) return;
       button.disabled = false;
       button.textContent = '发送';
     });
   }
 
   function clearChat() {
+    chatGeneration += 1;
+    chatSessionId = chatSessionPrefix + '-' + chatGeneration.toString(36);
     var messages = document.getElementById('chat-messages');
     messages.innerHTML = '';
     appendChatMessage('assistant', '已开始新对话。可以询问家庭保障概览、缴费安排或保险合同条款。');
-    chatSessionId = 'ff-' + Date.now().toString(36);
+    var button = document.getElementById('chat-send-button');
+    button.disabled = false;
+    button.textContent = '发送';
     document.getElementById('chat-status').textContent = '已清空当前对话';
   }
 
@@ -1650,6 +1667,7 @@
     setChatOpen(!panel.classList.contains('open'));
   });
   document.getElementById('close-chat-button').addEventListener('click', function () { setChatOpen(false); });
+  document.getElementById('clear-chat-button').addEventListener('click', clearChat);
   document.getElementById('chat-form').addEventListener('submit', sendChat);
   document.getElementById('chat-input').addEventListener('keydown', function (event) {
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;

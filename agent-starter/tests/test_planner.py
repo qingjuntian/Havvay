@@ -5,6 +5,7 @@ import uuid
 
 from src.agent import Agent
 from src.baoview_planner import (
+    BAOVIEW_MISSING_CONTEXT_RESPONSE,
     BAOVIEW_TOOL_REGISTRY,
     BAOVIEW_TOOL_SCHEMAS,
     BaoviewExecutor,
@@ -79,6 +80,7 @@ class FakeAgent:
         use_long_term_memory=True,
         require_retrieval_context=False,
         use_session_memory=True,
+        missing_context_response=None,
     ):
         self.calls.append((prompt, session_id))
         self.run_options.append((
@@ -104,6 +106,26 @@ def test_executor_calls_selected_tool():
 
     assert result.response == "search result for search the web for FastAPI"
     assert result.outputs == [result.response]
+    assert agent.calls == []
+
+
+def test_generic_executor_does_not_apply_baoview_policy_to_registered_tools():
+    class CustomTools(FakeTools):
+        def query_policies(self, arguments):
+            return "custom query result"
+
+    registry = {
+        "query_policies": ToolDefinition(
+            schema={"description": "Custom query", "properties": {}, "required": []},
+            handler="query_policies",
+        ),
+    }
+    agent = FakeAgent()
+    agent.tools = CustomTools()
+    result = Executor(agent, tool_registry=registry).execute([
+        PlanStep("step-1", "tool", "custom query", "query_policies", {}),
+    ])
+    assert result.response == "custom query result"
     assert agent.calls == []
 
 
@@ -730,10 +752,15 @@ def test_executor_scopes_explicit_member_clause_query_to_that_members_policy_doc
     [
         ("平安福的等待期多久？", {"policyName": "平安福"}, "tool"),
         ("林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "林先生"}, "tool"),
+        ("平安福-林先生能保障什么？", {"policyName": "平安福", "insuredName": "林先生"}, "tool"),
+        ("我的问题是平安福（林先生）能保障什么？", {"policyName": "平安福", "insuredName": "林先生"}, "tool"),
         ("平安福能报销吗？", {"policyName": "康宁"}, "clarify"),
         ("林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "王女士"}, "clarify"),
-        ("林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "林"}, "clarify"),
+        ("林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "林"}, "tool"),
+        ("平安福林先生能报销吗？", {"policyName": "平安福林先生", "insuredName": "林先生"}, "clarify"),
         ("我老婆的平安福能报销吗？", {"policyName": "平安福"}, "clarify"),
+        ("我老婆林先生的平安福能报销吗？", {"policyName": "平安福", "insuredName": "林先生"}, "clarify"),
+        ("我的平安福林先生能报销吗？", {"policyName": "平安福", "insuredName": "林先生"}, "clarify"),
         ("我的平安福能报销吗？", {"policyName": "平安福"}, "clarify"),
     ],
 )
@@ -743,6 +770,44 @@ def test_named_policy_plan_validates_original_target(question, arguments, expect
     ))
     step = planner.plan(question)[0]
     assert step.action == expected_action
+
+
+def test_named_policy_validation_logs_safe_reason_in_production(caplog, monkeypatch):
+    import logging
+
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    logger = logging.getLogger("agent_starter")
+    propagate = logger.propagate
+    handlers = logger.handlers
+    logger.handlers = []
+    logger.propagate = True
+    try:
+        planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+            "tool", "query_named_policy",
+            {"policyName": "平安福", "insuredName": "王女士"}, "平安福",
+        ))
+        with caplog.at_level(logging.INFO, logger="agent_starter"):
+            planner.plan("林先生的平安福能保障什么？")
+    finally:
+        logger.propagate = propagate
+        logger.handlers = handlers
+    event = next(
+        record for record in caplog.records
+        if getattr(record, "event", None) == "agent.plan.step"
+    )
+    assert event.fields["reason"] == "named_policy_target_not_in_question"
+    assert "林先生" not in str(event.fields)
+    assert "王女士" not in str(event.fields)
+
+
+def test_named_policy_preserves_model_clarification_for_ambiguous_intent():
+    question = "不是林先生的平安福，保障责任是什么？"
+    clarification = "请确认要查询哪位被保险人的保单。"
+    agent = FakeAgent()
+    agent.model_call = lambda _: _baoview_response("clarify", None, {}, clarification)
+    result = BaoviewPlannerExecutor(agent).run(question)
+    assert result.response == clarification
+    assert agent.calls == []
 
 
 def test_named_policy_retrieves_only_matched_policy_documents():
@@ -886,6 +951,104 @@ def test_executor_rejects_self_policy_plan_with_an_unscoped_response_step():
 
     assert "无法安全确认" in result.response
     assert agent.calls == []
+
+
+def test_planner_executor_uses_baoview_policy_executor_for_baoview_planner():
+    class SelfPolicyTools(FakeTools):
+        def query_self_policies(self, _arguments):
+            return json.dumps({
+                "sourceType": "structured_policy",
+                "memberMatch": "ambiguous",
+                "policies": [{"id": "other", "name": "another person's policy"}],
+            })
+
+    agent = FakeAgent()
+    agent.tools = SelfPolicyTools()
+    planner = BaoviewPlanner(model_call=lambda _: _baoview_response(
+        "tool", "query_self_policies", {}, "我有哪些保单",
+    ))
+    result = PlannerExecutor(agent, planner=planner).run("我有哪些保单")
+    assert "无法唯一匹配" in result.response
+    assert "another person's policy" not in result.response
+    assert agent.calls == []
+
+
+def test_generic_executor_cannot_execute_baoview_tools():
+    class PolicyTools(FakeTools):
+        def query_self_policies(self, _arguments):
+            raise AssertionError("Baoview tool must not run outside its policy executor")
+
+    agent = FakeAgent()
+    agent.tools = PolicyTools()
+    with pytest.raises(ValueError, match="requires its registered execution context"):
+        Executor(agent, tool_registry=BAOVIEW_TOOL_REGISTRY).execute([
+            PlanStep("step-1", "tool", "我的保单", "query_self_policies", {}),
+        ])
+
+
+@pytest.mark.parametrize("tool", ["query_named_policy", "query_member_policies"])
+def test_baoview_scoped_empty_retrieval_keeps_business_response_and_skips_model(tool):
+    class EmptyRetriever:
+        def __init__(self):
+            self.document_scopes = []
+
+        def retrieve(self, _query, top_k=3, document_ids=None):
+            self.document_scopes.append(document_ids)
+            return []
+
+    class UnusedLongTermMemory:
+        def search(self, *_args, **_kwargs):
+            raise AssertionError("Scoped policy answers must not search global memory")
+
+        def add(self, *_args, **_kwargs):
+            raise AssertionError("Scoped policy answers must not write global memory")
+
+    class PolicyTools(FakeTools):
+        def query_named_policy(self, _arguments):
+            return json.dumps({
+                "sourceType": "structured_policy", "policyMatch": "matched",
+                "policies": [{"id": "p", "name": "平安福", "insured": "林先生"}],
+                "policyDocuments": [{"policyId": "p", "documentId": "a" * 32}],
+            }, ensure_ascii=False)
+
+        def query_member_policies(self, _arguments):
+            return json.dumps({
+                "sourceType": "structured_policy", "memberMatch": "matched",
+                "member": {"id": "m", "name": "林先生"},
+                "policies": [{"id": "p", "name": "平安福"}],
+                "policyDocuments": [{"policyId": "p", "documentId": "a" * 32}],
+            }, ensure_ascii=False)
+
+    question = (
+        "林先生的平安福能保障什么？" if tool == "query_named_policy"
+        else "林先生需要护理时用哪个保单覆盖费用？"
+    )
+    arguments = (
+        {"policyName": "平安福", "insuredName": "林先生"}
+        if tool == "query_named_policy" else {"memberName": "林先生"}
+    )
+    retriever = EmptyRetriever()
+    agent = Agent(
+        retriever=retriever, tools=PolicyTools(),
+        long_term_memory=UnusedLongTermMemory(),
+    )
+    model_calls = []
+
+    def model_call(prompt):
+        model_calls.append(prompt)
+        if len(model_calls) > 1:
+            raise AssertionError("The answer model must not run without clause evidence")
+        return _baoview_response("tool", tool, arguments, question)
+
+    agent.model_call = model_call
+    result = BaoviewPlannerExecutor(agent).run(question)
+    assert result.response == BAOVIEW_MISSING_CONTEXT_RESPONSE
+    assert retriever.document_scopes == [["a" * 32]]
+    assert len(model_calls) == 1
+    if tool == "query_named_policy":
+        assert agent.memory.get("default") == []
+    else:
+        assert agent.memory.get("default")[-1]["content"] == result.response
 
 
 def test_executor_summarizes_ff_tool_output():

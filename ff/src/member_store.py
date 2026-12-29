@@ -221,6 +221,12 @@ def get_member(database_path: Path, member_id: str) -> dict[str, Any] | None:
     return json.loads(row[0]) if row else None
 
 
+def list_member_names(database_path: Path) -> list[str]:
+    initialize_member_store(database_path)
+    with sqlite3.connect(database_path) as connection:
+        return [row[0] for row in connection.execute("SELECT name FROM members")]
+
+
 def list_members(database_path: Path, *, query: str = "", limit: int = 100) -> list[dict[str, Any]]:
     initialize_member_store(database_path)
     term = query.strip()

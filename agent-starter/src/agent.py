@@ -575,6 +575,7 @@ class Agent:
         use_long_term_memory: bool = True,
         require_retrieval_context: bool = False,
         use_session_memory: bool = True,
+        missing_context_response: str = "未检索到所需的参考资料，无法基于证据回答。",
     ) -> str:
         prompt = self.safety.validate(prompt)
         self.last_usage = self._empty_usage()
@@ -596,13 +597,11 @@ class Agent:
                 document_ids=retrieval_document_ids,
             )
         if require_retrieval_context and not ctx:
-            response = (
-                "没有检索到与当前目标保单明确关联的条款文档，"
-                "因此无法确认护理费用或其他合同事项的保障责任和理赔条件。"
-            )
+            if not isinstance(missing_context_response, str) or not missing_context_response.strip():
+                raise ValueError("Missing context response must be a non-empty string.")
             if use_session_memory:
-                self.memory.add(session_id, prompt, response)
-            return response
+                self.memory.add(session_id, prompt, missing_context_response)
+            return missing_context_response
         # 2. assemble prompt
         memory_block = "\n---\n".join(long_term_ctx) if long_term_ctx else "No relevant long-term memory found."
         full = """

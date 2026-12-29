@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import sqlite3
+import xml.etree.ElementTree as ET
 from datetime import date
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -2994,6 +2995,19 @@ def test_root_serves_library_without_demo_path(monkeypatch, tmp_path):
     assert "我们的书架" not in response.text
     assert legacy_demo.status_code == 308
     assert legacy_demo.headers["location"] == "/"
+
+
+def test_favicon_is_public_and_linked_from_index(monkeypatch, tmp_path):
+    monkeypatch.setenv("BOOKVIEW_DATABASE_PATH", str(tmp_path / "bookview.sqlite3"))
+
+    with TestClient(app) as client:
+        page = client.get("/")
+        icon = client.get("/favicon.svg")
+
+    assert '<link rel="icon" type="image/svg+xml" href="./favicon.svg">' in page.text
+    assert icon.status_code == 200
+    assert icon.headers["content-type"] == "image/svg+xml"
+    assert ET.fromstring(icon.content).tag == "{http://www.w3.org/2000/svg}svg"
 
 
 def test_api_docs_can_be_disabled_for_production(monkeypatch):

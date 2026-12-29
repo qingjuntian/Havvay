@@ -661,14 +661,23 @@ def test_named_policy_planner_to_baoview_tool(monkeypatch, tmp_path):
             self.run_options = kwargs
             return "只依据已关联条款回答。"
 
-    agent = Agent()
-    result = BaoviewPlannerExecutor(agent).run(question)
-    assert requests == [{
-        "policyName": "平安福", "insuredName": "林先生", "targetQuery": question,
-    }]
-    assert agent.run_options["retrieval_document_ids"] == [docs[0]]
-    assert agent.run_options["use_session_memory"] is False
-    assert result.response == "只依据已关联条款回答。"
+    for question in (
+        "林先生的平安福等待期多久？",
+        "平安福-林先生能保障什么？",
+        "我的问题是平安福（林先生）能保障什么？",
+        "想了解平安福给林先生提供什么保障？",
+    ):
+        requests.clear()
+        agent = Agent()
+        result = BaoviewPlannerExecutor(agent).run(question)
+        assert requests == [{
+            "policyName": "平安福", "insuredName": "林先生", "targetQuery": question,
+        }]
+        assert agent.run_options["retrieval_document_ids"] == [docs[0]]
+        assert agent.run_options["use_session_memory"] is False
+        assert result.response == "只依据已关联条款回答。"
+
+    question = "林先生的平安福等待期多久？"
 
     ambiguous = FakeHandler(
         {"policyName": "平安福", "targetQuery": "平安福的等待期"},
@@ -695,7 +704,7 @@ def test_named_policy_planner_to_baoview_tool(monkeypatch, tmp_path):
         headers=headers,
     )
     truncated.internal_tool("query_named_policy")
-    assert truncated.responses[0][0] == 400
+    assert truncated.responses[0][1]["policyMatch"] == "ambiguous"
     no_delegation = FakeHandler(
         {"policyName": "平安福", "targetQuery": question},
         headers={"Authorization": headers["Authorization"]},
@@ -727,6 +736,105 @@ def test_named_policy_planner_to_baoview_tool(monkeypatch, tmp_path):
     assert after_unlink.run_options is None
     assert get_document(database, docs[0])["indexStatus"] == "indexed"
     assert get_document(database, docs[1])["policyIds"] == ["policy-member-2"]
+
+    create_policy(database, {
+        "id": "policy-short-name", "name": "平安福2025", "insured": "林",
+        "startDate": "2021-01-01",
+    })
+    create_policy(database, {
+        "id": "policy-no-member", "name": "平安福2025", "insured": "赵小华",
+        "startDate": "2021-01-01",
+    })
+    full_name = FakeHandler({
+        "policyName": "平安福", "insuredName": "林先生", "targetQuery": question,
+    }, headers=headers)
+    full_name.internal_tool("query_named_policy")
+    assert full_name.responses[0][1]["policyMatch"] == "matched"
+
+    omitted_policy_only_insured = FakeHandler({
+        "policyName": "平安福", "targetQuery": "平安福-赵小华的保障是什么？",
+    }, headers=headers)
+    omitted_policy_only_insured.internal_tool("query_named_policy")
+    assert omitted_policy_only_insured.responses[0][1]["policyMatch"] == "ambiguous"
+
+    name_in_policy_only = FakeHandler({
+        "policyName": "平安福-林先生", "insuredName": "林先生",
+        "targetQuery": "平安福-林先生的保障是什么？",
+    }, headers=headers)
+    name_in_policy_only.internal_tool("query_named_policy")
+    assert name_in_policy_only.responses[0][1]["policyMatch"] == "ambiguous"
+
+    for target_query, insured in (
+        ("林先生的平安福等待期多久？", "林"),
+        ("不是林先生的平安福，能保障什么？", "林先生"),
+        ("我老婆林先生的平安福能保障什么？", "林先生"),
+        ("平安福-林先生和赵小华能保障什么？", "林先生"),
+        ("平安福-赵小华和王女士能保障什么？", "赵小华"),
+    ):
+        handler = FakeHandler({
+            "policyName": "平安福", "insuredName": insured, "targetQuery": target_query,
+        }, headers=headers)
+        handler.internal_tool("query_named_policy")
+        assert handler.responses[0][1]["policyMatch"] == "ambiguous"
+        assert handler.responses[0][1]["policies"] == []
+
+    create_member(database, {
+        "id": "member-duplicate", "name": "林先生", "birthDate": "1990-01-01",
+    })
+    events = []
+    monkeypatch.setattr(server, "event", lambda _level, name, _message, **fields: events.append((name, fields)))
+    duplicate = FakeHandler({
+        "policyName": "平安福", "insuredName": "林先生", "targetQuery": question,
+    }, headers=headers)
+    duplicate.internal_tool("query_named_policy")
+    assert duplicate.responses[0][1]["policyMatch"] == "ambiguous"
+    completion = next(fields for name, fields in events if name == "agent.tool.completed")
+    assert completion["resolution_reason"] == "duplicate_member_name"
+    assert "林先生" not in str(completion)
+
+
+def test_named_policy_rejects_case_insensitive_duplicate_member_names(monkeypatch, tmp_path):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    for member_id, name in (("one", "Alice"), ("two", "ALICE")):
+        create_member(database, {
+            "id": member_id, "name": name, "birthDate": "1990-01-01",
+        })
+    create_policy(database, {
+        "id": "policy", "name": "平安福", "insured": "Alice",
+        "startDate": "2021-01-01",
+    })
+    headers = _delegated_tool_headers(monkeypatch, str(uuid.uuid4()))
+    handler = FakeHandler({
+        "policyName": "平安福", "insuredName": "Alice",
+        "targetQuery": "平安福-Alice保障什么？",
+    }, headers=headers)
+    handler.internal_tool("query_named_policy")
+    assert handler.responses[0][1]["policyMatch"] == "ambiguous"
+
+
+def test_named_policy_checks_conflicting_names_beyond_member_list_limit(monkeypatch, tmp_path):
+    database = tmp_path / "ff.sqlite3"
+    monkeypatch.setattr(server, "POLICY_DATABASE", database)
+    create_member(database, {
+        "id": "conflict", "name": "赵小华", "birthDate": "1990-01-01",
+    })
+    for index in range(201):
+        create_member(database, {
+            "id": f"member-{index}", "name": f"Member{index:03}",
+            "birthDate": "1990-01-01",
+        })
+    create_policy(database, {
+        "id": "policy", "name": "平安福", "insured": "林先生",
+        "startDate": "2021-01-01",
+    })
+    headers = _delegated_tool_headers(monkeypatch, str(uuid.uuid4()))
+    handler = FakeHandler({
+        "policyName": "平安福", "insuredName": "林先生",
+        "targetQuery": "林先生和赵小华的平安福保障什么？",
+    }, headers=headers)
+    handler.internal_tool("query_named_policy")
+    assert handler.responses[0][1]["policyMatch"] == "ambiguous"
 
 
 def test_internal_related_member_tool_resolves_unique_spouse_and_linked_terms(

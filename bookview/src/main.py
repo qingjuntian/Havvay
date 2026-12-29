@@ -889,6 +889,11 @@ def library_ui(request: Request) -> FileResponse:
     return FileResponse(Path(__file__).parent / "static" / "index.html")
 
 
+@app.get("/favicon.svg", include_in_schema=False)
+def favicon() -> FileResponse:
+    return FileResponse(Path(__file__).parent / "static" / "favicon.svg", media_type="image/svg+xml")
+
+
 @app.get("/demo", include_in_schema=False)
 def legacy_demo_redirect() -> RedirectResponse:
     return RedirectResponse("/", status_code=308)

@@ -56,6 +56,7 @@ from policy_store import (
     find_named_policies,
     get_policy,
     list_policies,
+    list_policy_insured_names,
     mentions_policy_name,
     payment_schedule,
     replace_policies,
@@ -70,6 +71,7 @@ from member_store import (
     create_member,
     delete_member,
     get_member,
+    list_member_names,
     list_members,
     member_insurance_summaries,
     query_member_policies,
@@ -94,7 +96,7 @@ ENVIRONMENT = os.environ.get(
 HOST = os.environ.get("FF_HOST", "127.0.0.1")
 PORT = 8765
 MAX_PDF_BYTES = 20 * 1024 * 1024
-ALLOWED_FILES = {"index.html", "app.js", "styles.css", "README.md"}
+ALLOWED_FILES = {"index.html", "app.js", "styles.css", "favicon.svg", "README.md"}
 RAG_DATABASE = ROOT / "data" / ".ff-rag-index.sqlite3"
 POLICY_DATABASE = ROOT / "data" / ".ff-policies.sqlite3"
 DOCUMENT_DIRECTORY = ROOT / "data" / "policy-documents"
@@ -398,13 +400,45 @@ def _mentions_other_member(query, members, target_name):
     )
 
 
-def _explicit_insured_name(query, name):
-    prefix = (
-        r"(?:^|[\s,，。？！?!:：、\"'“”‘’]|请问|查询|查看|看看|关于|"
-        r"帮我查一下|帮我查询|被保险人(?:是|为)?|我老婆|我妻子|我老公|我丈夫)"
+def _mentioned_full_names(query, names):
+    matches = sorted([
+        (match.start(), match.end(), name)
+        for name in set(names) if name
+        for match in re.finditer(re.escape(name), query, re.IGNORECASE)
+    ], key=lambda match: (match[0], -match[1]))
+    mentioned = set()
+    furthest_end = -1
+    for _, end, name in matches:
+        if end > furthest_end:
+            mentioned.add(name.casefold())
+            furthest_end = end
+    return mentioned
+
+
+def _has_negated_named_target(query, targets):
+    negation = r"(?:不是|并非|不查|不看|不要查|不要看|别查|别看|排除|除了)"
+    qualifier = r"\s*(?:被保险人(?:是|为)?\s*)?"
+    return any(
+        re.search(negation + qualifier + re.escape(target), query)
+        for target in targets if target
     )
-    suffix = r"(?=$|[\s,，。？！?!:：、\"'“”‘’]|的|投保|被保|购买|买的|名下|有没有)"
-    return bool(re.search(prefix + re.escape(name) + suffix, query))
+
+
+def _has_named_policy_identity_reference(query, policy_name, remaining, insured):
+    relationship_or_self = re.search(
+        r"我(?:的)?(?:老婆|妻子|老公|丈夫|配偶|爱人|先生|孩子|小孩|儿子|女儿|子女|父母|爸爸|父亲|妈妈|母亲|爸|妈)"
+        r"|老婆|妻子|老公|丈夫|配偶|爱人|孩子|小孩|儿子|女儿|子女|父母|爸爸|父亲|妈妈|母亲"
+        r"|我(?:本人|自己|和|与|有|有哪些|有什么|哪份|名下|"
+        r"(?:的)?(?:保单|保险|年度保费|年保费|保费汇总|险种)|生病|需要护理|需要住院)"
+        r"|(?:和|与)我(?:自己|本人|生病|需要)|本人|自己|for myself|my (?:polic|insurance)",
+        remaining,
+        re.IGNORECASE,
+    )
+    return bool(
+        relationship_or_self
+        or re.search(r"我的\s*(?:这份|那份)?\s*" + re.escape(policy_name), query)
+        or (not insured and "我的" in remaining)
+    )
 
 
 class LocalAppHandler(BaseHTTPRequestHandler):
@@ -458,7 +492,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
     @staticmethod
     def _safe_request_path(path: str) -> str:
         fixed = {
-            "/", "/index.html", "/app.js", "/styles.css", "/README.md", "/health",
+            "/", "/index.html", "/app.js", "/styles.css", "/favicon.svg", "/README.md", "/health",
             "/auth/login", "/auth/callback", "/auth/logout", "/auth/status",
             "/api/policies", "/api/policies/import", "/api/members", "/api/chat",
             "/api/cash-value-timeline", "/api/policy-documents", "/api/members/age-summary",
@@ -1064,7 +1098,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             }
             self.send_json(200, result)
             return
-        if path != "/health" and not self.require_user("GET", path):
+        if path not in ("/health", "/favicon.svg") and not self.require_user("GET", path):
             return
         if path in ("/", "/index.html"):
             name = "index.html"
@@ -1164,6 +1198,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
             ".html": "text/html; charset=utf-8",
             ".js": "text/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8",
+            ".svg": "image/svg+xml",
             ".md": "text/plain; charset=utf-8",
         }.get(Path(name).suffix, "application/octet-stream")
         self.send_response(200)
@@ -1501,6 +1536,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
         try:
             started = time.monotonic()
             body = self.read_json()
+            policy_resolution_reason = None
             event(
                 logging.INFO,
                 "agent.tool.requested",
@@ -1549,7 +1585,7 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                         "unmatched": "authenticated_identity_unmatched",
                     }.get(member_match, resolution_reason)
                 elif tool_name == "query_named_policy":
-                    resolution_reason = {
+                    resolution_reason = policy_resolution_reason or {
                         "matched": "unique_policy_name_match",
                         "ambiguous": "policy_target_ambiguous",
                         "not_found": "policy_name_not_found",
@@ -1629,21 +1665,33 @@ class LocalAppHandler(BaseHTTPRequestHandler):
                     or not isinstance(insured, str) or len(insured) > 60
                     or ("insuredName" in body and (
                         not insured or insured != insured.strip()
-                        or not _explicit_insured_name(query, insured)
+                        or insured not in query
                     ))
                 ):
                     raise ValueError("保单名称和被保险人必须来自用户问题。")
                 remaining_query = query.replace(name, "")
-                mentioned_members = {
-                    member["name"] for member in list_members(POLICY_DATABASE, limit=200)
-                    if member.get("name") and member["name"] in remaining_query
-                }
+                member_names = list_member_names(POLICY_DATABASE)
+                mentioned_members = _mentioned_full_names(
+                    remaining_query, member_names + list_policy_insured_names(POLICY_DATABASE),
+                )
                 candidates = find_named_policies(POLICY_DATABASE, name, insured)
-                if (
-                    len(candidates) > 1
-                    or (mentioned_members and mentioned_members != {insured})
-                    or mentions_policy_name(POLICY_DATABASE, remaining_query)
-                ):
+                if insured and insured not in remaining_query:
+                    policy_resolution_reason = "insured_name_only_in_policy_name"
+                elif _has_named_policy_identity_reference(query, name, remaining_query, insured):
+                    policy_resolution_reason = "named_policy_identity_reference"
+                elif mentioned_members and mentioned_members != {insured.casefold()}:
+                    policy_resolution_reason = "conflicting_insured_names"
+                elif insured and sum(
+                    member_name.casefold() == insured.casefold() for member_name in member_names
+                ) > 1:
+                    policy_resolution_reason = "duplicate_member_name"
+                elif _has_negated_named_target(query, (name, insured)):
+                    policy_resolution_reason = "negated_policy_target"
+                elif mentions_policy_name(POLICY_DATABASE, remaining_query):
+                    policy_resolution_reason = "multiple_policy_mentions"
+                elif len(candidates) > 1:
+                    policy_resolution_reason = "multiple_policy_matches"
+                if policy_resolution_reason:
                     result = {"policyMatch": "ambiguous", "policies": [], "policyDocuments": []}
                 elif not candidates:
                     result = {"policyMatch": "not_found", "policies": [], "policyDocuments": []}

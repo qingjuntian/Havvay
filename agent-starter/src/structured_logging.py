@@ -24,6 +24,7 @@ _TOOL_NAMES = frozenset({
     "search_web",
     "query_self_policies",
     "query_policies",
+    "query_named_policy",
     "query_member_policies",
     "query_related_member_policies",
     "get_target_member_insurance_summary",
@@ -304,6 +305,12 @@ def _step_reason(step):
     if not reason:
         return "unavailable"
     source = getattr(step, "source", None)
+    if source == "target_validation" and isinstance(reason, str) and reason in {
+        "named_policy_target_not_in_question",
+        "insured_name_only_in_policy_name",
+        "named_policy_identity_reference",
+    }:
+        return reason
     if source == "fallback_rule" and isinstance(reason, str) and re.fullmatch(
         r"(?:matched_rule:[a-z_]+|no_fallback_rule_matched)", reason
     ):

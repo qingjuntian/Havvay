@@ -1,5 +1,6 @@
 from src.agent import Agent
 import os
+import pytest
 from fastapi.testclient import TestClient
 from src.memory import SessionMemory, LongTermMemory
 from src.safety import SafetyLayer, UnsafePromptError
@@ -92,7 +93,7 @@ def test_follow_up_uses_session_history_instead_of_fresh_document_search():
     assert "Is there any better approach?" in prompts[-1]
 
 
-def test_scoped_policy_answer_fails_closed_without_retrieved_contract_context():
+def test_scoped_answer_fails_closed_without_retrieved_context():
     class EmptyRetriever(StubRetriever):
         def retrieve(self, query, top_k=3, document_ids=None):
             self.queries.append(query)
@@ -101,26 +102,36 @@ def test_scoped_policy_answer_fails_closed_without_retrieved_contract_context():
 
     class UnusedLongTermMemory:
         def search(self, *_args, **_kwargs):
-            raise AssertionError("Self-policy queries must not search global memory")
+            raise AssertionError("Scoped queries must not search global memory")
 
         def add(self, *_args, **_kwargs):
-            raise AssertionError("Self-policy answers must not enter global memory")
+            raise AssertionError("Scoped answers must not enter global memory")
 
     retriever = EmptyRetriever()
     agent = Agent(retriever=retriever, long_term_memory=UnusedLongTermMemory())
     agent.model_call = lambda _prompt: (_ for _ in ()).throw(
-        AssertionError("The model must not answer without scoped clause evidence")
+        AssertionError("The model must not answer without scoped evidence")
     )
 
     response = agent.run(
-        "护理保障是否承担费用？",
+        "What does this document say?",
         retrieval_document_ids=["a" * 32],
         use_long_term_memory=False,
         require_retrieval_context=True,
     )
 
-    assert "无法确认护理费用" in response
+    assert response == "未检索到所需的参考资料，无法基于证据回答。"
+    assert "保单" not in response
+    assert agent.memory.get("default")[-1]["content"] == response
     assert retriever.document_scopes == [["a" * 32]]
+    with pytest.raises(ValueError, match="non-empty string"):
+        agent.run(
+            "What does this document say?",
+            retrieval_document_ids=["a" * 32],
+            use_long_term_memory=False,
+            require_retrieval_context=True,
+            missing_context_response="",
+        )
 
 
 def test_scoped_answer_can_exclude_session_history_and_memory_writes():

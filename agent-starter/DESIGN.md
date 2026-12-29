@@ -49,6 +49,10 @@ session ID；session ID 本身不授予数据访问权限。Bookview 专用路�
 5. 对识别出的保障问题，按目标保单关联文档限定检索；无法确定证据时不应根据
    险种猜测保障。问题类型识别也是启发式，不能保证覆盖所有表述。
 
+通用 `Executor` 不包含保单结果解释；Baoview 的目标验证、结果校验、条款范围和
+业务回复由 `BaoviewExecutor` 负责。Baoview 工具标记其执行上下文，通用执行器
+不能直接执行；这个检查只防止适配器误用，不能替代请求委托及下游授权。
+
 注册表位于 [`BAOVIEW_TOOL_REGISTRY`](src/baoview_planner.py)，共用 schema、
 handler 和可选校验。成员汇总只允许本人、关系或原话姓名，原始问题由执行器
 注入；按成员 ID 查询的旧内部接口不暴露给模型。目标词检查是启发式，不是完整
@@ -77,6 +81,8 @@ Agent 将 capability 视为不透明值，转发给固定的 Bookview 只读 API
   分块、embedding 和保险条款 collection 索引。索引不是 Baoview 的业务事实来源。
 - 通用 Planner 使用模型规划，并有确定性回退；`search_web` 是占位实现。
   这与 Baoview 的失败即停止策略不同。
+- `Agent.run` 要求检索证据且没有结果时不调用回答模型，默认返回通用提示；
+  业务适配器可以提供自己的无证据提示，且仍遵循会话和长期记忆开关。
 - 通用 session、任务队列和响应缓存是进程内状态；重启会丢失，多个 worker
   不能共享这些状态。长期记忆使用 Qdrant；不可用时可回退进程内存。当前运行
   建议单 Uvicorn worker，不应将这些机制视为持久任务系统或多租户隔离。
